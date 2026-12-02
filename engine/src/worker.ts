@@ -293,7 +293,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const { pathname } = new URL(request.url)
 
-    // Ingest: the free probe runner (GitHub Actions) posts deep results here.
+    // Ingest: the free probe runner posts deep results here.
     if (pathname === '/v1/ingest' && request.method === 'POST') {
       const token = request.headers.get('x-ingest-token') ?? ''
       if (!env.INGEST_TOKEN || token !== env.INGEST_TOKEN) {
@@ -390,6 +390,17 @@ export default {
         ),
       ]
       await env.DB.batch(statements)
+      // A resolved stream answers any outstanding request for that title.
+      if (validStreams.length > 0) {
+        await env.DB.batch(
+          validStreams.map((s) =>
+            env.DB.prepare(
+              `UPDATE stream_requests SET resolved_at = datetime('now')
+               WHERE tmdb_id = ? AND media_type = ? AND resolved_at IS NULL`,
+            ).bind(Number(s.tmdbId), String(s.type ?? 'movie').slice(0, 8)),
+          ),
+        )
+      }
       await recomputeStates(env)
       await recomputeBackendStates(env)
       return json({
@@ -402,7 +413,10 @@ export default {
       })
     }
 
-    if (request.method !== 'GET') return json({ error: 'GET only' }, 405)
+    // Allow the one other POST route (clients may request a title) through.
+    if (request.method !== 'GET' && !(pathname === '/v1/request' && request.method === 'POST')) {
+      return json({ error: 'GET only' }, 405)
+    }
 
     if (pathname === '/v1/registry') {
       const { results } = await env.DB.prepare('SELECT * FROM provider_state').all<StateRow>()
@@ -579,6 +593,61 @@ export default {
         ],
         options: options.map((o) => ({ ...o, hlsUrl: hls && hls.backend === o.backend ? hls.url : null })),
         primary: options.find((o) => o.playable) ?? null,
+      })
+    }
+
+    // Client asks for a title we have no cached stream for; the runner resolves it later.
+    if (pathname === '/v1/request' && request.method === 'POST') {
+      const body = (await request.json().catch(() => null)) as {
+        tmdbId?: number
+        type?: string
+        title?: string
+      } | null
+      const tmdbId = Number(body?.tmdbId)
+      const type = body?.type === 'tv' ? 'tv' : 'movie'
+      if (!Number.isFinite(tmdbId) || tmdbId <= 0) return json({ error: 'tmdbId required' }, 400)
+      await env.DB.prepare(
+        `INSERT INTO stream_requests (tmdb_id, media_type, title, requested_at)
+         VALUES (?, ?, ?, datetime('now'))
+         ON CONFLICT(tmdb_id, media_type) DO UPDATE SET
+           requested_at = CASE WHEN resolved_at IS NULL THEN datetime('now') ELSE requested_at END,
+           title = COALESCE(excluded.title, title)`,
+      )
+        .bind(tmdbId, type, String(body?.title ?? '').slice(0, 160) || null)
+        .run()
+      const row = await env.DB.prepare(
+        'SELECT resolved_at FROM stream_requests WHERE tmdb_id = ? AND media_type = ?',
+      )
+        .bind(tmdbId, type)
+        .first<{ resolved_at: string | null }>()
+      return json({ queued: true, alreadyResolved: row?.resolved_at !== null && row?.resolved_at !== undefined })
+    }
+
+    // Runner pulls work. Same shared secret as ingest.
+    if (pathname === '/v1/queue') {
+      const token = request.headers.get('x-ingest-token') ?? ''
+      if (!env.INGEST_TOKEN || token !== env.INGEST_TOKEN) return json({ error: 'unauthorized' }, 401)
+      const limit = Math.min(Number(new URL(request.url).searchParams.get('limit') ?? '20') || 20, 50)
+      const { results } = await env.DB.prepare(
+        `SELECT tmdb_id, media_type, title, attempts FROM stream_requests
+         WHERE resolved_at IS NULL AND attempts < 6
+         ORDER BY requested_at ASC LIMIT ?`,
+      )
+        .bind(limit)
+        .all<{ tmdb_id: number; media_type: string; title: string | null; attempts: number }>()
+      if (results.length > 0) {
+        await env.DB.batch(
+          results.map((r) =>
+            env.DB.prepare(
+              `UPDATE stream_requests SET attempts = attempts + 1, last_attempt_at = datetime('now')
+               WHERE tmdb_id = ? AND media_type = ?`,
+            ).bind(r.tmdb_id, r.media_type),
+          ),
+        )
+      }
+      return json({
+        count: results.length,
+        requests: results.map((r) => ({ tmdbId: r.tmdb_id, type: r.media_type, title: r.title })),
       })
     }
 

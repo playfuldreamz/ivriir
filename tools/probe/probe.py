@@ -79,6 +79,36 @@ class Result:
     detail: str
 
 
+def fetch_queue(ingest_url: str, token: str, limit: int = 20) -> list[dict]:
+    """Ask the engine which titles users wanted but we could not serve from cache."""
+    try:
+        base = ingest_url.rsplit("/v1/", 1)[0]
+        r = requests.get(f"{base}/v1/queue?limit={limit}",
+                         headers={"x-ingest-token": token}, timeout=25, impersonate="chrome")
+        if r.status_code != 200:
+            print(f"queue: http {r.status_code}")
+            return []
+        return r.json().get("requests", [])
+    except Exception as exc:  # noqa: BLE001
+        print(f"queue error: {str(exc)[:100]}")
+        return []
+
+
+def run_queue(queue: list[dict], backend: dict) -> list[StreamUrl]:
+    """Resolve every requested title the cache was missing."""
+    streams: list[StreamUrl] = []
+    if not queue:
+        return streams
+    sess = _session("ivriir-engine")
+    for item in queue:
+        canary = {"type": item.get("type", "movie"), "id": int(item["tmdbId"])}
+        got = resolve_streams_vidrift(backend, canary, sess)
+        streams.extend(got)
+        print(f"  queue {canary['type']}/{canary['id']}: "
+              f"{'resolved' if got else 'no stream'}")
+    return streams
+
+
 def _now() -> int:
     return int(time.time() * 1000)
 
@@ -322,6 +352,13 @@ def main(argv: list[str]) -> int:
     results = run(PROVIDERS, CANARIES)
     backend_results, streams = run_backends(BACKENDS, CANARIES)
 
+    # Drain titles users asked for that were not in the cache.
+    if args.ingest_url and args.token:
+        pending = fetch_queue(args.ingest_url, args.token)
+        if pending:
+            print(f"--- queue ({len(pending)}) ---")
+            streams.extend(run_queue(pending, BACKENDS[0]))
+
     print("--- backends ---")
     for b in backend_results:
         print(f"{'PASS' if b.ok else 'FAIL'}  {b.level:<4} {b.backend:<15} {b.ms:>6}ms  {b.detail}")
@@ -346,7 +383,6 @@ def main(argv: list[str]) -> int:
     if not args.token:
         print("error: --token (or IVRIIR_INGEST_TOKEN) required to post", file=sys.stderr)
         return 2
-
     payload = {
         "runner": "github-actions",
         "results": [asdict(r) for r in results],

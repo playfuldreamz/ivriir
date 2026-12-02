@@ -123,6 +123,7 @@ private fun SearchScreen(onPlay: (String, String, String?, List<EngineApi.Subtit
     var results by remember { mutableStateOf<List<EngineApi.Item>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var queuedHint by remember { mutableStateOf<String?>(null) }
 
     fun doSearch(raw: String) {
         val q = raw.trim().ifEmpty { "dune" }
@@ -150,7 +151,16 @@ private fun SearchScreen(onPlay: (String, String, String?, List<EngineApi.Subtit
                 }
                 val best = opts.options.firstOrNull { it.playable } ?: opts.options.firstOrNull()
                 if (best != null) {
-                    onPlay(item.title, best.embedUrl, opts.hlsUrl ?: best.hlsUrl, opts.subtitles, best.provider)
+                    val nativeUrl = opts.hlsUrl ?: best.hlsUrl
+                    if (nativeUrl == null) {
+                        // Not in the cache yet: queue it so the runner resolves it, and play
+                        // the fallback meanwhile. Next attempt is native.
+                        withContext(Dispatchers.IO) {
+                            EngineApi.requestTitle(item.tmdbId, item.type, item.title)
+                        }
+                        queuedHint = "resolving in background - this may use the fallback player"
+                    }
+                    onPlay(item.title, best.embedUrl, nativeUrl, opts.subtitles, best.provider)
                 } else {
                     error = "no playable source for ${item.title}"
                 }
@@ -213,6 +223,10 @@ private fun SearchScreen(onPlay: (String, String, String?, List<EngineApi.Subtit
         Spacer(Modifier.height(20.dp))
         error?.let {
             Text("Engine: $it", color = Color(0xFFFF8A80), fontSize = 16.sp)
+            Spacer(Modifier.height(12.dp))
+        }
+        queuedHint?.let {
+            Text(it, color = Color(0xFF7BD88F), fontSize = 15.sp)
             Spacer(Modifier.height(12.dp))
         }
 

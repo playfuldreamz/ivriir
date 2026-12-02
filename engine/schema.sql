@@ -55,3 +55,16 @@ CREATE TABLE IF NOT EXISTS stream_cache (
   PRIMARY KEY (tmdb_id, media_type, backend)
 );
 CREATE INDEX IF NOT EXISTS idx_stream_cache_lookup ON stream_cache(tmdb_id, media_type, checked_at DESC);
+-- Titles users asked for that we had no cached stream for. The runner drains this queue.
+CREATE TABLE IF NOT EXISTS stream_requests (
+  tmdb_id INTEGER NOT NULL,
+  media_type TEXT NOT NULL,
+  title TEXT,
+  requested_at TEXT NOT NULL DEFAULT (datetime('now')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_attempt_at TEXT,
+  resolved_at TEXT,
+  PRIMARY KEY (tmdb_id, media_type)
+);
+CREATE INDEX IF NOT EXISTS idx_stream_requests_pending
+  ON stream_requests(resolved_at, requested_at);

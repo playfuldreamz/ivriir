@@ -3,8 +3,10 @@ package com.ivriir.tv
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 
 /**
  * Thin client for the Ivriir engine. The app holds no scraping logic: it asks the engine
@@ -56,6 +58,28 @@ object EngineApi {
             }
         }
         throw last ?: IOException("no engine reachable")
+    }
+
+    /** Ask the engine to resolve this title in the background (runner drains the queue). */
+    fun requestTitle(tmdbId: Int, type: String, title: String) {
+        try {
+            val body = JSONObject()
+                .put("tmdbId", tmdbId)
+                .put("type", type)
+                .put("title", title)
+                .toString()
+                .toRequestBody("application/json".toMediaType())
+            for (base in bases) {
+                try {
+                    val req = Request.Builder().url(base + "/v1/request").post(body).build()
+                    http.newCall(req).execute().use { if (it.isSuccessful) return }
+                } catch (_: IOException) {
+                    // try the next base
+                }
+            }
+        } catch (_: Exception) {
+            // Best effort: the next play attempt simply tries again.
+        }
     }
 
     /** Full-text search across the engine's provider set. */
