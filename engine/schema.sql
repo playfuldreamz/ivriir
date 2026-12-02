@@ -43,3 +43,15 @@ CREATE TABLE IF NOT EXISTS backend_state (
   last_success_at TEXT,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- Stream cache: resolved HLS URLs from the free runner (the Worker cannot fetch these itself;
+-- vidrift's origin rejects its TLS fingerprint). Clients play these directly with Media3.
+CREATE TABLE IF NOT EXISTS stream_cache (
+  tmdb_id INTEGER NOT NULL,
+  media_type TEXT NOT NULL,
+  backend TEXT NOT NULL,
+  url TEXT NOT NULL,
+  checked_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (tmdb_id, media_type, backend)
+);
+CREATE INDEX IF NOT EXISTS idx_stream_cache_lookup ON stream_cache(tmdb_id, media_type, checked_at DESC);

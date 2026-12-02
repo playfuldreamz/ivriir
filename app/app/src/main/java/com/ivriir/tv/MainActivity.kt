@@ -24,6 +24,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,12 +43,21 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.ui.PlayerView
 import androidx.tv.material3.Card
 import androidx.tv.material3.CardDefaults
 import androidx.tv.material3.MaterialTheme
@@ -76,7 +86,12 @@ class MainActivity : ComponentActivity() {
 
 private sealed interface Screen {
     data object Search : Screen
-    data class Player(val title: String, val embedUrl: String, val provider: String) : Screen
+    data class Player(
+        val title: String,
+        val embedUrl: String,
+        val hlsUrl: String?,
+        val provider: String,
+    ) : Screen
 }
 
 @Composable
@@ -85,15 +100,17 @@ private fun App() {
     BackHandler(enabled = screen is Screen.Player) { screen = Screen.Search }
 
     when (val s = screen) {
-        Screen.Search -> SearchScreen(onPlay = { title, url, provider ->
-            screen = Screen.Player(title, url, provider)
+        Screen.Search -> SearchScreen(onPlay = { title, embed, hls, provider ->
+            screen = Screen.Player(title, embed, hls, provider)
         })
-        is Screen.Player -> PlayerScreen(s.title, s.embedUrl, s.provider) { screen = Screen.Search }
+        is Screen.Player -> PlayerScreen(s.title, s.embedUrl, s.hlsUrl, s.provider) {
+            screen = Screen.Search
+        }
     }
 }
 
 @Composable
-private fun SearchScreen(onPlay: (String, String, String) -> Unit) {
+private fun SearchScreen(onPlay: (String, String, String?, String) -> Unit) {
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     var query by remember { mutableStateOf("") }
@@ -126,7 +143,7 @@ private fun SearchScreen(onPlay: (String, String, String) -> Unit) {
                     EngineApi.playOptions(item.tmdbId, item.type)
                 }
                 val best = opts.firstOrNull { it.playable } ?: opts.firstOrNull()
-                if (best != null) onPlay(item.title, best.embedUrl, best.provider)
+                if (best != null) onPlay(item.title, best.embedUrl, best.hlsUrl, best.provider)
                 else error = "no playable source for ${item.title}"
             } catch (e: Exception) {
                 error = e.message
@@ -248,9 +265,15 @@ private fun ResultRow(item: EngineApi.Item, onClick: () -> Unit) {
 private fun PlayerScreen(
     title: String,
     embedUrl: String,
+    hlsUrl: String?,
     provider: String,
     onExit: () -> Unit,
 ) {
+    // Native first (Media3 renders inside this activity - no external app, no Intent).
+    // Fall back to the vendor's WebView player only if the cached HLS URL fails.
+    var fallbackToWeb by remember { mutableStateOf(hlsUrl == null) }
+    var status by remember { mutableStateOf(if (hlsUrl == null) "resolving…" else "buffering…") }
+
     Column(Modifier.fillMaxSize().background(Color.Black)) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
@@ -258,37 +281,100 @@ private fun PlayerScreen(
         ) {
             Text(title, color = Color(0xFFE8E8F0), fontSize = 18.sp)
             Spacer(Modifier.weight(1f))
+            Text(status, color = Color(0xFF6F6F85), fontSize = 14.sp)
+            Spacer(Modifier.width(16.dp))
             Text("via $provider", color = Color(0xFF6F6F85), fontSize = 14.sp)
             Spacer(Modifier.width(16.dp))
             Text("BACK = exit", color = Color(0xFF6F6F85), fontSize = 14.sp)
         }
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                WebView(ctx).apply {
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.databaseEnabled = true
-                    settings.mediaPlaybackRequiresUserGesture = false
-                    settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                    settings.loadWithOverviewMode = true
-                    settings.useWideViewPort = true
-                    settings.userAgentString =
-                        "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) AppleWebKit/537.36 " +
-                        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                    webViewClient = WebViewClient()
-                    // The player gates some requests on the parent origin, which a bare
-                    // WebView load does not send.
-                    loadUrl(
-                        embedUrl,
-                        mapOf(
-                            "Referer" to "https://7movies.ws/",
-                            "Origin" to "https://7movies.ws",
-                        ),
-                    )
-                }
-            },
-        )
+
+        if (!fallbackToWeb && hlsUrl != null) {
+            NativePlayer(
+                hlsUrl = hlsUrl,
+                onReady = { status = "playing" },
+                onError = { msg ->
+                    status = "native failed: $msg"
+                    fallbackToWeb = true
+                },
+            )
+        } else {
+            WebPlayer(embedUrl)
+        }
     }
     BackHandler { onExit() }
+}
+
+/** Media3/ExoPlayer in-app playback. Hardware-decoded, D-pad controlled by PlayerView. */
+@Composable
+private fun NativePlayer(hlsUrl: String, onReady: () -> Unit, onError: (String) -> Unit) {
+    val context = LocalContext.current
+    val exoPlayer = remember {
+        ExoPlayer.Builder(context).build().apply {
+            playWhenReady = true
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { exoPlayer.release() }
+    }
+    LaunchedEffect(hlsUrl) {
+        // The stream host 403s any request without a Referer (measured: plain HTTP + this
+        // header returns 200 #EXTM3U). ExoPlayer must send it on every segment request.
+        val dataSource = DefaultHttpDataSource.Factory()
+            .setDefaultRequestProperties(mapOf("Referer" to "https://embed.vidrift.net/"))
+            .setUserAgent(
+                "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) AppleWebKit/537.36 " +
+                    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            )
+        val mediaSource = HlsMediaSource.Factory(dataSource)
+            .createMediaSource(MediaItem.fromUri(hlsUrl))
+        exoPlayer.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_READY) onReady()
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                onError(error.errorCodeName)
+            }
+        })
+        exoPlayer.setMediaSource(mediaSource)
+        exoPlayer.prepare()
+    }
+    AndroidView(
+        modifier = Modifier.fillMaxSize(),
+        factory = { ctx ->
+            PlayerView(ctx).apply {
+                player = exoPlayer
+                useController = true
+                controllerShowTimeoutMs = 3500
+                requestFocus()
+            }
+        },
+    )
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun WebPlayer(embedUrl: String) {
+    AndroidView(
+        modifier = Modifier.fillMaxSize(),
+        factory = { ctx ->
+            WebView(ctx).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.databaseEnabled = true
+                settings.mediaPlaybackRequiresUserGesture = false
+                settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                settings.loadWithOverviewMode = true
+                settings.useWideViewPort = true
+                settings.userAgentString =
+                    "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) AppleWebKit/537.36 " +
+                    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                webViewClient = WebViewClient()
+                loadUrl(
+                    embedUrl,
+                    mapOf("Referer" to "https://7movies.ws/", "Origin" to "https://7movies.ws"),
+                )
+            }
+        },
+    )
 }

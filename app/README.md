@@ -32,28 +32,35 @@ adb shell am start -n com.ivriir.tv/.MainActivity
 
 ## Flow
 
-Search → results (from `GET /v1/search`) → select → `GET /v1/play` returns ranked options
-→ the first playable one opens in a WebView player.
+Search → results (from `GET /v1/search`) → select → `GET /v1/play` → if the engine has a
+cached HLS URL, play it **natively with Media3/ExoPlayer inside this activity** (no external
+app, no Intent); otherwise fall back to the vendor WebView player.
+
+## Native playback
+
+- `androidx.media3:media3-exoplayer` + `media3-exoplayer-hls` + `media3-ui`, version **1.5.1**
+  (1.11.x requires compileSdk 36; this project is on 35 with AGP 8.7.3).
+- `HlsMediaSource` with a `DefaultHttpDataSource` that sends
+  `Referer: https://embed.vidrift.net/` — **without it the m3u8 returns 403** (measured).
+- Verified on device: player reaches `STATE_READY`, video renders (screencap frame diff).
 
 ## Verified on hardware (2026-12-02)
 
 Fire TV Stick 4K Max (AFTMM, Fire OS 7.1.2):
 - installs and launches (cold start ~1.8 s)
 - search renders live engine data (Dune 2021 ★7.8, Dune: Prophecy, Dune: Part Two)
-- result selection resolves play options and opens the player ("via 7movies")
-
-### Known issue
-
-The WebView player shows a black video area — the stream does not render (the player reports
-"Unable to play media", and logcat shows a Chromium SSL handshake failure). The player UI and
-provider attribution load, so this is playback, not navigation.
-
-Next step: stop relying on the vendor's WebView — have the runner resolve the HLS URL and serve
-it from the engine, then play with **Media3/ExoPlayer** (hardware decode, proper TV controls,
-no cross-origin/TLS surprises).
+- selection resolves play options and **plays video natively** ("via 7movies", status `playing`)
 
 ### Fixed on device
 
-A plain `BasicTextField` **traps D-pad focus** on TV (Down moves the caret, not the selection),
-so the user could never reach the results. Fixed with `onPreviewKeyEvent` handing Down/Up to the
-focus system. Classic example of the unintuitive-TV-UX class Ivriir targets.
+1. A plain `BasicTextField` **traps D-pad focus** on TV (Down moves the caret, not the
+   selection), so the user could never reach the results. Fixed with `onPreviewKeyEvent`
+   handing Down/Up to the focus system.
+2. Black video in the WebView player: the stream host 403s requests without a Referer. The
+   native player sends it; the WebView path is now only a fallback.
+
+### Build note
+
+This project sits in OneDrive, whose sync locks files mid-build and corrupts Gradle's
+incremental state. `layout.buildDirectory` is redirected to `C:/Users/obose/ivriir-build/app`;
+the APK lands there, not under `app/build`.

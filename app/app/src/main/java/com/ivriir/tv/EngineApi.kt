@@ -38,6 +38,7 @@ object EngineApi {
         val state: String,
         val playable: Boolean,
         val embedUrl: String,
+        val hlsUrl: String?,
     )
 
     private fun getJson(path: String): JSONObject {
@@ -93,6 +94,7 @@ object EngineApi {
                     state = o.optString("state", "unknown"),
                     playable = o.optBoolean("playable", false),
                     embedUrl = o.optString("embedUrl"),
+                    hlsUrl = if (o.isNull("hlsUrl")) null else o.optString("hlsUrl").ifEmpty { null },
                 )
             )
         }

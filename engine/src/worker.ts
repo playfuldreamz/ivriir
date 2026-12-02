@@ -317,12 +317,20 @@ export default {
           ms?: number
           detail?: string
         }>
+        streams?: Array<{
+          tmdbId?: number
+          type?: string
+          backend?: string
+          url?: string
+        }>
       } | null
       const incoming = body?.results
       const incomingBackends = body?.backends
+      const incomingStreams = body?.streams
       if ((!Array.isArray(incoming) || incoming.length === 0)
-        && (!Array.isArray(incomingBackends) || incomingBackends.length === 0)) {
-        return json({ error: 'results[] or backends[] required' }, 400)
+        && (!Array.isArray(incomingBackends) || incomingBackends.length === 0)
+        && (!Array.isArray(incomingStreams) || incomingStreams.length === 0)) {
+        return json({ error: 'results[] or backends[] or streams[] required' }, 400)
       }
 
       const now = new Date().toISOString()
@@ -332,7 +340,10 @@ export default {
       const validBackends = (Array.isArray(incomingBackends) ? incomingBackends : []).filter(
         (r) => typeof r.backend === 'string' && r.backend.length > 0,
       )
-      if (valid.length === 0 && validBackends.length === 0) {
+      const validStreams = (Array.isArray(incomingStreams) ? incomingStreams : []).filter(
+        (s) => typeof s.url === 'string' && s.url.length > 0 && typeof s.tmdbId === 'number',
+      )
+      if (valid.length === 0 && validBackends.length === 0 && validStreams.length === 0) {
         return json({ error: 'no valid results' }, 400)
       }
 
@@ -360,6 +371,20 @@ export default {
             typeof r.status === 'number' ? r.status : null,
             typeof r.ms === 'number' ? r.ms : null,
             String(r.detail ?? '').slice(0, 200),
+            now,
+          ),
+        ),
+        ...validStreams.map((s) =>
+          env.DB.prepare(
+            `INSERT INTO stream_cache (tmdb_id, media_type, backend, url, checked_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(tmdb_id, media_type, backend) DO UPDATE SET
+               url = excluded.url, checked_at = excluded.checked_at`,
+          ).bind(
+            Number(s.tmdbId),
+            String(s.type ?? 'movie').slice(0, 8),
+            String(s.backend ?? 'unknown').slice(0, 32),
+            String(s.url).slice(0, 500),
             now,
           ),
         ),
@@ -524,13 +549,48 @@ export default {
         })
         .sort((a, b) => (a.state === 'green' ? -1 : 1) - (b.state === 'green' ? -1 : 1))
 
+      // Prefer a cached HLS URL: it lets the client play natively with Media3 (no WebView).
+      const { results: cached } = await env.DB.prepare(
+        `SELECT backend, url FROM stream_cache
+         WHERE tmdb_id = ? AND media_type = ? AND checked_at >= datetime('now', '-12 hours')
+         ORDER BY checked_at DESC LIMIT 1`,
+      )
+        .bind(id, type)
+        .all<{ backend: string; url: string }>()
+      const hls = cached[0] ?? null
+
       return json({
         type,
         tmdbId: id,
         season: type === 'tv' ? season : null,
         episode: type === 'tv' ? episode : null,
-        options,
+        hlsUrl: hls?.url ?? null,
+        hlsBackend: hls?.backend ?? null,
+        options: options.map((o) => ({ ...o, hlsUrl: hls && hls.backend === o.backend ? hls.url : null })),
         primary: options.find((o) => o.playable) ?? null,
+      })
+    }
+
+    // Stream: resolved HLS URL for a title, straight from the runner's cache.
+    if (pathname === '/v1/stream') {
+      const params = new URL(request.url).searchParams
+      const tmdbId = Number(params.get('id'))
+      const type = params.get('type') === 'tv' ? 'tv' : 'movie'
+      if (!Number.isFinite(tmdbId) || tmdbId <= 0) return json({ error: 'id (tmdb) required' }, 400)
+      const { results } = await env.DB.prepare(
+        `SELECT backend, url, checked_at FROM stream_cache
+         WHERE tmdb_id = ? AND media_type = ? AND checked_at >= datetime('now', '-12 hours')
+         ORDER BY checked_at DESC LIMIT 5`,
+      )
+        .bind(tmdbId, type)
+        .all<{ backend: string; url: string; checked_at: string }>()
+      return json({
+        tmdbId,
+        type,
+        count: results.length,
+        streams: results,
+        // A null/empty list means "the runner has not resolved this title yet" - the client
+        // should fall back rather than treat the provider as broken.
       })
     }
 

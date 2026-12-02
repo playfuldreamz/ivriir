@@ -90,6 +90,15 @@ def _session(parent: str) -> requests.Session:
 
 
 @dataclass
+class StreamUrl:
+    """A resolved HLS URL the client can play natively with Media3."""
+    tmdbId: int
+    type: str
+    backend: str
+    url: str
+
+
+@dataclass
 class BackendResult:
     backend: str
     level: str
@@ -97,6 +106,48 @@ class BackendResult:
     status: int | None
     ms: int
     detail: str
+
+
+def resolve_streams_vidrift(backend: dict, canary: dict, sess: requests.Session) -> list[StreamUrl]:
+    """Resolve the actual HLS URLs for a title so the TV client can play natively."""
+    out: list[StreamUrl] = []
+    host = backend["host"]
+    try:
+        sess.get(host + backend["warm"], timeout=25)
+        qs = (
+            f"type={canary['type']}&id={canary['id']}&source=0&provider="
+            "&mobileSheets=false&fs=parent&hide=episodes&exit=1&seek=10"
+            "&autonext=1&autoskip=0&waitForGrant=0&attempt=0&shell=1"
+        )
+        r = sess.get(
+            f"{host}/api/boot/{canary['type']}/{canary['id']}?{qs}",
+            timeout=30,
+            headers={"x-embed-parent": "ivriir-engine", "Referer": host + "/"},
+        )
+        if r.status_code != 200:
+            return out
+        urls: set[str] = set()
+
+        def walk(node: object) -> None:
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    if k in ("url", "src", "file") and isinstance(v, str) and v:
+                        urls.add(v)
+                    walk(v)
+            elif isinstance(node, list):
+                for item in node:
+                    walk(item)
+
+        walk(r.json())
+        hls = [urljoin(host + "/", u) for u in urls if ".m3u8" in u]
+        for url in hls[:3]:
+            h = sess.get(url, timeout=30, headers={"Referer": host + "/"})
+            if h.status_code == 200 and "#EXTM3U" in h.text:
+                out.append(StreamUrl(canary["id"], canary["type"], backend["id"], url))
+                break
+    except Exception:  # noqa: BLE001 - stream resolution is best effort
+        pass
+    return out
 
 
 def probe_backend_vidrift(backend: dict, canary: dict, sess: requests.Session) -> BackendResult:
@@ -145,14 +196,16 @@ def probe_backend_vidrift(backend: dict, canary: dict, sess: requests.Session) -
         return BackendResult(backend["id"], "L2+", False, None, _now() - started, str(exc)[:160])
 
 
-def run_backends(backends: list[dict], canaries: list[dict]) -> list[BackendResult]:
+def run_backends(backends: list[dict], canaries: list[dict]) -> tuple[list[BackendResult], list[StreamUrl]]:
     out: list[BackendResult] = []
+    streams: list[StreamUrl] = []
     for backend in backends:
         sess = _session("ivriir-engine")
         for canary in canaries:
             if backend["type"] == "vidrift-boot":
                 out.append(probe_backend_vidrift(backend, canary, sess))
-    return out
+                streams.extend(resolve_streams_vidrift(backend, canary, sess))
+    return out, streams
 
 
 def probe_vidrift(provider: dict, canary: dict, sess: requests.Session) -> Result:
@@ -267,11 +320,14 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     results = run(PROVIDERS, CANARIES)
-    backend_results = run_backends(BACKENDS, CANARIES)
+    backend_results, streams = run_backends(BACKENDS, CANARIES)
 
     print("--- backends ---")
     for b in backend_results:
         print(f"{'PASS' if b.ok else 'FAIL'}  {b.level:<4} {b.backend:<15} {b.ms:>6}ms  {b.detail}")
+    print("--- stream cache ---")
+    for s in streams:
+        print(f"  {s.type}/{s.tmdbId} @ {s.backend}: {s.url[-52:]}")
     print("--- frontends ---")
     for r in results:
         print(f"{'PASS' if r.ok else 'FAIL'}  {r.level:<4} {r.provider:<15} {r.ms:>6}ms  {r.detail}")
@@ -295,6 +351,7 @@ def main(argv: list[str]) -> int:
         "runner": "github-actions",
         "results": [asdict(r) for r in results],
         "backends": [asdict(b) for b in backend_results],
+        "streams": [asdict(s) for s in streams],
     }
     resp = requests.post(
         args.ingest_url,
