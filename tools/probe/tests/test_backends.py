@@ -18,10 +18,12 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import backends as _b  # noqa: E402
 from backends import (  # noqa: E402
     BACKENDS,
     ResolveRequest,
     StreamUrl,
+    BrowserBackend,
     VidriftBackend,
     VixsrcBackend,
     collect_candidates,
@@ -252,9 +254,10 @@ def test_vixsrc_returns_empty_when_embed_lacks_master_playlist():
     assert VixsrcBackend().resolve(ResolveRequest(1, "movie"), session) == []
 
 
-def test_registry_order_is_vidrift_then_vixsrc():
-    assert [b.id for b in BACKENDS] == ["vidrift", "vixsrc"], (
-        "vidrift serves the bulk of the catalogue; vixsrc is the coverage fallback"
+def test_registry_order_priority():
+    ids = [b.id for b in BACKENDS]
+    assert ids[:2] == ["vidrift", "vixsrc"], (
+        "vidrift serves the bulk of the catalogue; vixsrc is the fast coverage fallback"
     )
 
 
@@ -272,6 +275,62 @@ def test_coverage_case_vidrift_misses_but_vixsrc_serves():
     assert got == [], "precondition: vidrift has nothing for this title"
     got2 = VixsrcBackend().resolve(ResolveRequest(157336, "movie"), session)
     assert [s.backend for s in got2] == ["vixsrc"]
+
+
+# --------------------------------------------------------- browser backend
+
+def test_browser_backend_page_urls():
+    b = BrowserBackend()
+    movie = b.page_url(ResolveRequest(157336, "movie"))
+    tv = b.page_url(ResolveRequest(1399, "tv", 2, 5))
+    assert movie.startswith("https://cinesrc.st/embed/movie/157336")
+    assert tv.startswith("https://cinesrc.st/embed/tv/1399/2/5")
+    assert "subtitlelang=English" in movie
+
+
+def test_browser_backend_returns_verified_stream(monkeypatch):
+    captured = {}
+
+    def fake_run(page_url, timeout_ms=50000):
+        captured["page"] = page_url
+        return {
+            "url": "https://nebula.bright67.online/hls/abc-123/master.m3u8",
+            "referer": page_url,
+        }
+
+    monkeypatch.setattr(_b, "run_browser_resolve", fake_run)
+    monkeypatch.setattr(_b, "verify_media", lambda session, url, ref: True)
+
+    got = BrowserBackend().resolve(ResolveRequest(157336, "movie"), FakeSession({}))
+    assert [s.backend for s in got] == ["cinesrc"]
+    assert got[0].url.endswith("master.m3u8")
+    assert "cinesrc.st/embed/movie/157336" in captured["page"]
+
+
+def test_browser_backend_returns_empty_when_browser_unavailable(monkeypatch):
+    monkeypatch.setattr(_b, "run_browser_resolve", lambda page_url, timeout_ms=50000: None)
+    assert BrowserBackend().resolve(ResolveRequest(157336), FakeSession({})) == []
+
+
+def test_browser_backend_ignores_unrelated_url(monkeypatch):
+    monkeypatch.setattr(_b, "run_browser_resolve",
+                        lambda page_url, timeout_ms=50000: {"url": "https://ads.example/x.jpg"})
+    monkeypatch.setattr(_b, "verify_media", lambda *a: True)
+    assert BrowserBackend().resolve(ResolveRequest(157336), FakeSession({})) == []
+
+
+def test_browser_backend_respects_failed_verification(monkeypatch):
+    monkeypatch.setattr(_b, "run_browser_resolve",
+                        lambda page_url, timeout_ms=50000: {"url": "https://nebula.bright67.online/hls/x/master.m3u8"})
+    monkeypatch.setattr(_b, "verify_media", lambda *a: False)
+    assert BrowserBackend().resolve(ResolveRequest(157336), FakeSession({})) == []
+
+
+def test_registry_includes_browser_backend_last():
+    ids = [b.id for b in BACKENDS]
+    assert ids == ["vidrift", "vixsrc", "cinesrc"], (
+        "browser-based resolution is slowest, so it must be the last resort"
+    )
 
 
 # ------------------------------------------------------------ live smoke

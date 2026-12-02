@@ -219,8 +219,75 @@ class VixsrcBackend:
         return []
 
 
+class BrowserBackend:
+    """Backend whose stream URL only exists after its player JS runs.
+
+    cinesrc.st (used by shuttletv) protects its API with RSA + staged AES challenges and an
+    obfuscated decryptor (`/donut.js`), so replaying the handshake in Python is a trap. Instead
+    we drive a headless Chrome (puppeteer-core, already installed in CI) to load the embed page
+    and capture the first media response. Works for any similar backend by swapping `page_url`.
+    """
+
+    id = "cinesrc"
+    embed = "https://cinesrc.st/embed/{kind}/{tmdb_id}{tail}"
+    media_host = "nebula.bright67.online"
+
+    def page_url(self, req: ResolveRequest) -> str:
+        kind = "tv" if req.media_type == "tv" else "movie"
+        tail = f"/{req.season}/{req.episode}" if req.media_type == "tv" else ""
+        return self.embed.format(kind=kind, tmdb_id=req.tmdb_id, tail=tail) + (
+            "?back=close&subtitles=auto&subtitlelang=English"
+        )
+
+    def resolve(self, req: ResolveRequest, session: requests.Session) -> list[StreamUrl]:
+        page = self.page_url(req)
+        try:
+            out = run_browser_resolve(page)
+        except Exception:  # noqa: BLE001 - browser resolution is best effort
+            return []
+        if not out or not out.get("url"):
+            return []
+        url = str(out["url"])
+        if self.media_host not in url and ".m3u8" not in url:
+            return []
+        referer = str(out.get("referer") or page)
+        if verify_media(session, url, referer):
+            return [StreamUrl(req.tmdb_id, req.media_type, self.id, url, referer)]
+        return []
+
+
+def run_browser_resolve(page_url: str, timeout_ms: int = 50000) -> dict | None:
+    """Run browser_resolve.js with node and return its JSON (None when unavailable)."""
+    import json
+    import os
+    import shutil
+    import subprocess
+
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "browser_resolve.js")
+    if not os.path.exists(script):
+        return None
+    node = os.environ.get("NODE_BIN") or shutil.which("node")
+    if not node:
+        return None
+    try:
+        proc = subprocess.run(
+            [node, script, "--url", page_url, "--timeout", str(timeout_ms)],
+            capture_output=True,
+            text=True,
+            timeout=(timeout_ms / 1000) + 30,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        return json.loads(proc.stdout)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 # Registry: resolution tries these in order (coverage first, then the fallback).
-BACKENDS: list[Backend] = [VidriftBackend(), VixsrcBackend()]
+BACKENDS: list[Backend] = [VidriftBackend(), VixsrcBackend(), BrowserBackend()]
 
 
 def resolve_with_all(

@@ -1,0 +1,8 @@
+{
+  "name": "ivriir-probe",
+  "private": true,
+  "type": "commonjs",
+  "dependencies": {
+    "puppeteer-core": "^25.19.0"
+  }
+}

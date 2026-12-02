@@ -28,8 +28,17 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Install runner deps
         run: pip install --quiet curl_cffi pytest
+
+      - name: Browser resolver deps (headless Chrome for hard backends)
+        # cinesrc & co. only expose their stream URL after their player JS runs. ubuntu-latest
+        # ships google-chrome-stable, so puppeteer-core drives it without downloading one.
+        run: npm install --prefix tools/probe --silent --no-fund --no-audit puppeteer-core
 
       - name: Backend interface tests
         # Offline contract tests for the backend layer (candidate selection, filtering,
