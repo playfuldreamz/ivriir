@@ -29,7 +29,12 @@ jobs:
           python-version: "3.12"
 
       - name: Install runner deps
-        run: pip install --quiet curl_cffi
+        run: pip install --quiet curl_cffi pytest
+
+      - name: Backend interface tests
+        # Offline contract tests for the backend layer (candidate selection, filtering,
+        # verification, fallback order). Fast and network-free.
+        run: python -m pytest tools/probe/tests -q
 
       - name: Run probes and ingest
         env:

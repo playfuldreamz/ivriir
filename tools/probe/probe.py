@@ -28,6 +28,8 @@ from urllib.parse import urljoin
 
 from curl_cffi import requests
 
+from backends import BACKENDS as BACKEND_IMPLS, ResolveRequest, StreamUrl, resolve_with_all
+
 # Canaries: stable, well-known titles with fixed TMDB ids.
 CANARIES = [
     {"type": "movie", "id": 1153576, "label": "Street Fighter (2026)"},
@@ -223,33 +225,14 @@ def _collect_streams(payload: dict) -> list[str]:
 
 
 def resolve_streams_vidrift(backend: dict, canary: dict, sess: requests.Session) -> list[StreamUrl]:
-    """Resolve playable URLs for a title (HLS or progressive MP4)."""
-    out: list[StreamUrl] = []
-    host = backend["host"]
-    try:
-        sess.get(host + backend["warm"], timeout=25)
-        qs = (
-            f"type={canary['type']}&id={canary['id']}&source=0&provider="
-            "&mobileSheets=false&fs=parent&hide=episodes&exit=1&seek=10"
-            "&autonext=1&autoskip=0&waitForGrant=0&attempt=0&shell=1"
-        )
-        r = sess.get(
-            f"{host}/api/boot/{canary['type']}/{canary['id']}?{qs}",
-            timeout=30,
-            headers={"x-embed-parent": "ivriir-engine", "Referer": host + "/"},
-        )
-        if r.status_code != 200:
-            return out
-        payload = r.json()
-        for raw in _collect_streams(payload)[:4]:
-            url = urljoin(host + "/", raw)
-            if _verify_media_url(sess, url, host + "/"):
-                out.append(StreamUrl(canary["id"], canary["type"], backend["id"], url))
-                break
-    except Exception:  # noqa: BLE001 - stream resolution is best effort
-        pass
-    return out
-
+    """Resolve via the tested backend interface (kept name for call sites)."""
+    req = ResolveRequest(
+        tmdb_id=int(canary["id"]),
+        media_type=canary.get("type", "movie"),
+        season=int(canary.get("season", 1) or 1),
+        episode=int(canary.get("episode", 1) or 1),
+    )
+    return resolve_with_all(req, BACKEND_IMPLS)
 
 def probe_backend_vidrift(backend: dict, canary: dict, sess: requests.Session) -> BackendResult:
     """Probe the backend itself (not any particular frontend)."""
@@ -434,7 +417,7 @@ def main(argv: list[str]) -> int:
         base = args.ingest_url.rsplit("/v1/", 1)[0]
         rows = fetch_rows(base)
         if rows:
-            already = {(s.type, int(s.tmdbId)) for s in streams}
+            already = {(s.media_type, int(s.tmdb_id)) for s in streams}
             warm = run_warm(rows, BACKENDS[0], already)
             print(f"--- home rows: {len(rows)} titles, warmed {len(warm)} ---")
             streams.extend(warm)
@@ -444,7 +427,7 @@ def main(argv: list[str]) -> int:
         print(f"{'PASS' if b.ok else 'FAIL'}  {b.level:<4} {b.backend:<15} {b.ms:>6}ms  {b.detail}")
     print("--- stream cache ---")
     for s in streams:
-        print(f"  {s.type}/{s.tmdbId} @ {s.backend}: {s.url[-52:]}")
+        print(f"  {s.media_type}/{s.tmdb_id} @ {s.backend}: {s.url[-52:]}")
     print("--- frontends ---")
     for r in results:
         print(f"{'PASS' if r.ok else 'FAIL'}  {r.level:<4} {r.provider:<15} {r.ms:>6}ms  {r.detail}")

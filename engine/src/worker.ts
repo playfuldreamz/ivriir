@@ -688,6 +688,9 @@ export default {
          VALUES (?, ?, ?, datetime('now'))
          ON CONFLICT(tmdb_id, media_type) DO UPDATE SET
            requested_at = CASE WHEN resolved_at IS NULL THEN datetime('now') ELSE requested_at END,
+           -- A real user asking again means "retry": attempts may have been burned against
+           -- a backend that has since been joined by others.
+           attempts = CASE WHEN resolved_at IS NULL THEN 0 ELSE attempts END,
            title = COALESCE(excluded.title, title)`,
       )
         .bind(tmdbId, type, String(body?.title ?? '').slice(0, 160) || null)

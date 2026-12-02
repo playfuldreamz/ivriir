@@ -1,0 +1,233 @@
+"""Backend interface for Ivriir stream resolution.
+
+A *backend* is the thing that actually serves video bytes (vidrift, and whatever we add
+next). Frontends/sites are just skins over backends, so the engine tracks health and
+streams per backend, not per site.
+
+Every backend must be able to answer one question:
+
+    given (tmdb_id, type, season, episode) -> a list of playable media URLs, or nothing
+
+Resolution runs on machines that can impersonate a browser's TLS fingerprint (curl_cffi),
+because several of these origins reject plain clients. The Worker cannot do this, which is
+why the runner exists.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Protocol
+from urllib.parse import urljoin
+
+from curl_cffi import requests
+
+USER_AGENT = (
+    "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+
+@dataclass(frozen=True)
+class ResolveRequest:
+    tmdb_id: int
+    media_type: str = "movie"      # "movie" | "tv"
+    season: int = 1
+    episode: int = 1
+    title: str | None = None
+
+    @property
+    def key(self) -> tuple[str, int]:
+        return (self.media_type, self.tmdb_id)
+
+
+@dataclass(frozen=True)
+class StreamUrl:
+    tmdb_id: int
+    media_type: str
+    backend: str
+    url: str
+
+
+class Backend(Protocol):
+    """One video source. Implementations must be side-effect free apart from HTTP."""
+
+    id: str
+
+    def resolve(self, req: ResolveRequest, session: requests.Session) -> list[StreamUrl]:
+        """Return playable URLs for the request (best first). Empty list = not available."""
+        ...
+
+
+def new_session() -> requests.Session:
+    s = requests.Session(impersonate="chrome")
+    s.headers.update({"Accept-Language": "en-US,en;q=0.9", "User-Agent": USER_AGENT})
+    return s
+
+
+def is_media_url(url: str) -> bool:
+    """True for playable media; excludes subtitles, images and JSON sidecars."""
+    low = url.lower()
+    if "/subtitles/" in low or low.endswith((".vtt", ".srt", ".json", ".png", ".jpg")):
+        return False
+    return ".m3u8" in low or low.endswith(".mp4") or ".mp4?" in low
+
+
+def verify_media(session: requests.Session, url: str, referer: str) -> bool:
+    """A URL counts only if it actually serves playable bytes."""
+    try:
+        if ".m3u8" in url:
+            r = session.get(url, timeout=30, headers={"Referer": referer})
+            return r.status_code == 200 and "#EXTM3U" in r.text
+        # Progressive MP4: range request keeps it cheap.
+        r = session.get(url, timeout=30, headers={"Referer": referer, "Range": "bytes=0-1023"})
+        return r.status_code in (200, 206) and len(r.content) > 0
+    except Exception:  # noqa: BLE001 - any transport failure means "not playable here"
+        return False
+
+
+def collect_candidates(payload: dict) -> list[str]:
+    """Pick candidate media URLs out of a backend payload, HLS first.
+
+    Payload shapes vary. Known shapes handled here:
+      * {"meta": {"orionStreams": [{"url": ...}]}}     (vidrift)
+      * any nested {"url"|"src"|"file": "..."}          (generic)
+    """
+    ordered: list[str] = []
+    for item in (payload.get("meta") or {}).get("orionStreams") or []:
+        if isinstance(item, dict) and item.get("url"):
+            ordered.append(str(item["url"]))
+
+    found: set[str] = set()
+
+    def walk(node: object) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k in ("url", "src", "file") and isinstance(v, str) and v:
+                    found.add(v)
+                walk(v)
+        elif isinstance(node, list):
+            for child in node:
+                walk(child)
+
+    walk(payload)
+    ordered.extend(sorted(found))
+    hls = [u for u in ordered if ".m3u8" in u.lower()]
+    rest = [u for u in ordered if ".m3u8" not in u.lower()]
+    seen: set[str] = set()
+    out: list[str] = []
+    for url in hls + rest:
+        if is_media_url(url) and url not in seen:
+            seen.add(url)
+            out.append(url)
+    return out
+
+
+class VidriftBackend:
+    """vidrift: the backend behind 7movies/sweetfox and most of the registry.
+
+    Flow: warm the player origin (sets its Cloudflare cookie), POST-less boot query returns
+    metadata + `orionStreams`, then verify one URL serves bytes.
+    """
+
+    id = "vidrift"
+    host = "https://embed.vidrift.net"
+    warm_path = "/embed2/play"
+
+    def boot_url(self, req: ResolveRequest) -> str:
+        qs = (
+            f"type={req.media_type}&id={req.tmdb_id}&source=0&provider="
+            "&mobileSheets=false&fs=parent&hide=episodes&exit=1&seek=10"
+            "&autonext=1&autoskip=0&waitForGrant=0&attempt=0&shell=1"
+        )
+        if req.media_type == "tv":
+            qs += f"&season={req.season}&episode={req.episode}"
+        return f"{self.host}/api/boot/{req.media_type}/{req.tmdb_id}?{qs}"
+
+    def resolve(self, req: ResolveRequest, session: requests.Session) -> list[StreamUrl]:
+        try:
+            session.get(self.host + self.warm_path, timeout=25)
+            r = session.get(
+                self.boot_url(req),
+                timeout=30,
+                headers={"x-embed-parent": "ivriir-engine", "Referer": self.host + "/"},
+            )
+            if r.status_code != 200:
+                return []
+            payload = r.json()
+        except Exception:  # noqa: BLE001
+            return []
+
+        for raw in collect_candidates(payload)[:4]:
+            url = urljoin(self.host + "/", raw)
+            if verify_media(session, url, self.host + "/"):
+                return [StreamUrl(req.tmdb_id, req.media_type, self.id, url)]
+        return []
+
+
+class VixsrcBackend:
+    """vixsrc.to - clean REST API keyed on plain TMDB ids.
+
+    Two hops:
+      GET /api/{movie|tv}/{tmdb}[ /season/episode]  -> {"src": "/embed/<id>?token=..."}
+      GET <embed page>                              -> window.masterPlaylist{token,expires,url}
+      GET <playlist url>?token=&expires=&lang=en    -> #EXTM3U
+
+    Carries titles vidrift does not (e.g. Interstellar 157336), so it is the coverage
+    fallback rather than the primary.
+    """
+
+    id = "vixsrc"
+    host = "https://vixsrc.to"
+
+    def api_path(self, req: ResolveRequest) -> str:
+        if req.media_type == "tv":
+            return f"/api/tv/{req.tmdb_id}/{req.season}/{req.episode}"
+        return f"/api/movie/{req.tmdb_id}"
+
+    def page_path(self, req: ResolveRequest) -> str:
+        if req.media_type == "tv":
+            return f"/tv/{req.tmdb_id}/{req.season}/{req.episode}"
+        return f"/movie/{req.tmdb_id}"
+
+    def resolve(self, req: ResolveRequest, session: requests.Session) -> list[StreamUrl]:
+        try:
+            page = self.host + self.page_path(req)
+            session.get(self.host + "/", timeout=20)
+            r = session.get(self.host + self.api_path(req), timeout=25, headers={"Referer": page})
+            if r.status_code != 200:
+                return []
+            src = (r.json() or {}).get("src") or ""
+            if not src:
+                return []
+            embed = urljoin(self.host + "/", src)
+            e = session.get(embed, timeout=25, headers={"Referer": page})
+            if e.status_code != 200:
+                return []
+            tok = re.search(r"'token':\s*'([0-9a-f]+)'", e.text)
+            exp = re.search(r"'expires':\s*'(\d+)'", e.text)
+            url = re.search(r"url:\s*'(https://[^']+/playlist/\d+)'", e.text)
+            if not (tok and exp and url):
+                return []
+            playlist = f"{url.group(1)}?token={tok.group(1)}&expires={exp.group(1)}&lang=en"
+            if verify_media(session, playlist, embed):
+                return [StreamUrl(req.tmdb_id, req.media_type, self.id, playlist)]
+        except Exception:  # noqa: BLE001
+            return []
+        return []
+
+
+# Registry: resolution tries these in order (coverage first, then the fallback).
+BACKENDS: list[Backend] = [VidriftBackend(), VixsrcBackend()]
+
+
+def resolve_with_all(
+    req: ResolveRequest, backends: list[Backend] | None = None
+) -> list[StreamUrl]:
+    """Try every backend until one produces a verified stream."""
+    session = new_session()
+    for backend in backends if backends is not None else BACKENDS:
+        got = backend.resolve(req, session)
+        if got:
+            return got
+    return []
