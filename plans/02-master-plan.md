@@ -185,11 +185,11 @@ rank = qualityScore (resolution, codec, bitrate) × providerHealth
 | Layer | Choice | Why |
 |---|---|---|
 | Client | **Kotlin + Jetpack Compose for TV + Media3/ExoPlayer** | Native leanback/focus handling, ExoPlayer HLS mastery, best Fire OS compat. Flutter's TV story is weaker. |
-| Engine | **TypeScript (Node 22) + Fastify** | P-Stream ecosystem is JS; Playwright fallback for hostile providers; one language across adapters. |
-| Storage | SQLite (start) → Postgres (scale) | Simple ops; registry itself is git-tracked JSON. |
-| Scheduler | node-cron / BullMQ | Probe cadence management. |
-| Metadata | TMDB API | Don't scrape provider metadata; map IDs (Stremio-style). |
-| Hosting | One small VPS + Cloudflare | Cheap, movable (legal posture), easy domain rotation. |
+| Engine | **TypeScript on Cloudflare Workers** | P-Stream ecosystem is JS; free tier, zero-ops, cron built in; Playwright-free for v0 (P-Stream forks are JSON APIs) |
+| Storage | **D1 (Cloudflare's SQLite)** | Same SQLite schema, distributed; registry itself stays git-tracked JSON |
+| Scheduler | **Cron Triggers** | Native scheduled probes; paid plan ($5/mo) only if CPU limits bite |
+| Metadata | TMDB API | Don't scrape provider metadata; map IDs (Stremio-style). Keys live as engine secrets — never in the APK |
+| Hosting | **Cloudflare (Workers + D1)** | $0 MVP, no server to manage, no fixed IP (legal posture); workers.dev subdomain works before the domain is registered |
 
 ---
 
@@ -208,7 +208,8 @@ rank = qualityScore (resolution, codec, bitrate) × providerHealth
 |---|---|
 | ACE / legal enforcement | Server-side abstraction, movable backend, store-less distribution, jurisdiction-aware hosting |
 | Domain churn | Mirror tracking + auto-promotion + ingestion of provider status pages |
-| Embed obfuscation / hostile sites | Playwright fallback adapter; quarantine workflow |
+| Embed obfuscation / hostile sites | CF Browser Rendering fallback ($5/mo); quarantine workflow |
+| Workers egress IPs challenged by providers | Phase 1 spike: verify all 13 v0 providers reachable from Workers; fallback = Browser Rendering or tiny probe-runner VPS |
 | Rate limiting by providers | Distributed probe timing, caching, per-domain politeness |
 | Low-end Fire TV perf | Thin client; all resolution/extraction server-side |
 | Single maintainer bus factor | Everything git-tracked + documented from day 1 (this folder) |

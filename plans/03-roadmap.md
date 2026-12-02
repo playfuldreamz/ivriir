@@ -18,7 +18,8 @@
 
 ## Phase 1 — Health engine MVP (week 1–3)
 
-- [ ] Engine skeleton: Fastify + SQLite + cron.
+- [ ] Engine skeleton: Cloudflare Workers + D1 + Cron Triggers (wrangler dev/deploy).
+- [ ] **Workers egress spike:** verify all 13 v0 providers are reachable + scrapable from Workers' egress IPs (fallback: CF Browser Rendering or probe-runner VPS).
 - [ ] L1 probe (canary search) + L2 probe (full path) for `pstream-v2` adapters.
 - [ ] Scoring + state machine (green/yellow/red) + `GET /v1/registry`.
 - [ ] Ops alerting to Discord/Telegram on state changes.
