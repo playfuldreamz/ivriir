@@ -1,0 +1,427 @@
+[
+    {
+        "id":  "7movies",
+        "name":  "7Movies",
+        "kind":  "pstream-fork",
+        "tier":  "aggregator",
+        "domains":  [
+                        "7movies.ws",
+                        "7movies.ac",
+                        "7shows.st"
+                    ],
+        "domainSources":  [
+                              "https://7domains.fans/",
+                              "https://fmhy.net/video"
+                          ],
+        "language":  [
+                         "en"
+                     ],
+        "nsfw":  false,
+        "capabilities":  {
+                             "movies":  true,
+                             "tv":  true,
+                             "subs":  true,
+                             "maxQuality":  "4k",
+                             "adToggle":  true
+                         },
+        "adapter":  {
+                        "type":  "pstream-v2",
+                        "config":  {
+                                       "embedPlayer":  "vidrift"
+                                   }
+                    },
+        "discoveredFrom":  "fmhy:streaming:superstar",
+        "addedAt":  "2026-12-02",
+        "notes":  "FMHY superstar. 7shows.st = same library, new design. Ships its own embed player (vidrift.net). Announces domain changes via Discord/Telegram; canonical list at 7domains.fans."
+    },
+    {
+        "id":  "arrowtv",
+        "name":  "ArrowTV",
+        "kind":  "pstream-fork",
+        "tier":  "aggregator",
+        "domains":  [
+                        "arrowtv.net",
+                        "arrowtv.st"
+                    ],
+        "domainSources":  [
+                              "https://fmhy.net/video"
+                          ],
+        "language":  [
+                         "en"
+                     ],
+        "nsfw":  false,
+        "capabilities":  {
+                             "movies":  true,
+                             "tv":  true,
+                             "subs":  true,
+                             "maxQuality":  "4k",
+                             "adToggle":  true
+                         },
+        "adapter":  {
+                        "type":  "pstream-v2",
+                        "config":  {
+
+                                   }
+                    },
+        "discoveredFrom":  "fmhy:streaming:superstar",
+        "addedAt":  "2026-12-02",
+        "notes":  "FMHY superstar. Alternate brands: Cinezo (cinezo.st), Flikhub (flikhub.net)."
+    },
+    {
+        "id":  "atlantic",
+        "name":  "Atlantic",
+        "kind":  "pstream-fork",
+        "tier":  "aggregator",
+        "domains":  [
+                        "atlantic.bz"
+                    ],
+        "domainSources":  [
+                              "https://fmhy.net/video"
+                          ],
+        "language":  [
+                         "en"
+                     ],
+        "nsfw":  false,
+        "capabilities":  {
+                             "movies":  true,
+                             "tv":  true,
+                             "subs":  true,
+                             "maxQuality":  "4k",
+                             "adToggle":  true
+                         },
+        "adapter":  {
+                        "type":  "pstream-v2",
+                        "config":  {
+
+                                   }
+                    },
+        "discoveredFrom":  "fmhy:streaming:superstar",
+        "addedAt":  "2026-12-02",
+        "notes":  "FMHY superstar. Alternate brand: fprime (fprime.at). Ships an official Android APK (atlantic.bz/android) â€” study it for TV UX patterns."
+    },
+    {
+        "id":  "catflix",
+        "name":  "Catflix",
+        "kind":  "pstream-fork",
+        "tier":  "aggregator",
+        "domains":  [
+                        "catflix.mov"
+                    ],
+        "domainSources":  [
+                              "https://fmhy.net/video"
+                          ],
+        "language":  [
+                         "en"
+                     ],
+        "nsfw":  false,
+        "capabilities":  {
+                             "movies":  true,
+                             "tv":  true,
+                             "subs":  true,
+                             "maxQuality":  "4k",
+                             "adToggle":  false
+                         },
+        "adapter":  {
+                        "type":  "pstream-v2",
+                        "config":  {
+
+                                   }
+                    },
+        "discoveredFrom":  "fmhy:streaming:superstar",
+        "addedAt":  "2026-12-02",
+        "notes":  "FMHY superstar. 4K / external subs; no ad-toggle listed on FMHY (2026-12-02)."
+    },
+    {
+        "id":  "cinejoy",
+        "name":  "Cinejoy",
+        "kind":  "pstream-fork",
+        "tier":  "aggregator",
+        "domains":  [
+                        "cinejoy.pk"
+                    ],
+        "domainSources":  [
+                              "https://fmhy.net/video"
+                          ],
+        "language":  [
+                         "en"
+                     ],
+        "nsfw":  false,
+        "capabilities":  {
+                             "movies":  true,
+                             "tv":  true,
+                             "subs":  true,
+                             "maxQuality":  "4k",
+                             "adToggle":  true
+                         },
+        "adapter":  {
+                        "type":  "pstream-v2",
+                        "config":  {
+
+                                   }
+                    },
+        "discoveredFrom":  "fmhy:streaming:superstar",
+        "addedAt":  "2026-12-02",
+        "notes":  "FMHY superstar. 4K / dual audio / external subs / ad-toggle."
+    },
+    {
+        "id":  "cinelite",
+        "name":  "CineLite",
+        "kind":  "pstream-fork",
+        "tier":  "aggregator",
+        "domains":  [
+                        "cinelite.xyz"
+                    ],
+        "domainSources":  [
+                              "https://rentry.co/cinelite",
+                              "https://fmhy.net/video"
+                          ],
+        "language":  [
+                         "en"
+                     ],
+        "nsfw":  false,
+        "capabilities":  {
+                             "movies":  true,
+                             "tv":  true,
+                             "subs":  true,
+                             "maxQuality":  "4k",
+                             "adToggle":  true
+                         },
+        "adapter":  {
+                        "type":  "pstream-v2",
+                        "config":  {
+
+                                   }
+                    },
+        "discoveredFrom":  "fmhy:streaming:superstar",
+        "addedAt":  "2026-12-02",
+        "notes":  "FMHY superstar. Maintains its own status page (rentry.co/cinelite) â€” good domain-churn source for the health engine."
+    },
+    {
+        "id":  "flystream",
+        "name":  "FlyStream",
+        "kind":  "pstream-fork",
+        "tier":  "aggregator",
+        "domains":  [
+                        "flystream.net",
+                        "flystream.pk"
+                    ],
+        "domainSources":  [
+                              "https://fmhy.net/video"
+                          ],
+        "language":  [
+                         "en"
+                     ],
+        "nsfw":  false,
+        "capabilities":  {
+                             "movies":  true,
+                             "tv":  true,
+                             "subs":  true,
+                             "maxQuality":  "4k",
+                             "adToggle":  true
+                         },
+        "adapter":  {
+                        "type":  "pstream-v2",
+                        "config":  {
+
+                                   }
+                    },
+        "discoveredFrom":  "fmhy:streaming:superstar",
+        "addedAt":  "2026-12-02",
+        "notes":  "FMHY superstar. Publishes official Android apps (flystream.net/apps) â€” useful as a reference TV client. Subreddit r/FlyStream + Discord."
+    },
+    {
+        "id":  "movy",
+        "name":  "Movy",
+        "kind":  "pstream-fork",
+        "tier":  "aggregator",
+        "domains":  [
+                        "movy.sx"
+                    ],
+        "domainSources":  [
+                              "https://fmhy.net/video"
+                          ],
+        "language":  [
+                         "en"
+                     ],
+        "nsfw":  false,
+        "capabilities":  {
+                             "movies":  true,
+                             "tv":  true,
+                             "subs":  true,
+                             "maxQuality":  "4k",
+                             "adToggle":  true
+                         },
+        "adapter":  {
+                        "type":  "pstream-v2",
+                        "config":  {
+
+                                   }
+                    },
+        "discoveredFrom":  "fmhy:streaming:superstar",
+        "addedAt":  "2026-12-02",
+        "notes":  "FMHY superstar. Alternate brand: Racz (racz.to)."
+    },
+    {
+        "id":  "popcornmovies",
+        "name":  "PopcornMovies",
+        "kind":  "pstream-fork",
+        "tier":  "aggregator",
+        "domains":  [
+                        "popcornmovies.st"
+                    ],
+        "domainSources":  [
+                              "https://fmhy.net/video"
+                          ],
+        "language":  [
+                         "en"
+                     ],
+        "nsfw":  false,
+        "capabilities":  {
+                             "movies":  true,
+                             "tv":  true,
+                             "subs":  true,
+                             "maxQuality":  "4k",
+                             "adToggle":  true
+                         },
+        "adapter":  {
+                        "type":  "pstream-v2",
+                        "config":  {
+
+                                   }
+                    },
+        "discoveredFrom":  "fmhy:streaming:superstar",
+        "addedAt":  "2026-12-02",
+        "notes":  "FMHY superstar. Alternate brand: BingeBox (bingebox.ac)."
+    },
+    {
+        "id":  "shuttletv",
+        "name":  "ShuttleTV",
+        "kind":  "pstream-fork",
+        "tier":  "aggregator",
+        "domains":  [
+                        "shuttletv.pk",
+                        "shuttletv.me"
+                    ],
+        "domainSources":  [
+                              "https://fmhy.net/video"
+                          ],
+        "language":  [
+                         "en"
+                     ],
+        "nsfw":  false,
+        "capabilities":  {
+                             "movies":  true,
+                             "tv":  true,
+                             "subs":  true,
+                             "maxQuality":  "4k",
+                             "adToggle":  true
+                         },
+        "adapter":  {
+                        "type":  "pstream-v2",
+                        "config":  {
+
+                                   }
+                    },
+        "discoveredFrom":  "fmhy:streaming:superstar",
+        "addedAt":  "2026-12-02",
+        "notes":  "FMHY superstar. 4K / dual audio / external subs / ad-toggle. Active Discord community."
+    },
+    {
+        "id":  "sweetfox",
+        "name":  "SweetFox",
+        "kind":  "pstream-fork",
+        "tier":  "aggregator",
+        "domains":  [
+                        "sweetfox.st",
+                        "sweetfox.app"
+                    ],
+        "domainSources":  [
+                              "https://fmhy.net/video"
+                          ],
+        "language":  [
+                         "en"
+                     ],
+        "nsfw":  false,
+        "capabilities":  {
+                             "movies":  true,
+                             "tv":  true,
+                             "subs":  true,
+                             "maxQuality":  "4k",
+                             "adToggle":  true
+                         },
+        "adapter":  {
+                        "type":  "pstream-v2",
+                        "config":  {
+
+                                   }
+                    },
+        "discoveredFrom":  "fmhy:streaming:superstar",
+        "addedAt":  "2026-12-02",
+        "notes":  "FMHY superstar. Alternate brand: 111flix (111flix.net)."
+    },
+    {
+        "id":  "vivarium",
+        "name":  "Vivarium",
+        "kind":  "pstream-fork",
+        "tier":  "aggregator",
+        "domains":  [
+                        "vivarium.st",
+                        "vivarium.cx"
+                    ],
+        "domainSources":  [
+                              "https://fmhy.net/video"
+                          ],
+        "language":  [
+                         "en"
+                     ],
+        "nsfw":  false,
+        "capabilities":  {
+                             "movies":  true,
+                             "tv":  true,
+                             "subs":  true,
+                             "maxQuality":  "4k",
+                             "adToggle":  true
+                         },
+        "adapter":  {
+                        "type":  "pstream-v2",
+                        "config":  {
+
+                                   }
+                    },
+        "discoveredFrom":  "fmhy:streaming:superstar",
+        "addedAt":  "2026-12-02",
+        "notes":  "FMHY superstar. Alternate brand: Sinya (sinya.st)."
+    },
+    {
+        "id":  "vumeto",
+        "name":  "Vumeto",
+        "kind":  "pstream-fork",
+        "tier":  "aggregator",
+        "domains":  [
+                        "vumeto.live"
+                    ],
+        "domainSources":  [
+                              "https://fmhy.net/video"
+                          ],
+        "language":  [
+                         "en"
+                     ],
+        "nsfw":  false,
+        "capabilities":  {
+                             "movies":  true,
+                             "tv":  true,
+                             "subs":  true,
+                             "maxQuality":  "4k",
+                             "adToggle":  true
+                         },
+        "adapter":  {
+                        "type":  "pstream-v2",
+                        "config":  {
+
+                                   }
+                    },
+        "discoveredFrom":  "fmhy:streaming:superstar",
+        "addedAt":  "2026-12-02",
+        "notes":  "FMHY superstar. 4K / dual audio / external subs / ad-toggle."
+    }
+]

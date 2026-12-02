@@ -209,7 +209,7 @@ rank = qualityScore (resolution, codec, bitrate) × providerHealth
 | ACE / legal enforcement | Server-side abstraction, movable backend, store-less distribution, jurisdiction-aware hosting |
 | Domain churn | Mirror tracking + auto-promotion + ingestion of provider status pages |
 | Embed obfuscation / hostile sites | CF Browser Rendering fallback ($5/mo); quarantine workflow |
-| Workers egress IPs challenged by providers | Phase 1 spike: verify all 13 v0 providers reachable from Workers; fallback = Browser Rendering or tiny probe-runner VPS |
+| Workers egress IPs challenged by providers | **Resolved 2026-12-02:** spike = 18/20 domains OK from Workers, no bot-walls. Keep L0 probes as canary; Browser Rendering ($5/mo) only if a future provider blocks |
 | Rate limiting by providers | Distributed probe timing, caching, per-domain politeness |
 | Low-end Fire TV perf | Thin client; all resolution/extraction server-side |
 | Single maintainer bus factor | Everything git-tracked + documented from day 1 (this folder) |

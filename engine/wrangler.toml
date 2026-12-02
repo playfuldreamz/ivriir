@@ -1,0 +1,12 @@
+name = "ivriir-engine"
+main = "src/worker.ts"
+compatibility_date = "2026-11-01"
+account_id = "3d8fd69b421265ad021834f5b192962c"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "ivriir"
+database_id = "4daa207a-9779-459f-a13e-6e4f9ee788a0"
+
+[triggers]
+crons = ["*/15 * * * *"]

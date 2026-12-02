@@ -1,0 +1,17 @@
+{
+  "name": "ivriir-engine",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:schema": "wrangler d1 execute ivriir --remote --file schema.sql",
+    "db:schema:local": "wrangler d1 execute ivriir --local --file schema.sql",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261201.1",
+    "typescript": "^5.9.0",
+    "wrangler": "^4.42.0"
+  }
+}

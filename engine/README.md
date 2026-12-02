@@ -1,0 +1,71 @@
+# Ivriir engine (Cloudflare Worker + D1)
+
+The health engine MVP: L0 reachability probes of all registry providers on a 15-minute cron,
+results in D1, plus manual routes. Phase 1 spike = `/v1/spike` verifies Workers egress can
+reach every provider domain without a bot-wall.
+
+**Deployed:** <https://ivriir-engine.oboseuwadiale.workers.dev>
+**Results (2026-12-02):** 18/20 domains reachable, no bot-walls, 13/13 providers green.
+Workers egress risk retired — no Browser Rendering needed for v0.
+
+## Routes
+
+| Route | Purpose |
+|---|---|
+| `GET /v1/registry` | All providers joined with latest health state (green/yellow/red/unknown + score). |
+| `GET /v1/spike` | Run L0 probe of every domain now, store, recompute states, return results. |
+| `GET /v1/status/:id` | Last 50 probe rows for one provider. |
+
+## Local development
+
+Node/pnpm come from the DSH runtime (no system npm):
+
+```powershell
+$node  = "C:\Users\obose\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
+$pnpm  = "C:\Users\obose\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\pnpm\bin\pnpm.mjs"
+Set-Location "C:\Users\obose\OneDrive\Documents\Projects\Ivriir\engine"
+& $node $pnpm install          # first time only
+& $node $pnpm run dev          # wrangler dev (local)
+```
+
+## Deploy / schema
+
+Auth: the API token lives in the vault as `cloudflare-api-token` — pipe it into the env,
+never into a file:
+
+```powershell
+$t = & "C:\Users\obose\OneDrive\Documents\Projects\utility\credential-vault\read-credential.ps1" -Name cloudflare-api-token -Reveal
+$env:CLOUDFLARE_API_TOKEN = $t
+& $node $pnpm run db:schema     # apply schema.sql to remote D1 (idempotent)
+& $node $pnpm run deploy        # wrangler deploy
+```
+
+## Registry
+
+`src/registry.json` is **generated** from `../registry/providers/*.json` (the git-tracked
+source of truth). Regenerate after editing providers:
+
+```powershell
+$files = Get-ChildItem "..\registry\providers\*.json"
+$providers = $files | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json }
+$json = ConvertTo-Json @($providers) -Depth 10
+[System.IO.File]::WriteAllText("$PWD\src\registry.json", $json, [System.Text.UTF8Encoding]::new($false))
+```
+
+## Scoring (MVP)
+
+**Mirror-aware.** A provider is available if *any* of its mirror domains answers. `score` =
+share of probe cycles (last 24h) where at least one domain worked. `green >= 0.9`,
+`yellow >= 0.5`, else `red`. (Naive per-domain averaging wrongly demoted providers whose
+secondary mirror was dead — 2 providers sat at 0.5 before this fix.)
+
+L1 (canary search) and L2 (full play-path) probes arrive later in Phase 1; the schema already
+carries a `level` column.
+
+## Toolchain notes (Windows)
+
+- Node/pnpm live in the DSH runtime; there is **no system `node` on PATH**. Prepend it:
+  `$env:PATH = "C:\Users\obose\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin;$env:PATH"`
+  — pnpm's dependency postinstall scripts (`node install.js`) fail without this.
+- After install, run `pnpm approve-builds --all` then `pnpm rebuild esbuild workerd`
+  (pnpm 11 blocks build scripts by default; binaries land in `node_modules/.pnpm`).
