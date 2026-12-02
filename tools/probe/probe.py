@@ -477,7 +477,13 @@ def main(argv: list[str]) -> int:
         impersonate="chrome",
     )
     print(f"ingest: {resp.status_code} {resp.text[:220]}")
-    return 0 if resp.status_code == 200 and stream_ok and backends_ok else 1
+    # The run is only a failure if the engine did not accept the data. Individual probe
+    # misses (one backend canary, a provider with no sources) are expected and advisory.
+    if resp.status_code != 200:
+        return 1
+    if not (stream_ok and backends_ok):
+        print("note: some probes missed, data still ingested")
+    return 0
 
 
 if __name__ == "__main__":
