@@ -450,7 +450,12 @@ def main(argv: list[str]) -> int:
         "runner": "github-actions",
         "results": [asdict(r) for r in results],
         "backends": [asdict(b) for b in backend_results],
-        "streams": [asdict(s) for s in streams],
+        # NOTE: the engine expects camelCase (tmdbId/type); asdict() would emit
+        # tmdb_id/media_type and the ingest would silently drop every stream.
+        "streams": [
+            {"tmdbId": s.tmdb_id, "type": s.media_type, "backend": s.backend, "url": s.url}
+            for s in streams
+        ],
     }
     resp = requests.post(
         args.ingest_url,
