@@ -6,7 +6,7 @@ reach every provider domain without a bot-wall.
 
 **Deployed:** <https://ivriir-engine.oboseuwadiale.workers.dev>
 **Results (2026-12-02):** 18/20 domains reachable, no bot-walls, 13/13 providers green.
-Workers egress risk retired — no Browser Rendering needed for v0.
+Workers egress risk retired â€” no Browser Rendering needed for v0.
 
 ## Routes
 
@@ -17,6 +17,9 @@ Workers egress risk retired — no Browser Rendering needed for v0.
 | `GET /v1/deep` | Run L1/L2 probes for every provider that has an adapter (see `src/adapters.ts`). |
 | `GET /v1/deep/:id` | Same, for one provider. |
 | `GET /v1/status/:id` | Last 50 probe rows for one provider. |
+| `POST /v1/request` | Client asks for a title the cache missed; queued for the runner. |
+| `GET /v1/queue` | Runner pulls pending requests (`x-ingest-token`). |
+| `GET /v1/stream?id=&type=` | Cached HLS URL(s) for a title (12h TTL), or empty. |
 | `GET /v1/backends` | Backend health (the real axis) with the frontends behind each. |
 | `POST /v1/ingest` | Probe results from the free runner (header `x-ingest-token`). Accepts `results[]` and `backends[]`. |
 
@@ -27,7 +30,7 @@ Sites are frontends; **backends are the health axis**. Registry carries
 
 - `backend_state` / `backend_history` tables mirror the provider ones.
 - `/v1/registry` returns, per provider: `own_state` (this site), `backend_state`, and
-  `state` = **worst of the two** — a frontend can't be healthy if its backend is down.
+  `state` = **worst of the two** â€” a frontend can't be healthy if its backend is down.
 - `/v1/backends` lists backends with their frontends, so one backend outage is visible as
   "7movies + sweetfox down together" instead of two unrelated failures.
 
@@ -38,19 +41,19 @@ failover decisions correct rather than cosmetic.
 ## Deep probes from GitHub Actions (free)
 
 The Worker can't fake a browser TLS fingerprint, so stream-level checks run in
-`.github/workflows/probe.yml` → `tools/probe/probe.py` (curl_cffi), every 6 hours, posting to
+`.github/workflows/probe.yml` â†’ `tools/probe/probe.py` (curl_cffi), every 6 hours, posting to
 `/v1/ingest`. Repo secrets: `IVRIIR_INGEST_URL`, `IVRIIR_INGEST_TOKEN`.
 
-Verified loop (2026-12-02): Actions → `L1 found 438631`, `L2+ stream ok (8 sources)` → ingest
-200 → D1 → registry green. **Total cost: $0.**
+Verified loop (2026-12-02): Actions â†’ `L1 found 438631`, `L2+ stream ok (8 sources)` â†’ ingest
+200 â†’ D1 â†’ registry green. **Total cost: $0.**
 
 ## Coverage (2026-12-02)
 
 | Level | Providers |
 |---|---|
-| **L2+** — real HLS playlist served | 7movies (3 domains), sweetfox |
-| **L2** — watch page renders for a canary id | flystream, cinelite, arrowtv, cinejoy, movy, catflix, atlantic |
-| **L2 pending** — different routes / CF 403 | shuttletv, vivarium, vumeto, popcornmovies |
+| **L2+** â€” real HLS playlist served | 7movies (3 domains), sweetfox |
+| **L2** â€” watch page renders for a canary id | flystream, cinelite, arrowtv, cinejoy, movy, catflix, atlantic |
+| **L2 pending** â€” different routes / CF 403 | shuttletv, vivarium, vumeto, popcornmovies |
 
 ### Architectural note: providers are mostly frontends
 
@@ -63,17 +66,17 @@ as the health axis; treat sites as frontends. One backend outage affects many br
 | Level | Question | Automation |
 |---|---|---|
 | **L0** | Is the domain up and serving real HTML (not a bot-wall)? | All 13 providers |
-| **L1** | Does search find a known canary title (by TMDB id)? | Only where an API exists — currently `7movies` |
+| **L1** | Does search find a known canary title (by TMDB id)? | Only where an API exists â€” currently `7movies` |
 | **L2** | Does detail/availability resolve for a known id? | Same set |
 | **L2+** | Does a real stream URL resolve? | Browser-gated sites need Cloudflare Browser Rendering |
 
 ## Provider findings (2026-12-02, measured)
 
-- **7movies** — clean JSON APIs (`/api/search?q=`, `/api/tmdb?path=/movie/{id}`). L1+L2 green.
+- **7movies** â€” clean JSON APIs (`/api/search?q=`, `/api/tmdb?path=/movie/{id}`). L1+L2 green.
   Its `POST /api/playback-token` is TLS-fingerprint gated: 403 to curl *and* Workers, 200
   in-page. True stream verification here needs a real browser.
-- **movy / shuttletv** — client-rendered, no public search API. L0 only for now.
-- **flystream** — bot-wall to plain curl, passes from Workers at L0.
+- **movy / shuttletv** â€” client-rendered, no public search API. L0 only for now.
+- **flystream** â€” bot-wall to plain curl, passes from Workers at L0.
 
 Adding a provider to L1/L2 = add an entry to `ADAPTERS` in `src/adapters.ts`. No other code
 changes; the engine runs whichever probes an adapter declares.
@@ -92,7 +95,7 @@ Set-Location "C:\Users\obose\OneDrive\Documents\Projects\Ivriir\engine"
 
 ## Deploy / schema
 
-Auth: the API token lives in the vault as `cloudflare-api-token` — pipe it into the env,
+Auth: the API token lives in the vault as `cloudflare-api-token` â€” pipe it into the env,
 never into a file:
 
 ```powershell
@@ -119,7 +122,7 @@ $json = ConvertTo-Json @($providers) -Depth 10
 **Mirror-aware.** A provider is available if *any* of its mirror domains answers. `score` =
 share of probe cycles (last 24h) where at least one domain worked. `green >= 0.9`,
 `yellow >= 0.5`, else `red`. (Naive per-domain averaging wrongly demoted providers whose
-secondary mirror was dead — 2 providers sat at 0.5 before this fix.)
+secondary mirror was dead â€” 2 providers sat at 0.5 before this fix.)
 
 L1 (canary search) and L2 (full play-path) probes arrive later in Phase 1; the schema already
 carries a `level` column.
@@ -128,6 +131,16 @@ carries a `level` column.
 
 - Node/pnpm live in the DSH runtime; there is **no system `node` on PATH**. Prepend it:
   `$env:PATH = "C:\Users\obose\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin;$env:PATH"`
-  — pnpm's dependency postinstall scripts (`node install.js`) fail without this.
+  â€” pnpm's dependency postinstall scripts (`node install.js`) fail without this.
 - After install, run `pnpm approve-builds --all` then `pnpm rebuild esbuild workerd`
   (pnpm 11 blocks build scripts by default; binaries land in `node_modules/.pnpm`).
+
+## Coverage pipeline
+
+```
+app: /v1/play -> no hlsUrl?  -> POST /v1/request (queued)
+runner (every 15 min)         -> GET /v1/queue -> curl_cffi resolve -> POST /v1/ingest {streams}
+app: next play               -> /v1/play returns hlsUrl -> native Media3 playback
+```
+
+Requests are deduped, retried up to 6 times, and auto-resolved when a stream lands.
