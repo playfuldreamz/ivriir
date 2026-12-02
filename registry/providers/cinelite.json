@@ -1,0 +1,15 @@
+{
+  "id": "cinelite",
+  "name": "CineLite",
+  "kind": "pstream-fork",
+  "tier": "aggregator",
+  "domains": ["cinelite.xyz"],
+  "domainSources": ["https://rentry.co/cinelite", "https://fmhy.net/video"],
+  "language": ["en"],
+  "nsfw": false,
+  "capabilities": { "movies": true, "tv": true, "subs": true, "maxQuality": "4k", "adToggle": true },
+  "adapter": { "type": "pstream-v2", "config": {} },
+  "discoveredFrom": "fmhy:streaming:superstar",
+  "addedAt": "2026-12-02",
+  "notes": "FMHY superstar. Maintains its own status page (rentry.co/cinelite) — good domain-churn source for the health engine."
+}

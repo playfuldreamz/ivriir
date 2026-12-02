@@ -1,0 +1,15 @@
+{
+  "id": "atlantic",
+  "name": "Atlantic",
+  "kind": "pstream-fork",
+  "tier": "aggregator",
+  "domains": ["atlantic.bz"],
+  "domainSources": ["https://fmhy.net/video"],
+  "language": ["en"],
+  "nsfw": false,
+  "capabilities": { "movies": true, "tv": true, "subs": true, "maxQuality": "4k", "adToggle": true },
+  "adapter": { "type": "pstream-v2", "config": {} },
+  "discoveredFrom": "fmhy:streaming:superstar",
+  "addedAt": "2026-12-02",
+  "notes": "FMHY superstar. Alternate brand: fprime (fprime.at). Ships an official Android APK (atlantic.bz/android) — study it for TV UX patterns."
+}

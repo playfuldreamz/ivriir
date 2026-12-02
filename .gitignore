@@ -1,0 +1,18 @@
+# Android / Gradle (app/)
+.gradle/
+build/
+local.properties
+*.keystore
+!debug.keystore
+
+# Node (engine/)
+node_modules/
+dist/
+
+# Secrets / env
+.env
+*.local
+
+# OS
+Thumbs.db
+.DS_Store

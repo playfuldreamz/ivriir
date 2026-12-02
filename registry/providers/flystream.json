@@ -1,0 +1,15 @@
+{
+  "id": "flystream",
+  "name": "FlyStream",
+  "kind": "pstream-fork",
+  "tier": "aggregator",
+  "domains": ["flystream.net", "flystream.pk"],
+  "domainSources": ["https://fmhy.net/video"],
+  "language": ["en"],
+  "nsfw": false,
+  "capabilities": { "movies": true, "tv": true, "subs": true, "maxQuality": "4k", "adToggle": true },
+  "adapter": { "type": "pstream-v2", "config": {} },
+  "discoveredFrom": "fmhy:streaming:superstar",
+  "addedAt": "2026-12-02",
+  "notes": "FMHY superstar. Publishes official Android apps (flystream.net/apps) — useful as a reference TV client. Subreddit r/FlyStream + Discord."
+}

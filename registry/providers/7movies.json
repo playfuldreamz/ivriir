@@ -1,0 +1,15 @@
+{
+  "id": "7movies",
+  "name": "7Movies",
+  "kind": "pstream-fork",
+  "tier": "aggregator",
+  "domains": ["7movies.ws", "7movies.ac", "7shows.st"],
+  "domainSources": ["https://7domains.fans/", "https://fmhy.net/video"],
+  "language": ["en"],
+  "nsfw": false,
+  "capabilities": { "movies": true, "tv": true, "subs": true, "maxQuality": "4k", "adToggle": true },
+  "adapter": { "type": "pstream-v2", "config": { "embedPlayer": "vidrift" } },
+  "discoveredFrom": "fmhy:streaming:superstar",
+  "addedAt": "2026-12-02",
+  "notes": "FMHY superstar. 7shows.st = same library, new design. Ships its own embed player (vidrift.net). Announces domain changes via Discord/Telegram; canonical list at 7domains.fans."
+}
