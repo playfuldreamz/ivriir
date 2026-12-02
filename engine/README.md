@@ -17,7 +17,23 @@ Workers egress risk retired — no Browser Rendering needed for v0.
 | `GET /v1/deep` | Run L1/L2 probes for every provider that has an adapter (see `src/adapters.ts`). |
 | `GET /v1/deep/:id` | Same, for one provider. |
 | `GET /v1/status/:id` | Last 50 probe rows for one provider. |
-| `POST /v1/ingest` | Probe results from the free runner (header `x-ingest-token`). Inserts + recomputes. |
+| `GET /v1/backends` | Backend health (the real axis) with the frontends behind each. |
+| `POST /v1/ingest` | Probe results from the free runner (header `x-ingest-token`). Accepts `results[]` and `backends[]`. |
+
+## Backend layer (schema 2)
+
+Sites are frontends; **backends are the health axis**. Registry carries
+`registry/backends/<id>.json`; each provider JSON has a `backend` field (or null when unknown).
+
+- `backend_state` / `backend_history` tables mirror the provider ones.
+- `/v1/registry` returns, per provider: `own_state` (this site), `backend_state`, and
+  `state` = **worst of the two** — a frontend can't be healthy if its backend is down.
+- `/v1/backends` lists backends with their frontends, so one backend outage is visible as
+  "7movies + sweetfox down together" instead of two unrelated failures.
+
+Why it matters: one measured backend (vidrift) answers identically for every registry domain,
+so a single outage can take out most of the "provider list". Scoring at backend level makes
+failover decisions correct rather than cosmetic.
 
 ## Deep probes from GitHub Actions (free)
 
