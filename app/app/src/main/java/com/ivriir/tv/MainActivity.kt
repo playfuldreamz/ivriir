@@ -32,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -111,6 +112,7 @@ private sealed interface Screen {
         val hlsUrl: String?,
         val hlsReferer: String?,
         val hlsMimeType: String?,
+        val candidates: List<EngineApi.Candidate>,
         val subtitles: List<EngineApi.Subtitle>,
         val provider: String,
     ) : Screen
@@ -150,6 +152,7 @@ private fun App(qaTmdb: Int = 0, qaType: String = "movie") {
                         hlsUrl = pb.hlsUrl ?: best.hlsUrl,
                         hlsReferer = pb.hlsReferer,
                         hlsMimeType = pb.hlsMimeType,
+                        candidates = pb.candidates,
                         subtitles = pb.subtitles,
                         provider = best.provider,
                     )
@@ -165,13 +168,13 @@ private fun App(qaTmdb: Int = 0, qaType: String = "movie") {
             onOpen = { screen = Screen.Detail(it) },
             onSearch = { screen = Screen.Search },
         )
-        Screen.Search -> SearchScreen(search, onPlay = { title, embed, watch, hls, referer, mime, subs, provider ->
-            screen = Screen.Player(title, embed, watch, hls, referer, mime, subs, provider)
+        Screen.Search -> SearchScreen(search, onPlay = { title, embed, watch, hls, referer, mime, cands, subs, provider ->
+            screen = Screen.Player(title, embed, watch, hls, referer, mime, cands, subs, provider)
         })
-        is Screen.Detail -> DetailScreen(s.item, onPlay = { title, embed, watch, hls, referer, mime, subs, provider ->
-            screen = Screen.Player(title, embed, watch, hls, referer, mime, subs, provider)
+        is Screen.Detail -> DetailScreen(s.item, onPlay = { title, embed, watch, hls, referer, mime, cands, subs, provider ->
+            screen = Screen.Player(title, embed, watch, hls, referer, mime, cands, subs, provider)
         })
-        is Screen.Player -> PlayerScreen(s.title, s.embedUrl, s.watchUrl, s.hlsUrl, s.hlsReferer, s.hlsMimeType, s.subtitles, s.provider) {
+        is Screen.Player -> PlayerScreen(s.title, s.embedUrl, s.watchUrl, s.hlsUrl, s.hlsReferer, s.hlsMimeType, s.candidates, s.subtitles, s.provider) {
             screen = Screen.Home
         }
     }
@@ -288,7 +291,7 @@ private fun PosterCard(
 @Composable
 private fun DetailScreen(
     item: EngineApi.RowItem,
-    onPlay: (String, String, String?, String?, String?, String?, List<EngineApi.Subtitle>, String) -> Unit,
+    onPlay: (String, String, String?, String?, String?, String?, List<EngineApi.Candidate>, List<EngineApi.Subtitle>, String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(false) }
@@ -326,7 +329,7 @@ private fun DetailScreen(
                         }
                         best = pb.options.firstOrNull { it.playable } ?: best
                     }
-                    onPlay(item.title, best.embedUrl, pb.watchUrl, native, pb.hlsReferer, pb.hlsMimeType, pb.subtitles, best.provider)
+                    onPlay(item.title, best.embedUrl, pb.watchUrl, native, pb.hlsReferer, pb.hlsMimeType, pb.candidates, pb.subtitles, best.provider)
                 }
             } catch (e: Exception) {
                 error = e.message
@@ -386,7 +389,7 @@ private fun DetailScreen(
 }
 
 @Composable
-private fun SearchScreen(state: SearchState, onPlay: (String, String, String?, String?, String?, String?, List<EngineApi.Subtitle>, String) -> Unit) {
+private fun SearchScreen(state: SearchState, onPlay: (String, String, String?, String?, String?, String?, List<EngineApi.Candidate>, List<EngineApi.Subtitle>, String) -> Unit) {
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     var query by remember { mutableStateOf(state.query) }
@@ -442,7 +445,7 @@ private fun SearchScreen(state: SearchState, onPlay: (String, String, String?, S
                         }
                         queuedHint = "resolving in background - this may use the fallback player"
                     }
-                    onPlay(item.title, best.embedUrl, opts.watchUrl, nativeUrl, opts.hlsReferer, opts.hlsMimeType, opts.subtitles, best.provider)
+                    onPlay(item.title, best.embedUrl, opts.watchUrl, nativeUrl, opts.hlsReferer, opts.hlsMimeType, opts.candidates, opts.subtitles, best.provider)
                 } else {
                     error = "no playable source for ${item.title}"
                 }
@@ -589,6 +592,7 @@ private fun PlayerScreen(
     hlsUrl: String?,
     hlsReferer: String?,
     hlsMimeType: String?,
+    candidates: List<EngineApi.Candidate>,
     subtitles: List<EngineApi.Subtitle>,
     provider: String,
     onExit: () -> Unit,
@@ -602,8 +606,22 @@ private fun PlayerScreen(
         view.keepScreenOn = true
         onDispose { view.keepScreenOn = false }
     }
-    var fallbackToWeb by remember { mutableStateOf(hlsUrl == null) }
-    var status by remember { mutableStateOf(if (hlsUrl != null) "buffering..." else "not cached yet - queued - fallback player") }
+    // Play-time failover: try each cached backend natively, best first, before ever showing
+    // the WebView player.
+    val attempts = remember(candidates, hlsUrl, hlsReferer, hlsMimeType) {
+        if (candidates.isNotEmpty()) {
+            candidates.map { Triple(it.url, it.referer ?: "https://embed.vidrift.net/", it.mimeType) }
+        } else if (hlsUrl != null) {
+            listOf(Triple(hlsUrl, hlsReferer ?: "https://embed.vidrift.net/", hlsMimeType))
+        } else {
+            emptyList()
+        }
+    }
+    var attempt by remember { mutableStateOf(0) }
+    var fallbackToWeb by remember { mutableStateOf(attempts.isEmpty()) }
+    var status by remember {
+        mutableStateOf(if (attempts.isEmpty()) "not cached yet - queued - fallback player" else "buffering...")
+    }
 
     Column(Modifier.fillMaxSize().background(Color.Black)) {
         Row(
@@ -619,17 +637,25 @@ private fun PlayerScreen(
             Text("BACK = exit", color = Color(0xFF6F6F85), fontSize = 14.sp)
         }
 
-        if (!fallbackToWeb && hlsUrl != null) {
+        if (!fallbackToWeb && attempt < attempts.size) {
+            val (url, ref, mime) = attempts[attempt]
             NativePlayer(
-                hlsUrl = hlsUrl,
-                referer = hlsReferer ?: "https://embed.vidrift.net/",
-                mimeType = hlsMimeType,
+                hlsUrl = url,
+                referer = ref,
+                mimeType = mime,
                 subtitles = subtitles,
                 onReady = { status = "playing" },
                 onError = { msg ->
-                    status = "native failed ($msg) - fallback player"
-                    fallbackToWeb = true
+                    // Move to the next backend natively; only give up when none are left.
+                    if (attempt + 1 < attempts.size) {
+                        attempt += 1
+                        status = "source failed - trying next backend..."
+                    } else {
+                        status = "native failed ($msg) - fallback player"
+                        fallbackToWeb = true
+                    }
                 },
+                attemptKey = attempt,
             )
         } else {
             WebPlayer(watchUrl ?: embedUrl)
@@ -647,9 +673,10 @@ private fun NativePlayer(
     subtitles: List<EngineApi.Subtitle>,
     onReady: () -> Unit,
     onError: (String) -> Unit,
+    attemptKey: Int,
 ) {
     val context = LocalContext.current
-    val exoPlayer = remember {
+    val exoPlayer = remember(attemptKey) {
         ExoPlayer.Builder(context).build().apply {
             playWhenReady = true
             // Providers serve the first audio track, which is often not English, and the HLS
@@ -658,6 +685,9 @@ private fun NativePlayer(
             trackSelectionParameters = trackSelectionParameters.buildUpon()
                 .setPreferredAudioLanguage("en")
                 .setPreferredTextLanguage("en")
+                // Fire TV sticks choke on 4K H.264 (measured: "Dropping 410 frames" -> black
+                // screen). Cap the rendition at 1080p; a quality menu can raise it later.
+                .setMaxVideoSize(1920, 1080)
                 .build()
         }
     }
@@ -669,9 +699,9 @@ private fun NativePlayer(
     var showControls by remember { mutableStateOf(true) }
     val focusRequester = remember { FocusRequester() }
 
-    DisposableEffect(Unit) { onDispose { exoPlayer.release() } }
+    DisposableEffect(attemptKey) { onDispose { exoPlayer.release() } }
 
-    LaunchedEffect(hlsUrl) {
+    LaunchedEffect(attemptKey, hlsUrl) {
         // The stream host 403s any request without a Referer (measured: plain HTTP + this
         // header returns 200 #EXTM3U). ExoPlayer must send it on every segment request.
         // DefaultMediaSourceFactory builds the HLS source AND merges our external subtitle
@@ -754,15 +784,19 @@ private fun NativePlayer(
                 }
             },
     ) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    player = exoPlayer
-                    useController = false   // ours is D-pad friendly and always reachable
-                }
-            },
-        )
+        // Rebind the surface on every attempt: after a failover there is a NEW ExoPlayer and
+        // the old PlayerView would keep the released one (rendering a black frame).
+        key(attemptKey) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        useController = false   // ours is D-pad friendly and always reachable
+                    }
+                },
+                update = { view -> view.player = exoPlayer },
+            )
+        }
 
         if (showControls) {
             Column(

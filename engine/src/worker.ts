@@ -642,11 +642,12 @@ export default {
       const { results: cached } = await env.DB.prepare(
         `SELECT backend, url, referer FROM stream_cache
          WHERE tmdb_id = ? AND media_type = ? AND checked_at >= datetime('now', '-12 hours')
-         ORDER BY checked_at DESC LIMIT 1`,
+         ORDER BY checked_at DESC LIMIT 5`,
       )
         .bind(id, type)
         .all<{ backend: string; url: string; referer: string | null }>()
       const hls = cached[0] ?? null
+
       // Each backend's CDN rejects requests without ITS referer (measured: vidrift and
       // vixsrc both 403 without one, and they are different origins).
       const REFERERS: Record<string, string> = {
@@ -665,6 +666,20 @@ export default {
         ? (hls.referer ?? REFERERS[hls.backend] ?? 'https://embed.vidrift.net/')
         : null
 
+      // Play-time failover: hand the client every cached backend, best first, so it can try
+      // the next one natively instead of dropping to the WebView player.
+      const candidates = cached.map((c) => ({
+        backend: c.backend,
+        url: c.url,
+        referer: c.referer ?? REFERERS[c.backend] ?? 'https://embed.vidrift.net/',
+        mimeType:
+          c.url.toLowerCase().includes('.m3u8') || c.backend === 'vixsrc'
+            ? 'application/x-mpegURL'
+            : c.url.toLowerCase().includes('.mp4')
+              ? 'video/mp4'
+              : null,
+      }))
+
       return json({
         type,
         tmdbId: id,
@@ -674,6 +689,7 @@ export default {
         hlsBackend: hls?.backend ?? null,
         hlsMimeType,
         hlsReferer,
+        candidates,
         // Fallback target: the provider's OWN watch page. Loading the bare embed in a WebView
         // often renders the player chrome with no video, because the site normally posts a
         // grant token into the iframe; the watch page does that itself.
