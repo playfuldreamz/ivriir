@@ -28,6 +28,20 @@ The Worker can't fake a browser TLS fingerprint, so stream-level checks run in
 Verified loop (2026-12-02): Actions → `L1 found 438631`, `L2+ stream ok (8 sources)` → ingest
 200 → D1 → registry green. **Total cost: $0.**
 
+## Coverage (2026-12-02)
+
+| Level | Providers |
+|---|---|
+| **L2+** — real HLS playlist served | 7movies (3 domains), sweetfox |
+| **L2** — watch page renders for a canary id | flystream, cinelite, arrowtv, cinejoy, movy, catflix, atlantic |
+| **L2 pending** — different routes / CF 403 | shuttletv, vivarium, vumeto, popcornmovies |
+
+### Architectural note: providers are mostly frontends
+
+The vidrift boot API returned **identical sources for every registry domain**, and it does not
+validate `x-embed-parent`. Most "providers" are skins over the same backends. Model **backends**
+as the health axis; treat sites as frontends. One backend outage affects many brands at once.
+
 ## Probe levels
 
 | Level | Question | Automation |
