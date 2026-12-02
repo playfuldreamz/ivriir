@@ -80,10 +80,23 @@ object EngineApi {
         return out
     }
 
+    data class Playback(
+        val options: List<PlayOption>,
+        val hlsUrl: String?,
+        val subtitles: List<Subtitle>,
+    )
+
+    data class Subtitle(
+        val lang: String,
+        val label: String,
+        val mimeType: String,
+        val url: String,
+    )
+
     /** Ranked play options for a title; the first playable one is what we auto-play. */
-    fun playOptions(tmdbId: Int, type: String, season: Int = 1, episode: Int = 1): List<PlayOption> {
+    fun playback(tmdbId: Int, type: String, season: Int = 1, episode: Int = 1): Playback {
         val json = getJson("/v1/play?id=$tmdbId&type=$type&season=$season&episode=$episode")
-        val arr = json.optJSONArray("options") ?: return emptyList()
+        val arr = json.optJSONArray("options") ?: return Playback(emptyList(), null, emptyList())
         val out = ArrayList<PlayOption>(arr.length())
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
@@ -98,6 +111,24 @@ object EngineApi {
                 )
             )
         }
-        return out
+        val subs = ArrayList<Subtitle>()
+        json.optJSONArray("subtitles")?.let { sa ->
+            for (i in 0 until sa.length()) {
+                val s = sa.optJSONObject(i) ?: continue
+                subs.add(
+                    Subtitle(
+                        lang = s.optString("lang", "en"),
+                        label = s.optString("label", "English"),
+                        mimeType = s.optString("mimeType", "text/vtt"),
+                        url = s.optString("url"),
+                    )
+                )
+            }
+        }
+        return Playback(
+            options = out,
+            hlsUrl = if (json.isNull("hlsUrl")) null else json.optString("hlsUrl").ifEmpty { null },
+            subtitles = subs,
+        )
     }
 }

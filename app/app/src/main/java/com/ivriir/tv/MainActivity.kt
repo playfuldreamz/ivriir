@@ -34,7 +34,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.foundation.focusable
 import androidx.compose.ui.focus.focusRequester
+import androidx.media3.common.C
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -51,12 +53,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import android.net.Uri
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.ui.PlayerView
 import androidx.tv.material3.Card
 import androidx.tv.material3.CardDefaults
@@ -90,6 +95,7 @@ private sealed interface Screen {
         val title: String,
         val embedUrl: String,
         val hlsUrl: String?,
+        val subtitles: List<EngineApi.Subtitle>,
         val provider: String,
     ) : Screen
 }
@@ -100,17 +106,17 @@ private fun App() {
     BackHandler(enabled = screen is Screen.Player) { screen = Screen.Search }
 
     when (val s = screen) {
-        Screen.Search -> SearchScreen(onPlay = { title, embed, hls, provider ->
-            screen = Screen.Player(title, embed, hls, provider)
+        Screen.Search -> SearchScreen(onPlay = { title, embed, hls, subs, provider ->
+            screen = Screen.Player(title, embed, hls, subs, provider)
         })
-        is Screen.Player -> PlayerScreen(s.title, s.embedUrl, s.hlsUrl, s.provider) {
+        is Screen.Player -> PlayerScreen(s.title, s.embedUrl, s.hlsUrl, s.subtitles, s.provider) {
             screen = Screen.Search
         }
     }
 }
 
 @Composable
-private fun SearchScreen(onPlay: (String, String, String?, String) -> Unit) {
+private fun SearchScreen(onPlay: (String, String, String?, List<EngineApi.Subtitle>, String) -> Unit) {
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     var query by remember { mutableStateOf("") }
@@ -140,11 +146,14 @@ private fun SearchScreen(onPlay: (String, String, String?, String) -> Unit) {
             error = null
             try {
                 val opts = withContext(Dispatchers.IO) {
-                    EngineApi.playOptions(item.tmdbId, item.type)
+                    EngineApi.playback(item.tmdbId, item.type)
                 }
-                val best = opts.firstOrNull { it.playable } ?: opts.firstOrNull()
-                if (best != null) onPlay(item.title, best.embedUrl, best.hlsUrl, best.provider)
-                else error = "no playable source for ${item.title}"
+                val best = opts.options.firstOrNull { it.playable } ?: opts.options.firstOrNull()
+                if (best != null) {
+                    onPlay(item.title, best.embedUrl, opts.hlsUrl ?: best.hlsUrl, opts.subtitles, best.provider)
+                } else {
+                    error = "no playable source for ${item.title}"
+                }
             } catch (e: Exception) {
                 error = e.message
             } finally {
@@ -198,7 +207,7 @@ private fun SearchScreen(onPlay: (String, String, String?, String) -> Unit) {
 
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             TvButton("Search") { doSearch(query) }
-            TvButton(if (loading) "Working…" else "Refresh") { doSearch(query) }
+            TvButton(if (loading) "WorkingÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦" else "Refresh") { doSearch(query) }
         }
 
         Spacer(Modifier.height(20.dp))
@@ -249,8 +258,8 @@ private fun ResultRow(item: EngineApi.Item, onClick: () -> Unit) {
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    listOfNotNull(item.year, item.type.uppercase(), item.rating?.let { "★ $it" })
-                        .joinToString("  ·  "),
+                    listOfNotNull(item.year, item.type.uppercase(), item.rating?.let { "ÃƒÂ¢Ã‹Å“Ã¢â‚¬Â¦ $it" })
+                        .joinToString("  Ãƒâ€šÃ‚Â·  "),
                     color = Color(0xFF8A8AA0),
                     fontSize = 15.sp,
                 )
@@ -266,13 +275,14 @@ private fun PlayerScreen(
     title: String,
     embedUrl: String,
     hlsUrl: String?,
+    subtitles: List<EngineApi.Subtitle>,
     provider: String,
     onExit: () -> Unit,
 ) {
     // Native first (Media3 renders inside this activity - no external app, no Intent).
     // Fall back to the vendor's WebView player only if the cached HLS URL fails.
     var fallbackToWeb by remember { mutableStateOf(hlsUrl == null) }
-    var status by remember { mutableStateOf(if (hlsUrl == null) "resolving…" else "buffering…") }
+    var status by remember { mutableStateOf(if (hlsUrl == null) "resolvingÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦" else "bufferingÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦") }
 
     Column(Modifier.fillMaxSize().background(Color.Black)) {
         Row(
@@ -291,6 +301,7 @@ private fun PlayerScreen(
         if (!fallbackToWeb && hlsUrl != null) {
             NativePlayer(
                 hlsUrl = hlsUrl,
+                subtitles = subtitles,
                 onReady = { status = "playing" },
                 onError = { msg ->
                     status = "native failed: $msg"
@@ -304,29 +315,49 @@ private fun PlayerScreen(
     BackHandler { onExit() }
 }
 
-/** Media3/ExoPlayer in-app playback. Hardware-decoded, D-pad controlled by PlayerView. */
+/** Media3/ExoPlayer in-app playback with our own TV controls overlay. */
 @Composable
-private fun NativePlayer(hlsUrl: String, onReady: () -> Unit, onError: (String) -> Unit) {
+private fun NativePlayer(
+    hlsUrl: String,
+    subtitles: List<EngineApi.Subtitle>,
+    onReady: () -> Unit,
+    onError: (String) -> Unit,
+) {
     val context = LocalContext.current
     val exoPlayer = remember {
         ExoPlayer.Builder(context).build().apply {
             playWhenReady = true
+            // Providers serve the first audio track, which is often not English, and the HLS
+            // playlist declares no language tags. English subtitles are always available from
+            // the per-title endpoint, so attach them and select them by default.
+            trackSelectionParameters = trackSelectionParameters.buildUpon()
+                .setPreferredAudioLanguage("en")
+                .setPreferredTextLanguage("en")
+                .build()
         }
     }
-    DisposableEffect(Unit) {
-        onDispose { exoPlayer.release() }
-    }
+    var isPlaying by remember { mutableStateOf(true) }
+    var position by remember { mutableStateOf(0L) }
+    var duration by remember { mutableStateOf(0L) }
+    var audioLang by remember { mutableStateOf("?") }
+    var subsOn by remember { mutableStateOf(false) }
+    var showControls by remember { mutableStateOf(true) }
+    val focusRequester = remember { FocusRequester() }
+
+    DisposableEffect(Unit) { onDispose { exoPlayer.release() } }
+
     LaunchedEffect(hlsUrl) {
         // The stream host 403s any request without a Referer (measured: plain HTTP + this
         // header returns 200 #EXTM3U). ExoPlayer must send it on every segment request.
-        val dataSource = DefaultHttpDataSource.Factory()
+        // DefaultMediaSourceFactory builds the HLS source AND merges our external subtitle
+        // tracks; constructing HlsMediaSource directly silently drops them.
+        val httpFactory = DefaultHttpDataSource.Factory()
             .setDefaultRequestProperties(mapOf("Referer" to "https://embed.vidrift.net/"))
             .setUserAgent(
                 "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) AppleWebKit/537.36 " +
                     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             )
-        val mediaSource = HlsMediaSource.Factory(dataSource)
-            .createMediaSource(MediaItem.fromUri(hlsUrl))
+        val sourceFactory = DefaultMediaSourceFactory(DefaultDataSource.Factory(context, httpFactory))
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY) onReady()
@@ -336,20 +367,162 @@ private fun NativePlayer(hlsUrl: String, onReady: () -> Unit, onError: (String) 
                 onError(error.errorCodeName)
             }
         })
-        exoPlayer.setMediaSource(mediaSource)
+        exoPlayer.setMediaSource(sourceFactory.createMediaSource(buildMediaItem(hlsUrl, subtitles)))
         exoPlayer.prepare()
     }
-    AndroidView(
-        modifier = Modifier.fillMaxSize(),
-        factory = { ctx ->
-            PlayerView(ctx).apply {
-                player = exoPlayer
-                useController = true
-                controllerShowTimeoutMs = 3500
-                requestFocus()
+
+    // Poll player state for the overlay (Compose has no built-in player state).
+    LaunchedEffect(Unit) {
+        while (true) {
+            isPlaying = exoPlayer.isPlaying
+            position = exoPlayer.currentPosition.coerceAtLeast(0)
+            val d = exoPlayer.duration
+            duration = if (d == C.TIME_UNSET) 0 else d
+            audioLang = currentAudioLanguage(exoPlayer)
+            subsOn = currentSubtitlesOn(exoPlayer)
+            kotlinx.coroutines.delay(500)
+        }
+    }
+
+    // Auto-hide the overlay like a normal TV player.
+    LaunchedEffect(showControls, position, isPlaying) {
+        if (showControls) {
+            kotlinx.coroutines.delay(4000)
+            showControls = false
+        }
+    }
+
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+
+    fun seekBy(deltaMs: Long) {
+        val target = (exoPlayer.currentPosition + deltaMs).coerceIn(0, maxOf(duration, 0))
+        exoPlayer.seekTo(target)
+        showControls = true
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .focusRequester(focusRequester)
+            .focusable()
+            .onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (event.key) {
+                    Key.DirectionCenter, Key.Enter -> {
+                        if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                        showControls = true
+                        true
+                    }
+                    Key.DirectionLeft -> { seekBy(-10_000); true }
+                    Key.DirectionRight -> { seekBy(10_000); true }
+                    Key.MediaPlayPause -> {
+                        if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                        true
+                    }
+                    else -> { showControls = true; false }
+                }
+            },
+    ) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    player = exoPlayer
+                    useController = false   // ours is D-pad friendly and always reachable
+                }
+            },
+        )
+
+        if (showControls) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(Color(0xCC000000))
+                    .padding(horizontal = 40.dp, vertical = 20.dp),
+            ) {
+                Text(
+                    "${if (isPlaying) "PLAYING" else "PAUSED"}  Â·  subs: ${if (subsOn) "en" else "off"}" +
+                        "  Â·  audio: $audioLang  Â·  left/right = 10s  Â·  OK = play/pause",
+                    color = Color(0xFFE8E8F0),
+                    fontSize = 16.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(fmt(position), color = Color(0xFFB9B9CC), fontSize = 14.sp)
+                    Spacer(Modifier.width(12.dp))
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .height(6.dp)
+                            .background(Color(0xFF33333F)),
+                    ) {
+                        val frac = if (duration > 0) (position.toFloat() / duration) else 0f
+                        Box(
+                            Modifier
+                                .fillMaxWidth(frac.coerceIn(0f, 1f))
+                                .height(6.dp)
+                                .background(Color(0xFF7BD88F)),
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Text(fmt(duration), color = Color(0xFFB9B9CC), fontSize = 14.sp)
+                }
             }
-        },
-    )
+        }
+    }
+}
+
+/** Build the MediaItem with external subtitle tracks attached. */
+private fun buildMediaItem(hlsUrl: String, subtitles: List<EngineApi.Subtitle>): MediaItem {
+    val builder = MediaItem.Builder().setUri(hlsUrl)
+    if (subtitles.isNotEmpty()) {
+        val configs = subtitles.map { s ->
+            MediaItem.SubtitleConfiguration.Builder(Uri.parse(s.url))
+                .setMimeType(if (s.mimeType == "text/vtt") MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP)
+                .setLanguage(s.lang)
+                .setLabel(s.label)
+                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                .build()
+        }
+        builder.setSubtitleConfigurations(configs)
+    }
+    return builder.build()
+}
+
+private fun fmt(ms: Long): String {
+    if (ms <= 0) return "--:--"
+    val total = ms / 1000
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val s = total % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
+}
+
+/** Whether a text (subtitle) track is currently selected. */
+private fun currentSubtitlesOn(player: ExoPlayer): Boolean {
+    for (group in player.currentTracks.groups) {
+        if (group.type != C.TRACK_TYPE_TEXT) continue
+        for (i in 0 until group.length) {
+            if (group.isTrackSelected(i)) return true
+        }
+    }
+    return false
+}
+
+/** Which audio language the player actually selected (proof that we forced English). */
+private fun currentAudioLanguage(player: ExoPlayer): String {
+    val groups = player.currentTracks.groups
+    for (group in groups) {
+        if (group.type != C.TRACK_TYPE_AUDIO) continue
+        for (i in 0 until group.length) {
+            if (group.isTrackSelected(i)) {
+                val lang = group.getTrackFormat(i).language
+                return if (lang.isNullOrEmpty() || lang == "und") "default" else lang
+            }
+        }
+    }
+    return "?"
 }
 
 @SuppressLint("SetJavaScriptEnabled")

@@ -566,6 +566,17 @@ export default {
         episode: type === 'tv' ? episode : null,
         hlsUrl: hls?.url ?? null,
         hlsBackend: hls?.backend ?? null,
+        // English subtitles are served from a stable per-title URL, so the client can attach
+        // them without another resolution round-trip.
+        subtitles: [
+          {
+            lang: 'en',
+            label: 'English',
+            mimeType: 'text/vtt',
+            url: `https://embed.vidrift.net/api/subtitles/${type}/${id}/en`,
+            referer: 'https://embed.vidrift.net/',
+          },
+        ],
         options: options.map((o) => ({ ...o, hlsUrl: hls && hls.backend === o.backend ? hls.url : null })),
         primary: options.find((o) => o.playable) ?? null,
       })
