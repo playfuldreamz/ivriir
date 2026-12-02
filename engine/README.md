@@ -17,6 +17,16 @@ Workers egress risk retired — no Browser Rendering needed for v0.
 | `GET /v1/deep` | Run L1/L2 probes for every provider that has an adapter (see `src/adapters.ts`). |
 | `GET /v1/deep/:id` | Same, for one provider. |
 | `GET /v1/status/:id` | Last 50 probe rows for one provider. |
+| `POST /v1/ingest` | Probe results from the free runner (header `x-ingest-token`). Inserts + recomputes. |
+
+## Deep probes from GitHub Actions (free)
+
+The Worker can't fake a browser TLS fingerprint, so stream-level checks run in
+`.github/workflows/probe.yml` → `tools/probe/probe.py` (curl_cffi), every 6 hours, posting to
+`/v1/ingest`. Repo secrets: `IVRIIR_INGEST_URL`, `IVRIIR_INGEST_TOKEN`.
+
+Verified loop (2026-12-02): Actions → `L1 found 438631`, `L2+ stream ok (8 sources)` → ingest
+200 → D1 → registry green. **Total cost: $0.**
 
 ## Probe levels
 
