@@ -3,6 +3,7 @@
         "id":  "7movies",
         "name":  "7Movies",
         "kind":  "pstream-fork",
+        "backend":  "vidrift",
         "tier":  "aggregator",
         "domains":  [
                         "7movies.ws",
@@ -38,6 +39,7 @@
         "id":  "arrowtv",
         "name":  "ArrowTV",
         "kind":  "pstream-fork",
+        "backend":  null,
         "tier":  "aggregator",
         "domains":  [
                         "arrowtv.net",
@@ -71,6 +73,7 @@
         "id":  "atlantic",
         "name":  "Atlantic",
         "kind":  "pstream-fork",
+        "backend":  null,
         "tier":  "aggregator",
         "domains":  [
                         "atlantic.bz"
@@ -97,12 +100,13 @@
                     },
         "discoveredFrom":  "fmhy:streaming:superstar",
         "addedAt":  "2026-12-02",
-        "notes":  "FMHY superstar. Alternate brand: fprime (fprime.at). Ships an official Android APK (atlantic.bz/android) â€” study it for TV UX patterns."
+        "notes":  "FMHY superstar. Alternate brand: fprime (fprime.at). Ships an official Android APK (atlantic.bz/android) Ã¢â‚¬â€ study it for TV UX patterns."
     },
     {
         "id":  "catflix",
         "name":  "Catflix",
         "kind":  "pstream-fork",
+        "backend":  null,
         "tier":  "aggregator",
         "domains":  [
                         "catflix.mov"
@@ -135,6 +139,7 @@
         "id":  "cinejoy",
         "name":  "Cinejoy",
         "kind":  "pstream-fork",
+        "backend":  null,
         "tier":  "aggregator",
         "domains":  [
                         "cinejoy.pk"
@@ -167,6 +172,7 @@
         "id":  "cinelite",
         "name":  "CineLite",
         "kind":  "pstream-fork",
+        "backend":  null,
         "tier":  "aggregator",
         "domains":  [
                         "cinelite.xyz"
@@ -194,12 +200,13 @@
                     },
         "discoveredFrom":  "fmhy:streaming:superstar",
         "addedAt":  "2026-12-02",
-        "notes":  "FMHY superstar. Maintains its own status page (rentry.co/cinelite) â€” good domain-churn source for the health engine."
+        "notes":  "FMHY superstar. Maintains its own status page (rentry.co/cinelite) Ã¢â‚¬â€ good domain-churn source for the health engine."
     },
     {
         "id":  "flystream",
         "name":  "FlyStream",
         "kind":  "pstream-fork",
+        "backend":  null,
         "tier":  "aggregator",
         "domains":  [
                         "flystream.net",
@@ -227,12 +234,13 @@
                     },
         "discoveredFrom":  "fmhy:streaming:superstar",
         "addedAt":  "2026-12-02",
-        "notes":  "FMHY superstar. Publishes official Android apps (flystream.net/apps) â€” useful as a reference TV client. Subreddit r/FlyStream + Discord."
+        "notes":  "FMHY superstar. Publishes official Android apps (flystream.net/apps) Ã¢â‚¬â€ useful as a reference TV client. Subreddit r/FlyStream + Discord."
     },
     {
         "id":  "movy",
         "name":  "Movy",
         "kind":  "pstream-fork",
+        "backend":  null,
         "tier":  "aggregator",
         "domains":  [
                         "movy.sx"
@@ -265,6 +273,7 @@
         "id":  "popcornmovies",
         "name":  "PopcornMovies",
         "kind":  "pstream-fork",
+        "backend":  null,
         "tier":  "aggregator",
         "domains":  [
                         "popcornmovies.st"
@@ -297,6 +306,7 @@
         "id":  "shuttletv",
         "name":  "ShuttleTV",
         "kind":  "pstream-fork",
+        "backend":  null,
         "tier":  "aggregator",
         "domains":  [
                         "shuttletv.pk",
@@ -330,6 +340,7 @@
         "id":  "sweetfox",
         "name":  "SweetFox",
         "kind":  "pstream-fork",
+        "backend":  "vidrift",
         "tier":  "aggregator",
         "domains":  [
                         "sweetfox.st",
@@ -363,6 +374,7 @@
         "id":  "vivarium",
         "name":  "Vivarium",
         "kind":  "pstream-fork",
+        "backend":  null,
         "tier":  "aggregator",
         "domains":  [
                         "vivarium.st",
@@ -396,6 +408,7 @@
         "id":  "vumeto",
         "name":  "Vumeto",
         "kind":  "pstream-fork",
+        "backend":  null,
         "tier":  "aggregator",
         "domains":  [
                         "vumeto.live"

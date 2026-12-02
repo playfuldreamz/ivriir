@@ -1,0 +1,16 @@
+{
+  "id": "vidrift",
+  "name": "Vidrift",
+  "kind": "embed-player",
+  "host": "embed.vidrift.net",
+  "probe": {
+    "type": "vidrift-boot",
+    "warmPath": "/embed2/play",
+    "bootPath": "/api/boot/{type}/{tmdbId}",
+    "note": "x-embed-parent is NOT validated; boot works without per-site auth."
+  },
+  "capabilities": { "movies": true, "tv": true, "subs": true, "maxQuality": "4k" },
+  "knownFrontends": ["7movies.ws", "7movies.ac", "7shows.st", "sweetfox.st"],
+  "addedAt": "2026-12-02",
+  "notes": "Measured 2026-12-02: every registry domain returned identical stream sets from this backend, proving the frontend/backend split. Single point of failure for the whole family."
+}

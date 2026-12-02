@@ -1,8 +1,9 @@
 -- Ivriir engine schema (D1 / SQLite)
+
 CREATE TABLE IF NOT EXISTS probe_history (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   provider_id TEXT NOT NULL,
-  level TEXT NOT NULL,             -- 'L0' | 'L1' | 'L2' | 'L3'
+  level TEXT NOT NULL,             -- 'L0' | 'L1' | 'L2' | 'L2+'
   ok INTEGER NOT NULL,            -- 0 | 1
   http_status INTEGER,
   latency_ms INTEGER,
@@ -15,6 +16,29 @@ CREATE INDEX IF NOT EXISTS idx_probe_history_provider
 CREATE TABLE IF NOT EXISTS provider_state (
   provider_id TEXT PRIMARY KEY,
   state TEXT NOT NULL DEFAULT 'unknown',  -- 'green' | 'yellow' | 'red' | 'unknown'
+  score REAL,
+  last_success_at TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Backends: the real health axis. Most "providers" are frontends over a shared backend,
+-- so a backend outage affects every site that fronts it.
+CREATE TABLE IF NOT EXISTS backend_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  backend_id TEXT NOT NULL,
+  level TEXT NOT NULL,
+  ok INTEGER NOT NULL,
+  http_status INTEGER,
+  latency_ms INTEGER,
+  detail TEXT,
+  checked_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_backend_history_backend
+  ON backend_history(backend_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS backend_state (
+  backend_id TEXT PRIMARY KEY,
+  state TEXT NOT NULL DEFAULT 'unknown',
   score REAL,
   last_success_at TEXT,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))

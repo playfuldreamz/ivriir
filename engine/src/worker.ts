@@ -23,6 +23,8 @@ interface ProviderEntry {
   domains: string[]
   language: string[]
   nsfw: boolean
+  /** Backend this site fronts, if known (e.g. "vidrift"). Most sites share backends. */
+  backend?: string | null
 }
 
 interface DomainProbe {
@@ -239,6 +241,47 @@ async function runDeep(env: Env, providerId?: string): Promise<ProbeResult[]> {
   return results
 }
 
+/** Backend-level score, same mirror-aware rule as providers. */
+async function recomputeBackendStates(env: Env): Promise<void> {
+  const { results } = await env.DB.prepare(
+    `SELECT backend_id,
+            CAST(SUM(ok_cycle) AS REAL) / COUNT(*) AS rate,
+            MAX(ok_time) AS last_success
+     FROM (
+       SELECT backend_id, checked_at, MAX(ok) AS ok_cycle,
+              MAX(CASE WHEN ok = 1 THEN checked_at END) AS ok_time
+       FROM backend_history
+       WHERE checked_at >= datetime('now', '-24 hours')
+       GROUP BY backend_id, checked_at
+     )
+     GROUP BY backend_id`,
+  ).all<{ backend_id: string; rate: number; last_success: string | null }>()
+  if (!results.length) return
+  await env.DB.batch(
+    results.map((row) =>
+      env.DB.prepare(
+        `INSERT INTO backend_state (backend_id, state, score, last_success_at, updated_at)
+         VALUES (?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(backend_id) DO UPDATE SET
+           state = excluded.state, score = excluded.score,
+           last_success_at = excluded.last_success_at, updated_at = excluded.updated_at`,
+      ).bind(
+        row.backend_id,
+        row.rate >= 0.9 ? 'green' : row.rate >= 0.5 ? 'yellow' : 'red',
+        row.rate,
+        row.last_success,
+      ),
+    ),
+  )
+}
+
+/** Worst-of: a frontend can't be healthy if its backend is down. */
+function combineStates(site: string, backend: string | undefined): string {
+  const rank: Record<string, number> = { green: 3, yellow: 2, unknown: 1, red: 0 }
+  if (backend === undefined || backend === 'unknown') return site
+  return (rank[backend] ?? 1) < (rank[site] ?? 1) ? backend : site
+}
+
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data, null, 2), {
     status,
@@ -266,17 +309,35 @@ export default {
           ms?: number
           detail?: string
         }>
+        backends?: Array<{
+          backend?: string
+          level?: string
+          ok?: boolean
+          status?: number | null
+          ms?: number
+          detail?: string
+        }>
       } | null
       const incoming = body?.results
-      if (!Array.isArray(incoming) || incoming.length === 0) {
-        return json({ error: 'results[] required' }, 400)
+      const incomingBackends = body?.backends
+      if ((!Array.isArray(incoming) || incoming.length === 0)
+        && (!Array.isArray(incomingBackends) || incomingBackends.length === 0)) {
+        return json({ error: 'results[] or backends[] required' }, 400)
       }
-      const valid = incoming.filter((r) => typeof r.provider === 'string' && r.provider.length > 0)
-      if (valid.length === 0) return json({ error: 'no valid results' }, 400)
 
       const now = new Date().toISOString()
-      await env.DB.batch(
-        valid.map((r) =>
+      const valid = (Array.isArray(incoming) ? incoming : []).filter(
+        (r) => typeof r.provider === 'string' && r.provider.length > 0,
+      )
+      const validBackends = (Array.isArray(incomingBackends) ? incomingBackends : []).filter(
+        (r) => typeof r.backend === 'string' && r.backend.length > 0,
+      )
+      if (valid.length === 0 && validBackends.length === 0) {
+        return json({ error: 'no valid results' }, 400)
+      }
+
+      const statements: D1PreparedStatement[] = [
+        ...valid.map((r) =>
           env.DB.prepare(
             'INSERT INTO probe_history (provider_id, level, ok, http_status, latency_ms, detail, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
           ).bind(
@@ -289,13 +350,30 @@ export default {
             now,
           ),
         ),
-      )
+        ...validBackends.map((r) =>
+          env.DB.prepare(
+            'INSERT INTO backend_history (backend_id, level, ok, http_status, latency_ms, detail, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          ).bind(
+            String(r.backend).slice(0, 64),
+            String(r.level ?? 'L2+').slice(0, 8),
+            r.ok === true ? 1 : 0,
+            typeof r.status === 'number' ? r.status : null,
+            typeof r.ms === 'number' ? r.ms : null,
+            String(r.detail ?? '').slice(0, 200),
+            now,
+          ),
+        ),
+      ]
+      await env.DB.batch(statements)
       await recomputeStates(env)
+      await recomputeBackendStates(env)
       return json({
         ok: true,
         runner: body?.runner ?? 'unknown',
         accepted: valid.length,
         passed: valid.filter((r) => r.ok === true).length,
+        backends_accepted: validBackends.length,
+        backends_passed: validBackends.filter((r) => r.ok === true).length,
       })
     }
 
@@ -304,19 +382,63 @@ export default {
     if (pathname === '/v1/registry') {
       const { results } = await env.DB.prepare('SELECT * FROM provider_state').all<StateRow>()
       const stateById = new Map(results.map((r) => [r.provider_id, r]))
+      const backendRows = await env.DB.prepare('SELECT * FROM backend_state').all<{
+        backend_id: string
+        state: string
+        score: number | null
+        last_success_at: string | null
+      }>()
+      const backendById = new Map(backendRows.results.map((r) => [r.backend_id, r]))
+
       const providers = (registry as unknown as ProviderEntry[]).map((p) => {
         const s = stateById.get(p.id)
+        const ownState = s?.state ?? 'unknown'
+        const backend = p.backend ?? null
+        const b = backend ? backendById.get(backend) : undefined
+        const backendState = b?.state ?? (backend ? 'unknown' : undefined)
+        const effective = combineStates(ownState, backendState)
         return {
           id: p.id,
           name: p.name,
           domains: p.domains,
           tier: p.tier,
-          state: s?.state ?? 'unknown',
+          backend,
+          backend_state: backendState ?? null,
+          own_state: ownState,
+          state: effective,
           score: s?.score ?? null,
           last_success_at: s?.last_success_at ?? null,
         }
       })
-      return json({ schema: 1, count: providers.length, providers })
+
+      const backends = backendRows.results.map((b) => ({
+        id: b.backend_id,
+        state: b.state,
+        score: b.score,
+        last_success_at: b.last_success_at,
+        frontends: providers.filter((p) => p.backend === b.backend_id).map((p) => p.id),
+      }))
+
+      return json({
+        schema: 2,
+        count: providers.length,
+        providers,
+        backends,
+        healthy: providers.filter((p) => p.state === 'green').length,
+      })
+    }
+
+    if (pathname === '/v1/backends') {
+      const rows = await env.DB.prepare(
+        'SELECT * FROM backend_state ORDER BY backend_id',
+      ).all<{ backend_id: string; state: string; score: number | null; last_success_at: string | null }>()
+      const reg = registry as unknown as ProviderEntry[]
+      return json({
+        backends: rows.results.map((b) => ({
+          ...b,
+          frontends: reg.filter((p) => p.backend === b.backend_id).map((p) => p.id),
+        })),
+      })
     }
 
     if (pathname === '/v1/spike') {

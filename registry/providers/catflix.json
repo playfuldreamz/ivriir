@@ -1,15 +1,33 @@
 {
-  "id": "catflix",
-  "name": "Catflix",
-  "kind": "pstream-fork",
-  "tier": "aggregator",
-  "domains": ["catflix.mov"],
-  "domainSources": ["https://fmhy.net/video"],
-  "language": ["en"],
-  "nsfw": false,
-  "capabilities": { "movies": true, "tv": true, "subs": true, "maxQuality": "4k", "adToggle": false },
-  "adapter": { "type": "pstream-v2", "config": {} },
-  "discoveredFrom": "fmhy:streaming:superstar",
-  "addedAt": "2026-12-02",
-  "notes": "FMHY superstar. 4K / external subs; no ad-toggle listed on FMHY (2026-12-02)."
+    "id":  "catflix",
+    "name":  "Catflix",
+    "kind":  "pstream-fork",
+    "backend":  null,
+    "tier":  "aggregator",
+    "domains":  [
+                    "catflix.mov"
+                ],
+    "domainSources":  [
+                          "https://fmhy.net/video"
+                      ],
+    "language":  [
+                     "en"
+                 ],
+    "nsfw":  false,
+    "capabilities":  {
+                         "movies":  true,
+                         "tv":  true,
+                         "subs":  true,
+                         "maxQuality":  "4k",
+                         "adToggle":  false
+                     },
+    "adapter":  {
+                    "type":  "pstream-v2",
+                    "config":  {
+
+                               }
+                },
+    "discoveredFrom":  "fmhy:streaming:superstar",
+    "addedAt":  "2026-12-02",
+    "notes":  "FMHY superstar. 4K / external subs; no ad-toggle listed on FMHY (2026-12-02)."
 }

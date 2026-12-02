@@ -63,6 +63,11 @@ WATCH_PATHS = ("/movie/{id}/watch", "/watch/movie/{id}")
 VIDRIFT = "https://embed.vidrift.net"
 MIN_CONTENT_BYTES = 4000
 
+# Backends are the real health axis: many frontends share one. Probe them once, directly.
+BACKENDS = [
+    {"id": "vidrift", "type": "vidrift-boot", "host": VIDRIFT, "warm": "/embed2/play"},
+]
+
 
 @dataclass
 class Result:
@@ -82,6 +87,72 @@ def _session(parent: str) -> requests.Session:
     s = requests.Session(impersonate="chrome")
     s.headers.update({"Accept-Language": "en-US,en;q=0.9", "Referer": f"https://{parent}/"})
     return s
+
+
+@dataclass
+class BackendResult:
+    backend: str
+    level: str
+    ok: bool
+    status: int | None
+    ms: int
+    detail: str
+
+
+def probe_backend_vidrift(backend: dict, canary: dict, sess: requests.Session) -> BackendResult:
+    """Probe the backend itself (not any particular frontend)."""
+    started = _now()
+    try:
+        sess.get(backend["host"] + backend["warm"], timeout=25)
+        qs = (
+            f"type={canary['type']}&id={canary['id']}&source=0&provider="
+            "&mobileSheets=false&fs=parent&hide=episodes&exit=1&seek=10"
+            "&autonext=1&autoskip=0&waitForGrant=0&attempt=0&shell=1"
+        )
+        r = sess.get(
+            f"{backend['host']}/api/boot/{canary['type']}/{canary['id']}?{qs}",
+            timeout=30,
+            headers={"x-embed-parent": "ivriir-engine", "Referer": backend["host"] + "/"},
+        )
+        if r.status_code != 200:
+            return BackendResult(backend["id"], "L2+", False, r.status_code, _now() - started,
+                                 f"boot http {r.status_code}")
+        urls: set[str] = set()
+
+        def walk(node: object) -> None:
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    if k in ("url", "src", "file") and isinstance(v, str) and v:
+                        urls.add(v)
+                    walk(v)
+            elif isinstance(node, list):
+                for item in node:
+                    walk(item)
+
+        walk(r.json())
+        hls = [urljoin(backend["host"] + "/", u) for u in urls if ".m3u8" in u]
+        if not hls:
+            return BackendResult(backend["id"], "L2+", False, 200, _now() - started,
+                                 f"boot ok but no m3u8 ({len(urls)} urls)")
+        for url in hls[:3]:
+            h = sess.get(url, timeout=30, headers={"Referer": backend["host"] + "/"})
+            if h.status_code == 200 and "#EXTM3U" in h.text:
+                return BackendResult(backend["id"], "L2+", True, h.status_code,
+                                     _now() - started, f"backend stream ok ({len(hls)} sources)")
+        return BackendResult(backend["id"], "L2+", False, 200, _now() - started,
+                             f"{len(hls)} m3u8 but none served #EXTM3U")
+    except Exception as exc:  # noqa: BLE001
+        return BackendResult(backend["id"], "L2+", False, None, _now() - started, str(exc)[:160])
+
+
+def run_backends(backends: list[dict], canaries: list[dict]) -> list[BackendResult]:
+    out: list[BackendResult] = []
+    for backend in backends:
+        sess = _session("ivriir-engine")
+        for canary in canaries:
+            if backend["type"] == "vidrift-boot":
+                out.append(probe_backend_vidrift(backend, canary, sess))
+    return out
 
 
 def probe_vidrift(provider: dict, canary: dict, sess: requests.Session) -> Result:
@@ -196,23 +267,35 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     results = run(PROVIDERS, CANARIES)
+    backend_results = run_backends(BACKENDS, CANARIES)
+
+    print("--- backends ---")
+    for b in backend_results:
+        print(f"{'PASS' if b.ok else 'FAIL'}  {b.level:<4} {b.backend:<15} {b.ms:>6}ms  {b.detail}")
+    print("--- frontends ---")
     for r in results:
         print(f"{'PASS' if r.ok else 'FAIL'}  {r.level:<4} {r.provider:<15} {r.ms:>6}ms  {r.detail}")
 
     ok = sum(1 for r in results if r.ok)
-    print(f"\n{ok}/{len(results)} passed")
+    print(f"\nfrontends {ok}/{len(results)} · backends "
+          f"{sum(1 for b in backend_results if b.ok)}/{len(backend_results)}")
 
     # Only stream-level failures should fail the build; watch-page misses are advisory.
     stream_results = [r for r in results if r.level in ("L1", "L2+")]
     stream_ok = all(r.ok for r in stream_results) if stream_results else True
+    backends_ok = all(b.ok for b in backend_results) if backend_results else True
 
     if args.dry_run or not args.ingest_url:
-        return 0 if stream_ok else 1
+        return 0 if (stream_ok and backends_ok) else 1
     if not args.token:
         print("error: --token (or IVRIIR_INGEST_TOKEN) required to post", file=sys.stderr)
         return 2
 
-    payload = {"runner": "github-actions", "results": [asdict(r) for r in results]}
+    payload = {
+        "runner": "github-actions",
+        "results": [asdict(r) for r in results],
+        "backends": [asdict(b) for b in backend_results],
+    }
     resp = requests.post(
         args.ingest_url,
         json=payload,
@@ -220,8 +303,8 @@ def main(argv: list[str]) -> int:
         timeout=30,
         impersonate="chrome",
     )
-    print(f"ingest: {resp.status_code} {resp.text[:200]}")
-    return 0 if resp.status_code == 200 and stream_ok else 1
+    print(f"ingest: {resp.status_code} {resp.text[:220]}")
+    return 0 if resp.status_code == 200 and stream_ok and backends_ok else 1
 
 
 if __name__ == "__main__":
