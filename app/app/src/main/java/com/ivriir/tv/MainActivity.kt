@@ -51,6 +51,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
@@ -204,7 +205,7 @@ private fun HomeScreen(onOpen: (EngineApi.RowItem) -> Unit, onSearch: () -> Unit
             Text("IVRIIR", style = MaterialTheme.typography.displaySmall, color = Color(0xFFE8E8F0))
             Spacer(Modifier.width(24.dp))
             Text(
-                if (loading) "loadingÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦" else "Search once. It plays.",
+                if (loading) "loading..." else "Search once. It plays.",
                 color = Color(0xFF8A8AA0),
                 fontSize = 16.sp,
             )
@@ -330,7 +331,7 @@ private fun DetailScreen(
             Text(item.title, color = Color(0xFFF5F5FA), fontSize = 40.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(8.dp))
             Text(
-                listOfNotNull(item.year, item.type.uppercase(), item.rating?.let { "ÃƒÂ¢Ã‹Å“Ã¢â‚¬Â¦ $it" }).joinToString("   Ãƒâ€šÃ‚Â·   "),
+                listOfNotNull(item.year, item.type.uppercase(), item.rating?.let { "rated $it" }).joinToString("   -   "),
                 color = Color(0xFFB9B9CC),
                 fontSize = 17.sp,
             )
@@ -347,7 +348,7 @@ private fun DetailScreen(
                     modifier = Modifier.focusRequester(playFocus),
                 ) {
                     Box(Modifier.padding(horizontal = 34.dp, vertical = 16.dp)) {
-                        Text(if (loading) "WORKINGÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦" else "PLAY", color = Color(0xFF0B0B0F), fontSize = 20.sp)
+                        Text(if (loading) "WORKING..." else "PLAY", color = Color(0xFF0B0B0F), fontSize = 20.sp)
                     }
                 }
                 Spacer(Modifier.width(16.dp))
@@ -494,7 +495,7 @@ private fun SearchScreen(state: SearchState, onPlay: (String, String, String?, L
 
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             TvButton("Search") { doSearch(query) }
-            TvButton(if (loading) "WorkingÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¦" else "Refresh") { doSearch(query) }
+            TvButton(if (loading) "Working..." else "Refresh") { doSearch(query) }
         }
 
         Spacer(Modifier.height(20.dp))
@@ -549,8 +550,8 @@ private fun ResultRow(item: EngineApi.Item, onClick: () -> Unit) {
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    listOfNotNull(item.year, item.type.uppercase(), item.rating?.let { "ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¹ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¦ $it" })
-                        .joinToString("  ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â·  "),
+                listOfNotNull(item.year, item.type.uppercase(), item.rating?.let { "rated $it" })
+                    .joinToString("  -  "),
                     color = Color(0xFF8A8AA0),
                     fontSize = 15.sp,
                 )
@@ -572,6 +573,13 @@ private fun PlayerScreen(
 ) {
     // Native first (Media3 renders inside this activity - no external app, no Intent).
     // Fall back to the vendor's WebView player only if the cached HLS URL fails.
+    // Fire TV's screensaver kicks in on inactivity and covers the video; hold the screen on
+    // for as long as the player is composed.
+    val view = LocalView.current
+    DisposableEffect(Unit) {
+        view.keepScreenOn = true
+        onDispose { view.keepScreenOn = false }
+    }
     var fallbackToWeb by remember { mutableStateOf(hlsUrl == null) }
     var status by remember { mutableStateOf(if (hlsUrl != null) "buffering..." else "not cached yet - queued - fallback player") }
 
@@ -595,7 +603,7 @@ private fun PlayerScreen(
                 subtitles = subtitles,
                 onReady = { status = "playing" },
                 onError = { msg ->
-                    status = "native failed ($msg) Â· fallback player"
+                    status = "native failed ($msg) - fallback player"
                     fallbackToWeb = true
                 },
             )
@@ -676,7 +684,8 @@ private fun NativePlayer(
     }
 
     // Auto-hide the overlay like a normal TV player.
-    LaunchedEffect(showControls, position, isPlaying) {
+    var interaction by remember { mutableStateOf(0) }
+    LaunchedEffect(showControls, interaction) {
         if (showControls) {
             kotlinx.coroutines.delay(4000)
             showControls = false
@@ -685,10 +694,15 @@ private fun NativePlayer(
 
     LaunchedEffect(Unit) { focusRequester.requestFocus() }
 
+    fun bump() {
+        showControls = true
+        interaction++
+    }
+
     fun seekBy(deltaMs: Long) {
         val target = (exoPlayer.currentPosition + deltaMs).coerceIn(0, maxOf(duration, 0))
         exoPlayer.seekTo(target)
-        showControls = true
+        bump()
     }
 
     Box(
@@ -701,7 +715,7 @@ private fun NativePlayer(
                 when (event.key) {
                     Key.DirectionCenter, Key.Enter -> {
                         if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                        showControls = true
+                        bump()
                         true
                     }
                     Key.DirectionLeft -> { seekBy(-10_000); true }
@@ -710,7 +724,7 @@ private fun NativePlayer(
                         if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                         true
                     }
-                    else -> { showControls = true; false }
+                    else -> { bump(); false }
                 }
             },
     ) {
@@ -733,8 +747,8 @@ private fun NativePlayer(
                     .padding(horizontal = 40.dp, vertical = 20.dp),
             ) {
                 Text(
-                    "${if (isPlaying) "PLAYING" else "PAUSED"}  ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â·  subs: ${if (subsOn) "en" else "off"}" +
-                        "  ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â·  audio: $audioLang  ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â·  left/right = 10s  ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â·  OK = play/pause",
+                    "${if (isPlaying) "PLAYING" else "PAUSED"}  -  subs: ${if (subsOn) "en" else "off"}" +
+                        "  -  audio: $audioLang  -  left/right = 10s  -  OK = play/pause",
                     color = Color(0xFFE8E8F0),
                     fontSize = 16.sp,
                 )
