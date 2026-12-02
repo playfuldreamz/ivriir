@@ -15,6 +15,8 @@ interface Env {
   INGEST_TOKEN?: string
   /** TMDB API key for catalog rows (set with `wrangler secret put TMDB_API_KEY`). */
   TMDB_API_KEY?: string
+  /** GitHub token used to dispatch the probe workflow (set with `wrangler secret put GITHUB_TOKEN`). */
+  GITHUB_TOKEN?: string
 }
 
 interface ProviderEntry {
@@ -284,6 +286,34 @@ function combineStates(site: string, backend: string | undefined): string {
   return (rank[backend] ?? 1) < (rank[site] ?? 1) ? backend : site
 }
 
+/**
+ * GitHub's own scheduler proved unreliable for this repo (a 15-minute cron produced zero
+ * scheduled runs in 14 h), which left the stream-request queue frozen. Our Cloudflare cron
+ * does fire every 15 min, so it dispatches the runner explicitly instead.
+ */
+async function kickRunner(env: Env): Promise<string> {
+  if (!env.GITHUB_TOKEN) return 'no-token'
+  try {
+    const res = await fetch(
+      'https://api.github.com/repos/playfuldreamz/ivriir/actions/workflows/probe.yml/dispatches',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'ivriir-engine',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ ref: 'master' }),
+        signal: AbortSignal.timeout(8000),
+      },
+    )
+    return `dispatch:${res.status}`
+  } catch (err) {
+    return `dispatch-error:${String(err).slice(0, 60)}`
+  }
+}
+
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data, null, 2), {
     status,
@@ -292,7 +322,7 @@ function json(data: unknown, status = 200): Response {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const { pathname } = new URL(request.url)
 
     // Ingest: the free probe runner posts deep results here.
@@ -623,6 +653,10 @@ export default {
         episode: type === 'tv' ? episode : null,
         hlsUrl: hls?.url ?? null,
         hlsBackend: hls?.backend ?? null,
+        // Fallback target: the provider's OWN watch page. Loading the bare embed in a WebView
+        // often renders the player chrome with no video, because the site normally posts a
+        // grant token into the iframe; the watch page does that itself.
+        watchUrl: `https://7movies.ws/${type === 'tv' ? 'tv' : 'movie'}/${id}/watch`,
         // English subtitles are served from a stable per-title URL, so the client can attach
         // them without another resolution round-trip.
         subtitles: [
@@ -663,7 +697,9 @@ export default {
       )
         .bind(tmdbId, type)
         .first<{ resolved_at: string | null }>()
-      return json({ queued: true, alreadyResolved: row?.resolved_at !== null && row?.resolved_at !== undefined })
+      // A real user is waiting: dispatch the resolver now instead of waiting for the cron.
+      ctx.waitUntil(kickRunner(env))
+      return json({ queued: true, dispatched: true, alreadyResolved: row?.resolved_at !== null && row?.resolved_at !== undefined })
     }
 
     // Runner pulls work. Same shared secret as ingest.
@@ -715,6 +751,11 @@ export default {
         // A null/empty list means "the runner has not resolved this title yet" - the client
         // should fall back rather than treat the provider as broken.
       })
+    }
+
+    // Manual kick (used for testing / recovery).
+    if (pathname === '/v1/kick') {
+      return json({ result: await kickRunner(env) })
     }
 
     if (pathname === '/v1/diag/boot') {
@@ -785,9 +826,11 @@ export default {
     )
   },
 
-  async scheduled(_event: ScheduledController, env: Env): Promise<void> {
+  async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     await runL0(env)
     await runDeep(env)
     await recomputeStates(env)
+    // Keep the resolution pipeline alive even if GitHub's scheduler does not.
+    ctx.waitUntil(kickRunner(env))
   },
 }

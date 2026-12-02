@@ -107,6 +107,7 @@ private sealed interface Screen {
     data class Player(
         val title: String,
         val embedUrl: String,
+        val watchUrl: String?,
         val hlsUrl: String?,
         val subtitles: List<EngineApi.Subtitle>,
         val provider: String,
@@ -143,6 +144,7 @@ private fun App(qaTmdb: Int = 0, qaType: String = "movie") {
                     screen = Screen.Player(
                         title = "tmdb:$qaTmdb",
                         embedUrl = best.embedUrl,
+                        watchUrl = pb.watchUrl,
                         hlsUrl = pb.hlsUrl ?: best.hlsUrl,
                         subtitles = pb.subtitles,
                         provider = best.provider,
@@ -159,13 +161,13 @@ private fun App(qaTmdb: Int = 0, qaType: String = "movie") {
             onOpen = { screen = Screen.Detail(it) },
             onSearch = { screen = Screen.Search },
         )
-        Screen.Search -> SearchScreen(search, onPlay = { title, embed, hls, subs, provider ->
-            screen = Screen.Player(title, embed, hls, subs, provider)
+        Screen.Search -> SearchScreen(search, onPlay = { title, embed, watch, hls, subs, provider ->
+            screen = Screen.Player(title, embed, watch, hls, subs, provider)
         })
-        is Screen.Detail -> DetailScreen(s.item, onPlay = { title, embed, hls, subs, provider ->
-            screen = Screen.Player(title, embed, hls, subs, provider)
+        is Screen.Detail -> DetailScreen(s.item, onPlay = { title, embed, watch, hls, subs, provider ->
+            screen = Screen.Player(title, embed, watch, hls, subs, provider)
         })
-        is Screen.Player -> PlayerScreen(s.title, s.embedUrl, s.hlsUrl, s.subtitles, s.provider) {
+        is Screen.Player -> PlayerScreen(s.title, s.embedUrl, s.watchUrl, s.hlsUrl, s.subtitles, s.provider) {
             screen = Screen.Home
         }
     }
@@ -282,7 +284,7 @@ private fun PosterCard(
 @Composable
 private fun DetailScreen(
     item: EngineApi.RowItem,
-    onPlay: (String, String, String?, List<EngineApi.Subtitle>, String) -> Unit,
+    onPlay: (String, String, String?, String?, List<EngineApi.Subtitle>, String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(false) }
@@ -297,17 +299,30 @@ private fun DetailScreen(
             loading = true
             error = null
             try {
-                val pb = withContext(Dispatchers.IO) { EngineApi.playback(item.tmdbId, item.type) }
-                val best = pb.options.firstOrNull { it.playable } ?: pb.options.firstOrNull()
+                var pb = withContext(Dispatchers.IO) { EngineApi.playback(item.tmdbId, item.type) }
+                var best = pb.options.firstOrNull { it.playable } ?: pb.options.firstOrNull()
                 if (best == null) {
                     error = "no playable source"
                 } else {
-                    val native = pb.hlsUrl ?: best.hlsUrl
+                    var native = pb.hlsUrl ?: best.hlsUrl
                     if (native == null) {
+                        // First time this title is played: ask the engine to resolve it and
+                        // wait briefly, so it plays natively instead of falling back.
                         withContext(Dispatchers.IO) { EngineApi.requestTitle(item.tmdbId, item.type, item.title) }
-                        queued = "resolving in background - using fallback player for now"
+                        queued = "preparing this title (first time only)..."
+                        repeat(18) { attempt ->
+                            kotlinx.coroutines.delay(5000)
+                            pb = withContext(Dispatchers.IO) { EngineApi.playback(item.tmdbId, item.type) }
+                            native = pb.hlsUrl
+                            if (native != null) {
+                                queued = "ready"
+                                return@repeat
+                            }
+                            if (attempt >= 17) queued = "still preparing - using fallback player"
+                        }
+                        best = pb.options.firstOrNull { it.playable } ?: best
                     }
-                    onPlay(item.title, best.embedUrl, native, pb.subtitles, best.provider)
+                    onPlay(item.title, best.embedUrl, pb.watchUrl, native, pb.subtitles, best.provider)
                 }
             } catch (e: Exception) {
                 error = e.message
@@ -367,7 +382,7 @@ private fun DetailScreen(
 }
 
 @Composable
-private fun SearchScreen(state: SearchState, onPlay: (String, String, String?, List<EngineApi.Subtitle>, String) -> Unit) {
+private fun SearchScreen(state: SearchState, onPlay: (String, String, String?, String?, List<EngineApi.Subtitle>, String) -> Unit) {
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     var query by remember { mutableStateOf(state.query) }
@@ -423,7 +438,7 @@ private fun SearchScreen(state: SearchState, onPlay: (String, String, String?, L
                         }
                         queuedHint = "resolving in background - this may use the fallback player"
                     }
-                    onPlay(item.title, best.embedUrl, nativeUrl, opts.subtitles, best.provider)
+                    onPlay(item.title, best.embedUrl, opts.watchUrl, nativeUrl, opts.subtitles, best.provider)
                 } else {
                     error = "no playable source for ${item.title}"
                 }
@@ -566,6 +581,7 @@ private fun ResultRow(item: EngineApi.Item, onClick: () -> Unit) {
 private fun PlayerScreen(
     title: String,
     embedUrl: String,
+    watchUrl: String?,
     hlsUrl: String?,
     subtitles: List<EngineApi.Subtitle>,
     provider: String,
@@ -608,7 +624,7 @@ private fun PlayerScreen(
                 },
             )
         } else {
-            WebPlayer(embedUrl)
+            WebPlayer(watchUrl ?: embedUrl)
         }
     }
     BackHandler { onExit() }

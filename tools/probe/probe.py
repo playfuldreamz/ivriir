@@ -109,6 +109,38 @@ def run_queue(queue: list[dict], backend: dict) -> list[StreamUrl]:
     return streams
 
 
+def fetch_rows(base: str) -> list[dict]:
+    """Catalogue rows shown on the TV home screen - warm these so taps play natively."""
+    try:
+        r = requests.get(base + "/v1/rows", timeout=25, impersonate="chrome")
+        if r.status_code != 200:
+            return []
+        out = []
+        for row in r.json().get("rows", []):
+            for item in row.get("items", [])[:6]:
+                if item.get("tmdbId"):
+                    out.append({"tmdbId": item["tmdbId"], "type": item.get("type", "movie")})
+        return out
+    except Exception as exc:  # noqa: BLE001
+        print(f"rows error: {str(exc)[:100]}")
+        return []
+
+
+def run_warm(items: list[dict], backend: dict, already: set) -> list[StreamUrl]:
+    """Resolve a slice of the home screen so first taps hit the cache."""
+    streams: list[StreamUrl] = []
+    sess = _session("ivriir-engine")
+    for item in items:
+        key = (item["type"], int(item["tmdbId"]))
+        if key in already:
+            continue
+        got = resolve_streams_vidrift(backend, {"type": item["type"], "id": int(item["tmdbId"])}, sess)
+        if got:
+            streams.extend(got)
+            already.add(key)
+    return streams
+
+
 def _now() -> int:
     return int(time.time() * 1000)
 
@@ -397,6 +429,15 @@ def main(argv: list[str]) -> int:
         if pending:
             print(f"--- queue ({len(pending)}) ---")
             streams.extend(run_queue(pending, BACKENDS[0]))
+
+        # Warm what the TV home screen shows, so the first tap on a poster plays natively.
+        base = args.ingest_url.rsplit("/v1/", 1)[0]
+        rows = fetch_rows(base)
+        if rows:
+            already = {(s.type, int(s.tmdbId)) for s in streams}
+            warm = run_warm(rows, BACKENDS[0], already)
+            print(f"--- home rows: {len(rows)} titles, warmed {len(warm)} ---")
+            streams.extend(warm)
 
     print("--- backends ---")
     for b in backend_results:
