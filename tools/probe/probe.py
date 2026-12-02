@@ -1,15 +1,15 @@
-// Ivriir probe runner (free, TLS-impersonating HTTP — no browser, no paid services).
-//
-// The engine's Worker cannot produce a browser TLS fingerprint, so some providers'
-// stream APIs reject it. This runner uses curl_cffi (Chrome impersonation) to walk the
-// real play path — search → boot → master.m3u8 — and POSTs results to the engine's
-// /v1/ingest route. Designed to run on GitHub Actions (free) or locally.
-//
-// Usage:
-//   python probe.py --ingest-url https://<worker>/v1/ingest --token <secret>
-//   python probe.py --dry-run          # print results, post nothing
-//
-// Requires: pip install curl_cffi
+# Ivriir probe runner (free, TLS-impersonating HTTP - no browser, no paid services).
+#
+# The engine's Worker cannot produce a browser TLS fingerprint, so some providers'
+# stream APIs reject it. This runner uses curl_cffi (Chrome impersonation) to walk the
+# real play path - search -> boot -> master.m3u8 - and POSTs results to the engine's
+# /v1/ingest route. Designed to run on GitHub Actions (free) or locally.
+#
+# Usage:
+#   python probe.py --ingest-url https://<worker>/v1/ingest --token <secret>
+#   python probe.py --dry-run          # print results, post nothing
+#
+# Requires: pip install curl_cffi
 
 from __future__ import annotations
 
