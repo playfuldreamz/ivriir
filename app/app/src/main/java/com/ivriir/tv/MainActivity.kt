@@ -110,6 +110,7 @@ private sealed interface Screen {
         val watchUrl: String?,
         val hlsUrl: String?,
         val hlsReferer: String?,
+        val hlsMimeType: String?,
         val subtitles: List<EngineApi.Subtitle>,
         val provider: String,
     ) : Screen
@@ -148,6 +149,7 @@ private fun App(qaTmdb: Int = 0, qaType: String = "movie") {
                         watchUrl = pb.watchUrl,
                         hlsUrl = pb.hlsUrl ?: best.hlsUrl,
                         hlsReferer = pb.hlsReferer,
+                        hlsMimeType = pb.hlsMimeType,
                         subtitles = pb.subtitles,
                         provider = best.provider,
                     )
@@ -163,13 +165,13 @@ private fun App(qaTmdb: Int = 0, qaType: String = "movie") {
             onOpen = { screen = Screen.Detail(it) },
             onSearch = { screen = Screen.Search },
         )
-        Screen.Search -> SearchScreen(search, onPlay = { title, embed, watch, hls, referer, subs, provider ->
-            screen = Screen.Player(title, embed, watch, hls, referer, subs, provider)
+        Screen.Search -> SearchScreen(search, onPlay = { title, embed, watch, hls, referer, mime, subs, provider ->
+            screen = Screen.Player(title, embed, watch, hls, referer, mime, subs, provider)
         })
-        is Screen.Detail -> DetailScreen(s.item, onPlay = { title, embed, watch, hls, referer, subs, provider ->
-            screen = Screen.Player(title, embed, watch, hls, referer, subs, provider)
+        is Screen.Detail -> DetailScreen(s.item, onPlay = { title, embed, watch, hls, referer, mime, subs, provider ->
+            screen = Screen.Player(title, embed, watch, hls, referer, mime, subs, provider)
         })
-        is Screen.Player -> PlayerScreen(s.title, s.embedUrl, s.watchUrl, s.hlsUrl, s.hlsReferer, s.subtitles, s.provider) {
+        is Screen.Player -> PlayerScreen(s.title, s.embedUrl, s.watchUrl, s.hlsUrl, s.hlsReferer, s.hlsMimeType, s.subtitles, s.provider) {
             screen = Screen.Home
         }
     }
@@ -286,7 +288,7 @@ private fun PosterCard(
 @Composable
 private fun DetailScreen(
     item: EngineApi.RowItem,
-    onPlay: (String, String, String?, String?, String?, List<EngineApi.Subtitle>, String) -> Unit,
+    onPlay: (String, String, String?, String?, String?, String?, List<EngineApi.Subtitle>, String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(false) }
@@ -324,7 +326,7 @@ private fun DetailScreen(
                         }
                         best = pb.options.firstOrNull { it.playable } ?: best
                     }
-                    onPlay(item.title, best.embedUrl, pb.watchUrl, native, pb.hlsReferer, pb.subtitles, best.provider)
+                    onPlay(item.title, best.embedUrl, pb.watchUrl, native, pb.hlsReferer, pb.hlsMimeType, pb.subtitles, best.provider)
                 }
             } catch (e: Exception) {
                 error = e.message
@@ -384,7 +386,7 @@ private fun DetailScreen(
 }
 
 @Composable
-private fun SearchScreen(state: SearchState, onPlay: (String, String, String?, String?, String?, List<EngineApi.Subtitle>, String) -> Unit) {
+private fun SearchScreen(state: SearchState, onPlay: (String, String, String?, String?, String?, String?, List<EngineApi.Subtitle>, String) -> Unit) {
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     var query by remember { mutableStateOf(state.query) }
@@ -440,7 +442,7 @@ private fun SearchScreen(state: SearchState, onPlay: (String, String, String?, S
                         }
                         queuedHint = "resolving in background - this may use the fallback player"
                     }
-                    onPlay(item.title, best.embedUrl, opts.watchUrl, nativeUrl, opts.hlsReferer, opts.subtitles, best.provider)
+                    onPlay(item.title, best.embedUrl, opts.watchUrl, nativeUrl, opts.hlsReferer, opts.hlsMimeType, opts.subtitles, best.provider)
                 } else {
                     error = "no playable source for ${item.title}"
                 }
@@ -586,6 +588,7 @@ private fun PlayerScreen(
     watchUrl: String?,
     hlsUrl: String?,
     hlsReferer: String?,
+    hlsMimeType: String?,
     subtitles: List<EngineApi.Subtitle>,
     provider: String,
     onExit: () -> Unit,
@@ -620,6 +623,7 @@ private fun PlayerScreen(
             NativePlayer(
                 hlsUrl = hlsUrl,
                 referer = hlsReferer ?: "https://embed.vidrift.net/",
+                mimeType = hlsMimeType,
                 subtitles = subtitles,
                 onReady = { status = "playing" },
                 onError = { msg ->
@@ -639,6 +643,7 @@ private fun PlayerScreen(
 private fun NativePlayer(
     hlsUrl: String,
     referer: String,
+    mimeType: String?,
     subtitles: List<EngineApi.Subtitle>,
     onReady: () -> Unit,
     onError: (String) -> Unit,
@@ -687,7 +692,7 @@ private fun NativePlayer(
                 onError(error.errorCodeName)
             }
         })
-        exoPlayer.setMediaSource(sourceFactory.createMediaSource(buildMediaItem(hlsUrl, subtitles)))
+        exoPlayer.setMediaSource(sourceFactory.createMediaSource(buildMediaItem(hlsUrl, subtitles, mimeType)))
         exoPlayer.prepare()
     }
 
@@ -800,8 +805,9 @@ private fun NativePlayer(
 }
 
 /** Build the MediaItem with external subtitle tracks attached. */
-private fun buildMediaItem(hlsUrl: String, subtitles: List<EngineApi.Subtitle>): MediaItem {
+private fun buildMediaItem(hlsUrl: String, subtitles: List<EngineApi.Subtitle>, mimeType: String? = null): MediaItem {
     val builder = MediaItem.Builder().setUri(hlsUrl)
+    if (mimeType != null) builder.setMimeType(mimeType)
     if (subtitles.isNotEmpty()) {
         val configs = subtitles.map { s ->
             MediaItem.SubtitleConfiguration.Builder(Uri.parse(s.url))

@@ -653,6 +653,14 @@ export default {
         vidrift: 'https://embed.vidrift.net/',
         vixsrc: 'https://vixsrc.to/',
       }
+      // The client must be told the container: some backends serve HLS from URLs with no
+      // .m3u8 suffix (vixsrc: /playlist/<id>?token=...), and ExoPlayer would otherwise
+      // pick the progressive parser and fail with PARSING_CONTAINER_UNSUPPORTED.
+      const hlsMimeType = hls
+        ? (hls.url.toLowerCase().includes('.m3u8') || hls.backend === 'vixsrc'
+            ? 'application/x-mpegURL'
+            : (hls.url.toLowerCase().includes('.mp4') ? 'video/mp4' : null))
+        : null
       const hlsReferer = hls
         ? (hls.referer ?? REFERERS[hls.backend] ?? 'https://embed.vidrift.net/')
         : null
@@ -664,6 +672,7 @@ export default {
         episode: type === 'tv' ? episode : null,
         hlsUrl: hls?.url ?? null,
         hlsBackend: hls?.backend ?? null,
+        hlsMimeType,
         hlsReferer,
         // Fallback target: the provider's OWN watch page. Loading the bare embed in a WebView
         // often renders the player chrome with no video, because the site normally posts a

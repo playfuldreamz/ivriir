@@ -152,6 +152,7 @@ object EngineApi {
         val subtitles: List<Subtitle>,
         val watchUrl: String?,
         val hlsReferer: String?,
+        val hlsMimeType: String?,
     )
 
     data class Subtitle(
@@ -164,7 +165,7 @@ object EngineApi {
     /** Ranked play options for a title; the first playable one is what we auto-play. */
     fun playback(tmdbId: Int, type: String, season: Int = 1, episode: Int = 1): Playback {
         val json = getJson("/v1/play?id=$tmdbId&type=$type&season=$season&episode=$episode")
-        val arr = json.optJSONArray("options") ?: return Playback(emptyList(), null, emptyList(), null, null)
+        val arr = json.optJSONArray("options") ?: return Playback(emptyList(), null, emptyList(), null, null, null)
         val out = ArrayList<PlayOption>(arr.length())
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
@@ -199,6 +200,7 @@ object EngineApi {
             subtitles = subs,
             watchUrl = if (json.isNull("watchUrl")) null else json.optString("watchUrl").ifEmpty { null },
             hlsReferer = if (json.isNull("hlsReferer")) null else json.optString("hlsReferer").ifEmpty { null },
+            hlsMimeType = if (json.isNull("hlsMimeType")) null else json.optString("hlsMimeType").ifEmpty { null },
         )
     }
 }
