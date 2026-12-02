@@ -100,13 +100,24 @@ private sealed interface Screen {
     ) : Screen
 }
 
+/** Search state kept at App level so leaving the player does not wipe the query/results. */
+private class SearchState {
+    var query by mutableStateOf("")
+    var results by mutableStateOf<List<EngineApi.Item>>(emptyList())
+    var loading by mutableStateOf(false)
+    var error by mutableStateOf<String?>(null)
+    var queuedHint by mutableStateOf<String?>(null)
+    var loaded by mutableStateOf(false)
+}
+
 @Composable
 private fun App() {
     var screen by remember { mutableStateOf<Screen>(Screen.Search) }
+    val search = remember { SearchState() }
     BackHandler(enabled = screen is Screen.Player) { screen = Screen.Search }
 
     when (val s = screen) {
-        Screen.Search -> SearchScreen(onPlay = { title, embed, hls, subs, provider ->
+        Screen.Search -> SearchScreen(search, onPlay = { title, embed, hls, subs, provider ->
             screen = Screen.Player(title, embed, hls, subs, provider)
         })
         is Screen.Player -> PlayerScreen(s.title, s.embedUrl, s.hlsUrl, s.subtitles, s.provider) {
@@ -116,27 +127,39 @@ private fun App() {
 }
 
 @Composable
-private fun SearchScreen(onPlay: (String, String, String?, List<EngineApi.Subtitle>, String) -> Unit) {
+private fun SearchScreen(state: SearchState, onPlay: (String, String, String?, List<EngineApi.Subtitle>, String) -> Unit) {
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
-    var query by remember { mutableStateOf("") }
-    var results by remember { mutableStateOf<List<EngineApi.Item>>(emptyList()) }
-    var loading by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var queuedHint by remember { mutableStateOf<String?>(null) }
+    var query by remember { mutableStateOf(state.query) }
+    var results by remember { mutableStateOf(state.results) }
+    var loading by remember { mutableStateOf(state.loading) }
+    var error by remember { mutableStateOf(state.error) }
+    var queuedHint by remember { mutableStateOf(state.queuedHint) }
+
+    // Persist back into the App-level holder so returning from the player keeps results.
+    fun sync() {
+        state.query = query
+        state.results = results
+        state.loading = loading
+        state.error = error
+        state.queuedHint = queuedHint
+    }
 
     fun doSearch(raw: String) {
         val q = raw.trim().ifEmpty { "dune" }
         scope.launch {
             loading = true
             error = null
+            queuedHint = null
             try {
                 results = withContext(Dispatchers.IO) { EngineApi.search(q) }
+                state.loaded = true
             } catch (e: Exception) {
                 error = e.message ?: "search failed"
                 results = emptyList()
             } finally {
                 loading = false
+                sync()
             }
         }
     }
@@ -172,7 +195,22 @@ private fun SearchScreen(onPlay: (String, String, String?, List<EngineApi.Subtit
         }
     }
 
-    LaunchedEffect(Unit) { doSearch("dune") }   // start with something on screen
+    // Only fetch the default list on a genuinely fresh screen; returning from the player keeps
+    // the previous query and results.
+    LaunchedEffect(Unit) {
+        if (!state.loaded && state.query.isBlank()) doSearch("dune")
+        else if (state.results.isEmpty() && state.query.isNotBlank()) doSearch(state.query)
+    }
+
+    // Search as you type. Relying on the IME "search" action is fragile with a TV remote
+    // (adb/remote ENTER can insert a newline instead), so debounce the query instead.
+    LaunchedEffect(query) {
+        val q = query.trim()
+        if (q.length >= 2 && q != "dune") {
+            kotlinx.coroutines.delay(650)
+            doSearch(q)
+        }
+    }
 
     Column(
         modifier = Modifier.fillMaxSize().background(Color(0xFF0B0B0F)).padding(48.dp)

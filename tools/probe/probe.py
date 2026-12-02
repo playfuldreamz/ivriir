@@ -138,8 +138,60 @@ class BackendResult:
     detail: str
 
 
+def _verify_media_url(sess: requests.Session, url: str, referer: str) -> bool:
+    """A stream URL only counts if it actually serves playable bytes.
+
+    Titles come in two shapes: adaptive HLS (`.m3u8` -> `#EXTM3U`) and progressive
+    MP4 (`video.mp4`, served by a different host). Checking only for `.m3u8` silently
+    marked half the catalogue as missing.
+    """
+    try:
+        if ".m3u8" in url:
+            r = sess.get(url, timeout=30, headers={"Referer": referer})
+            return r.status_code == 200 and "#EXTM3U" in r.text
+        r = sess.get(url, timeout=30, headers={"Referer": referer, "Range": "bytes=0-1023"})
+        return r.status_code in (200, 206) and len(r.content) > 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _is_media_url(url: str) -> bool:
+    low = url.lower()
+    if "/subtitles/" in low or low.endswith((".vtt", ".srt", ".json", ".png", ".jpg")):
+        return False
+    return ".m3u8" in low or low.endswith(".mp4") or ".mp4?" in low
+
+
+def _collect_streams(payload: dict) -> list[str]:
+    """Pull candidate media URLs out of a boot payload (orionStreams first)."""
+    candidates: list[str] = []
+    for item in payload.get("meta", {}).get("orionStreams", []) or []:
+        if isinstance(item, dict) and item.get("url"):
+            candidates.append(str(item["url"]))
+    extra: set[str] = set()
+
+    def walk(node: object) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k in ("url", "src", "file") and isinstance(v, str) and v:
+                    extra.add(v)
+                walk(v)
+        elif isinstance(node, list):
+            for x in node:
+                walk(x)
+
+    walk(payload)
+    candidates.extend(sorted(extra))
+    # HLS first (adaptive), then progressive.
+    ordered = [u for u in candidates if ".m3u8" in u.lower()] + [
+        u for u in candidates if ".m3u8" not in u.lower()
+    ]
+    seen: set[str] = set()
+    return [u for u in ordered if _is_media_url(u) and not (u in seen or seen.add(u))]
+
+
 def resolve_streams_vidrift(backend: dict, canary: dict, sess: requests.Session) -> list[StreamUrl]:
-    """Resolve the actual HLS URLs for a title so the TV client can play natively."""
+    """Resolve playable URLs for a title (HLS or progressive MP4)."""
     out: list[StreamUrl] = []
     host = backend["host"]
     try:
@@ -156,23 +208,10 @@ def resolve_streams_vidrift(backend: dict, canary: dict, sess: requests.Session)
         )
         if r.status_code != 200:
             return out
-        urls: set[str] = set()
-
-        def walk(node: object) -> None:
-            if isinstance(node, dict):
-                for k, v in node.items():
-                    if k in ("url", "src", "file") and isinstance(v, str) and v:
-                        urls.add(v)
-                    walk(v)
-            elif isinstance(node, list):
-                for item in node:
-                    walk(item)
-
-        walk(r.json())
-        hls = [urljoin(host + "/", u) for u in urls if ".m3u8" in u]
-        for url in hls[:3]:
-            h = sess.get(url, timeout=30, headers={"Referer": host + "/"})
-            if h.status_code == 200 and "#EXTM3U" in h.text:
+        payload = r.json()
+        for raw in _collect_streams(payload)[:4]:
+            url = urljoin(host + "/", raw)
+            if _verify_media_url(sess, url, host + "/"):
                 out.append(StreamUrl(canary["id"], canary["type"], backend["id"], url))
                 break
     except Exception:  # noqa: BLE001 - stream resolution is best effort
