@@ -1,11 +1,13 @@
 // Ivriir engine — Cloudflare Worker (health engine MVP)
 // Routes:
-//   GET /v1/registry     — providers joined with latest health state
-//   GET /v1/spike        — run an L0 reachability probe on every provider domain now
-//   GET /v1/status/:id   — last 50 probe rows for a provider
-// Cron: every 15 min — L0 probes + state recompute.
+//   GET /v1/registry       — providers joined with latest health state
+//   GET /v1/spike          — L0 reachability probe of every provider domain
+//   GET /v1/deep           — L1/L2 probes for providers with an adapter (+ /v1/deep/:id)
+//   GET /v1/status/:id     — last 50 probe rows for a provider
+// Cron: every 15 min — L0 probes + deep probes + state recompute.
 
 import registry from './registry.json'
+import { ADAPTERS, CANARIES } from './adapters'
 
 interface Env {
   DB: D1Database
@@ -31,6 +33,7 @@ interface DomainProbe {
 interface ProbeResult extends DomainProbe {
   provider: string
   domain: string
+  level?: string
 }
 
 interface StateRow {
@@ -134,6 +137,106 @@ async function recomputeStates(env: Env): Promise<void> {
   )
 }
 
+/**
+ * L1/L2 probes for providers that expose an API (see adapters.ts).
+ * L1 = the canary title is found; L2 = metadata/availability resolves for its id.
+ */
+async function runDeep(env: Env, providerId?: string): Promise<ProbeResult[]> {
+  const providers = (registry as unknown as ProviderEntry[]).filter(
+    (p) => ADAPTERS[p.id] !== undefined && (providerId === undefined || p.id === providerId),
+  )
+  const jobs: Array<Promise<ProbeResult>> = []
+  for (const p of providers) {
+    const adapter = ADAPTERS[p.id]
+    for (const canary of CANARIES) {
+      if (adapter.search) {
+        jobs.push(
+          (async (): Promise<ProbeResult> => {
+            const started = Date.now()
+            try {
+              const res = await fetch(adapter.search!.url(canary.query), {
+                headers: adapter.search!.headers,
+                signal: AbortSignal.timeout(10_000),
+              })
+              const ms = Date.now() - started
+              const body: unknown = await res.json().catch(() => null)
+              const ids = adapter.search!.ids(body)
+              const hit = ids.includes(canary.tmdbId)
+              return {
+                provider: p.id,
+                domain: `search:${canary.query}`,
+                ok: res.ok && hit,
+                status: res.status,
+                ms,
+                detail: res.ok
+                  ? hit
+                    ? `found ${canary.tmdbId}`
+                    : `no canary id (${ids.length} results)`
+                  : `http ${res.status}`,
+                level: 'L1',
+              }
+            } catch (err) {
+              return {
+                provider: p.id,
+                domain: `search:${canary.query}`,
+                ok: false,
+                status: null,
+                ms: Date.now() - started,
+                detail: String(err).slice(0, 120),
+                level: 'L1',
+              }
+            }
+          })(),
+        )
+      }
+      if (adapter.detail) {
+        jobs.push(
+          (async (): Promise<ProbeResult> => {
+            const started = Date.now()
+            try {
+              const res = await fetch(adapter.detail!.url(canary.tmdbId), {
+                headers: adapter.detail!.headers,
+                signal: AbortSignal.timeout(10_000),
+              })
+              const ms = Date.now() - started
+              const body: unknown = await res.json().catch(() => null)
+              const ok = res.ok && adapter.detail!.ok(body)
+              return {
+                provider: p.id,
+                domain: `detail:${canary.tmdbId}`,
+                ok,
+                status: res.status,
+                ms,
+                detail: ok ? 'metadata ok' : `http ${res.status}`,
+                level: 'L2',
+              }
+            } catch (err) {
+              return {
+                provider: p.id,
+                domain: `detail:${canary.tmdbId}`,
+                ok: false,
+                status: null,
+                ms: Date.now() - started,
+                detail: String(err).slice(0, 120),
+                level: 'L2',
+              }
+            }
+          })(),
+        )
+      }
+    }
+  }
+  const results = await Promise.all(jobs)
+  await env.DB.batch(
+    results.map((r) =>
+      env.DB.prepare(
+        'INSERT INTO probe_history (provider_id, level, ok, http_status, latency_ms, detail) VALUES (?, ?, ?, ?, ?, ?)',
+      ).bind(r.provider, r.level, r.ok ? 1 : 0, r.status, r.ms, r.detail),
+    ),
+  )
+  return results
+}
+
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data, null, 2), {
     status,
@@ -171,6 +274,20 @@ export default {
       return json({ ran_at: new Date().toISOString(), ok: okCount, total: results.length, results })
     }
 
+    if (pathname === '/v1/deep' || pathname.startsWith('/v1/deep/')) {
+      const only = pathname.startsWith('/v1/deep/') ? pathname.slice('/v1/deep/'.length) : undefined
+      const results = await runDeep(env, only)
+      await recomputeStates(env)
+      const ok = results.filter((r) => r.ok).length
+      return json({
+        ran_at: new Date().toISOString(),
+        adapters: Object.keys(ADAPTERS),
+        ok,
+        total: results.length,
+        results,
+      })
+    }
+
     const m = pathname.match(/^\/v1\/status\/([a-z0-9-]+)$/)
     if (m) {
       const { results } = await env.DB.prepare(
@@ -181,11 +298,18 @@ export default {
       return json({ provider: m[1], history: results })
     }
 
-    return json({ error: 'not found', routes: ['/v1/registry', '/v1/spike', '/v1/status/:id'] }, 404)
+    return json(
+      {
+        error: 'not found',
+        routes: ['/v1/registry', '/v1/spike', '/v1/deep', '/v1/deep/:id', '/v1/status/:id'],
+      },
+      404,
+    )
   },
 
   async scheduled(_event: ScheduledController, env: Env): Promise<void> {
     await runL0(env)
+    await runDeep(env)
     await recomputeStates(env)
   },
 }

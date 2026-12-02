@@ -14,7 +14,29 @@ Workers egress risk retired — no Browser Rendering needed for v0.
 |---|---|
 | `GET /v1/registry` | All providers joined with latest health state (green/yellow/red/unknown + score). |
 | `GET /v1/spike` | Run L0 probe of every domain now, store, recompute states, return results. |
+| `GET /v1/deep` | Run L1/L2 probes for every provider that has an adapter (see `src/adapters.ts`). |
+| `GET /v1/deep/:id` | Same, for one provider. |
 | `GET /v1/status/:id` | Last 50 probe rows for one provider. |
+
+## Probe levels
+
+| Level | Question | Automation |
+|---|---|---|
+| **L0** | Is the domain up and serving real HTML (not a bot-wall)? | All 13 providers |
+| **L1** | Does search find a known canary title (by TMDB id)? | Only where an API exists — currently `7movies` |
+| **L2** | Does detail/availability resolve for a known id? | Same set |
+| **L2+** | Does a real stream URL resolve? | Browser-gated sites need Cloudflare Browser Rendering |
+
+## Provider findings (2026-12-02, measured)
+
+- **7movies** — clean JSON APIs (`/api/search?q=`, `/api/tmdb?path=/movie/{id}`). L1+L2 green.
+  Its `POST /api/playback-token` is TLS-fingerprint gated: 403 to curl *and* Workers, 200
+  in-page. True stream verification here needs a real browser.
+- **movy / shuttletv** — client-rendered, no public search API. L0 only for now.
+- **flystream** — bot-wall to plain curl, passes from Workers at L0.
+
+Adding a provider to L1/L2 = add an entry to `ADAPTERS` in `src/adapters.ts`. No other code
+changes; the engine runs whichever probes an adapter declares.
 
 ## Local development
 

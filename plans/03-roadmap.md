@@ -20,9 +20,11 @@
 
 - [x] Engine skeleton: Cloudflare Workers + D1 + Cron Triggers (wrangler dev/deploy).
 - [x] **Workers egress spike:** 2026-12-02 — **18/20 domains reachable, no bot-walls**
-  (13/13 providers green). Workers egress risk RETIRED; Browser Rendering not needed.
-- [x] L1 probe (canary search) + L2 probe (full path) for `pstream-v2` adapters.
-  *(L0 shipped; L1/L2 still open — see Phase 1 remainder)*
+  (13/13 providers green). Workers egress risk RETIRED; Browser Rendering not needed for L0.
+- [x] **Adapter framework + 7movies L1/L2:** `engine/src/adapters.ts`, `/v1/deep` — **4/4 pass**
+  (search finds canary by TMDB id, detail resolves). movy/shuttletv are client-rendered (L0 only).
+- [ ] L1/L2 for the remaining providers (needs per-site API discovery, or Browser Rendering
+  for the browser-gated vidrift family — `7movies`' `playback-token` 403s to Workers).
 - [ ] Scoring + state machine (green/yellow/red) + `GET /v1/registry`.
 - [ ] Ops alerting to Discord/Telegram on state changes.
 - [ ] Health dashboard page (simple web view of statuses).
