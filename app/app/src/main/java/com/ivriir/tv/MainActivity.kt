@@ -81,9 +81,14 @@ import kotlinx.coroutines.withContext
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // QA hook: `adb shell am start -n com.ivriir.tv/.MainActivity --ei tmdb 603`
+        // jumps straight to playback of one title, so playback can be tested without
+        // fighting D-pad focus through the list.
+        val qaTmdb = intent?.getIntExtra("tmdb", 0) ?: 0
+        val qaType = intent?.getStringExtra("type") ?: "movie"
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                App()
+                App(qaTmdb, qaType)
             }
         }
     }
@@ -111,10 +116,30 @@ private class SearchState {
 }
 
 @Composable
-private fun App() {
+private fun App(qaTmdb: Int = 0, qaType: String = "movie") {
     var screen by remember { mutableStateOf<Screen>(Screen.Search) }
     val search = remember { SearchState() }
     BackHandler(enabled = screen is Screen.Player) { screen = Screen.Search }
+
+    LaunchedEffect(qaTmdb) {
+        if (qaTmdb > 0) {
+            try {
+                val pb = withContext(Dispatchers.IO) { EngineApi.playback(qaTmdb, qaType) }
+                val best = pb.options.firstOrNull { it.playable } ?: pb.options.firstOrNull()
+                if (best != null) {
+                    screen = Screen.Player(
+                        title = "tmdb:$qaTmdb",
+                        embedUrl = best.embedUrl,
+                        hlsUrl = pb.hlsUrl ?: best.hlsUrl,
+                        subtitles = pb.subtitles,
+                        provider = best.provider,
+                    )
+                }
+            } catch (_: Exception) {
+                // stay on search
+            }
+        }
+    }
 
     when (val s = screen) {
         Screen.Search -> SearchScreen(search, onPlay = { title, embed, hls, subs, provider ->
