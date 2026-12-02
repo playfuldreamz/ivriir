@@ -68,3 +68,5 @@ CREATE TABLE IF NOT EXISTS stream_requests (
 );
 CREATE INDEX IF NOT EXISTS idx_stream_requests_pending
   ON stream_requests(resolved_at, requested_at);
+-- Exact Referer that made this stream work (backends differ; some need the embed URL).
+ALTER TABLE stream_cache ADD COLUMN referer TEXT;

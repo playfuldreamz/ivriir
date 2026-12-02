@@ -453,7 +453,7 @@ def main(argv: list[str]) -> int:
         # NOTE: the engine expects camelCase (tmdbId/type); asdict() would emit
         # tmdb_id/media_type and the ingest would silently drop every stream.
         "streams": [
-            {"tmdbId": s.tmdb_id, "type": s.media_type, "backend": s.backend, "url": s.url}
+            {"tmdbId": s.tmdb_id, "type": s.media_type, "backend": s.backend, "url": s.url, "referer": s.referer}
             for s in streams
         ],
     }

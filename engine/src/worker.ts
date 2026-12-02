@@ -354,6 +354,7 @@ export default {
           type?: string
           backend?: string
           url?: string
+          referer?: string
         }>
       } | null
       const incoming = body?.results
@@ -408,16 +409,17 @@ export default {
         ),
         ...validStreams.map((s) =>
           env.DB.prepare(
-            `INSERT INTO stream_cache (tmdb_id, media_type, backend, url, checked_at)
-             VALUES (?, ?, ?, ?, ?)
+            `INSERT INTO stream_cache (tmdb_id, media_type, backend, url, checked_at, referer)
+             VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT(tmdb_id, media_type, backend) DO UPDATE SET
-               url = excluded.url, checked_at = excluded.checked_at`,
+               url = excluded.url, checked_at = excluded.checked_at, referer = excluded.referer`,
           ).bind(
             Number(s.tmdbId),
             String(s.type ?? 'movie').slice(0, 8),
             String(s.backend ?? 'unknown').slice(0, 32),
             String(s.url).slice(0, 500),
             now,
+            String(s.referer ?? '').slice(0, 300) || null,
           ),
         ),
       ]
@@ -638,13 +640,22 @@ export default {
 
       // Prefer a cached HLS URL: it lets the client play natively with Media3 (no WebView).
       const { results: cached } = await env.DB.prepare(
-        `SELECT backend, url FROM stream_cache
+        `SELECT backend, url, referer FROM stream_cache
          WHERE tmdb_id = ? AND media_type = ? AND checked_at >= datetime('now', '-12 hours')
          ORDER BY checked_at DESC LIMIT 1`,
       )
         .bind(id, type)
-        .all<{ backend: string; url: string }>()
+        .all<{ backend: string; url: string; referer: string | null }>()
       const hls = cached[0] ?? null
+      // Each backend's CDN rejects requests without ITS referer (measured: vidrift and
+      // vixsrc both 403 without one, and they are different origins).
+      const REFERERS: Record<string, string> = {
+        vidrift: 'https://embed.vidrift.net/',
+        vixsrc: 'https://vixsrc.to/',
+      }
+      const hlsReferer = hls
+        ? (hls.referer ?? REFERERS[hls.backend] ?? 'https://embed.vidrift.net/')
+        : null
 
       return json({
         type,
@@ -653,6 +664,7 @@ export default {
         episode: type === 'tv' ? episode : null,
         hlsUrl: hls?.url ?? null,
         hlsBackend: hls?.backend ?? null,
+        hlsReferer,
         // Fallback target: the provider's OWN watch page. Loading the bare embed in a WebView
         // often renders the player chrome with no video, because the site normally posts a
         // grant token into the iframe; the watch page does that itself.

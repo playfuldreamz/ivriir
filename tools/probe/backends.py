@@ -47,6 +47,7 @@ class StreamUrl:
     media_type: str
     backend: str
     url: str
+    referer: str = ""
 
 
 class Backend(Protocol):
@@ -161,7 +162,7 @@ class VidriftBackend:
         for raw in collect_candidates(payload)[:4]:
             url = urljoin(self.host + "/", raw)
             if verify_media(session, url, self.host + "/"):
-                return [StreamUrl(req.tmdb_id, req.media_type, self.id, url)]
+                return [StreamUrl(req.tmdb_id, req.media_type, self.id, url, self.host + "/")]
         return []
 
 
@@ -211,7 +212,8 @@ class VixsrcBackend:
                 return []
             playlist = f"{url.group(1)}?token={tok.group(1)}&expires={exp.group(1)}&lang=en"
             if verify_media(session, playlist, embed):
-                return [StreamUrl(req.tmdb_id, req.media_type, self.id, playlist)]
+                # vixsrc only accepts the exact embed URL as Referer.
+                return [StreamUrl(req.tmdb_id, req.media_type, self.id, playlist, embed)]
         except Exception:  # noqa: BLE001
             return []
         return []
