@@ -1,0 +1,101 @@
+package com.ivriir.tv
+
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import okhttp3.OkHttpClient
+import okhttp3.Request
+
+/**
+ * Thin client for the Ivriir engine. The app holds no scraping logic: it asks the engine
+ * what is playable and hands the resulting embed URL to the player.
+ */
+object EngineApi {
+
+    /** Baked-in engine URL; a fallback keeps the app working if one host rotates. */
+    private val bases = listOf(
+        "https://ivriir-engine.oboseuwadiale.workers.dev",
+    )
+
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    data class Item(
+        val tmdbId: Int,
+        val title: String,
+        val year: String?,
+        val type: String,
+        val rating: Double?,
+        val poster: String?,
+        val description: String?,
+    )
+
+    data class PlayOption(
+        val provider: String,
+        val backend: String?,
+        val state: String,
+        val playable: Boolean,
+        val embedUrl: String,
+    )
+
+    private fun getJson(path: String): JSONObject {
+        var last: IOException? = null
+        for (base in bases) {
+            try {
+                val req = Request.Builder().url(base + path).build()
+                http.newCall(req).execute().use { res ->
+                    val body = res.body?.string() ?: ""
+                    if (!res.isSuccessful) throw IOException("HTTP ${res.code}: $body")
+                    return JSONObject(body)
+                }
+            } catch (e: IOException) {
+                last = e
+            }
+        }
+        throw last ?: IOException("no engine reachable")
+    }
+
+    /** Full-text search across the engine's provider set. */
+    fun search(query: String): List<Item> {
+        val json = getJson("/v1/search?q=" + java.net.URLEncoder.encode(query, "UTF-8"))
+        val arr = json.optJSONArray("items") ?: return emptyList()
+        val out = ArrayList<Item>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            out.add(
+                Item(
+                    tmdbId = o.optInt("tmdbId"),
+                    title = o.optString("title"),
+                    year = if (o.isNull("year")) null else o.optString("year"),
+                    type = o.optString("type", "movie"),
+                    rating = if (o.isNull("rating")) null else o.optDouble("rating"),
+                    poster = if (o.isNull("poster")) null else o.optString("poster"),
+                    description = if (o.isNull("description")) null else o.optString("description"),
+                )
+            )
+        }
+        return out
+    }
+
+    /** Ranked play options for a title; the first playable one is what we auto-play. */
+    fun playOptions(tmdbId: Int, type: String, season: Int = 1, episode: Int = 1): List<PlayOption> {
+        val json = getJson("/v1/play?id=$tmdbId&type=$type&season=$season&episode=$episode")
+        val arr = json.optJSONArray("options") ?: return emptyList()
+        val out = ArrayList<PlayOption>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            out.add(
+                PlayOption(
+                    provider = o.optString("provider"),
+                    backend = if (o.isNull("backend")) null else o.optString("backend"),
+                    state = o.optString("state", "unknown"),
+                    playable = o.optBoolean("playable", false),
+                    embedUrl = o.optString("embedUrl"),
+                )
+            )
+        }
+        return out
+    }
+}

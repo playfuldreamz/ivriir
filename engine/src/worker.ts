@@ -441,6 +441,127 @@ export default {
       })
     }
 
+    // ---- client-facing API -------------------------------------------------
+    // Search: proxy the provider search that works from Workers (7movies).
+    if (pathname === '/v1/search') {
+      const q = new URL(request.url).searchParams.get('q')?.trim() ?? ''
+      if (q.length < 2) return json({ error: 'q required (min 2 chars)' }, 400)
+      try {
+        const res = await fetch(`https://7movies.ws/api/search?q=${encodeURIComponent(q)}`, {
+          headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+          signal: AbortSignal.timeout(10_000),
+        })
+        if (!res.ok) return json({ error: `upstream ${res.status}` }, 502)
+        const body = (await res.json()) as {
+          results?: Array<Record<string, unknown>>
+        }
+        const items = (body.results ?? []).slice(0, 40).map((r) => ({
+          tmdbId: r.id,
+          title: r.title ?? r.name,
+          year: r.year ?? null,
+          type: r.mediaType ?? 'movie',
+          rating: r.rating ?? null,
+          poster: r.poster ?? null,
+          description: r.description ?? null,
+        }))
+        return json({ query: q, count: items.length, items })
+      } catch (err) {
+        return json({ error: String(err).slice(0, 120) }, 502)
+      }
+    }
+
+    // Play target: which backend/embed to hand the player, gated on health.
+    if (pathname === '/v1/play') {
+      const params = new URL(request.url).searchParams
+      const type = params.get('type') === 'tv' ? 'tv' : 'movie'
+      const id = Number(params.get('id'))
+      if (!Number.isFinite(id) || id <= 0) return json({ error: 'id (tmdb) required' }, 400)
+      const season = Number(params.get('season') ?? '1') || 1
+      const episode = Number(params.get('episode') ?? '1') || 1
+
+      const reg = registry as unknown as ProviderEntry[]
+      const { results: states } = await env.DB.prepare('SELECT * FROM provider_state').all<StateRow>()
+      const { results: bstates } = await env.DB.prepare(
+        'SELECT * FROM backend_state',
+      ).all<{ backend_id: string; state: string }>()
+      const stateById = new Map(states.map((s) => [s.provider_id, s.state]))
+      const backendState = new Map(bstates.map((b) => [b.backend_id, b.state]))
+
+      const qs = new URLSearchParams({
+        type,
+        id: String(id),
+        source: '0',
+        provider: '',
+        mobileSheets: 'false',
+        fs: 'parent',
+        hide: 'episodes',
+        exit: '1',
+        seek: '10',
+        autonext: '1',
+        autoskip: '0',
+        waitForGrant: '0',
+        attempt: '0',
+        shell: '1',
+      })
+      if (type === 'tv') {
+        qs.set('season', String(season))
+        qs.set('episode', String(episode))
+      }
+
+      const options = reg
+        .filter((p) => p.backend)
+        .map((p) => {
+          const own = stateById.get(p.id) ?? 'unknown'
+          const b = p.backend ? (backendState.get(p.backend) ?? 'unknown') : 'unknown'
+          const effective = combineStates(own, b)
+          return {
+            provider: p.id,
+            backend: p.backend,
+            state: effective,
+            playable: effective === 'green' || effective === 'yellow',
+            embedUrl: `https://embed.vidrift.net/embed2/play#${qs.toString()}`,
+          }
+        })
+        .sort((a, b) => (a.state === 'green' ? -1 : 1) - (b.state === 'green' ? -1 : 1))
+
+      return json({
+        type,
+        tmdbId: id,
+        season: type === 'tv' ? season : null,
+        episode: type === 'tv' ? episode : null,
+        options,
+        primary: options.find((o) => o.playable) ?? null,
+      })
+    }
+
+    if (pathname === '/v1/diag/boot') {
+      const ua =
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36'
+      const qs =
+        'type=movie&id=438631&source=0&provider=&mobileSheets=false&fs=parent&hide=episodes&exit=1&seek=10&autonext=1&autoskip=0&waitForGrant=0&attempt=0&shell=1'
+      const out: Record<string, unknown> = {}
+      try {
+        const warm = await fetch('https://embed.vidrift.net/embed2/play', {
+          headers: { 'User-Agent': ua },
+          redirect: 'follow',
+        })
+        out.warm_status = warm.status
+        out.warm_setcookie = warm.headers.get('set-cookie')
+        const boot = await fetch(`https://embed.vidrift.net/api/boot/movie/438631?${qs}`, {
+          headers: { 'User-Agent': ua, 'x-embed-parent': 'ivriir-engine', Referer: 'https://embed.vidrift.net/' },
+          redirect: 'follow',
+        })
+        out.boot_status = boot.status
+        const text = await boot.text()
+        out.boot_len = text.length
+        out.boot_head = text.slice(0, 160)
+        out.m3u8_refs = (text.match(/\.m3u8/g) || []).length
+      } catch (err) {
+        out.error = String(err).slice(0, 200)
+      }
+      return json(out)
+    }
+
     if (pathname === '/v1/spike') {
       const results = await runL0(env)
       await recomputeStates(env)
