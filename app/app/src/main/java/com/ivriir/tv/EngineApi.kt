@@ -82,6 +82,48 @@ object EngineApi {
         }
     }
 
+    data class RowItem(
+        val tmdbId: Int,
+        val title: String,
+        val year: String?,
+        val type: String,
+        val rating: Double?,
+        val poster: String?,
+        val backdrop: String?,
+        val description: String?,
+    )
+
+    data class Row(val id: String, val title: String, val items: List<RowItem>)
+
+    /** Catalog rows for the home screen (TMDB stays server-side). */
+    fun rows(): List<Row> {
+        val json = getJson("/v1/rows")
+        val arr = json.optJSONArray("rows") ?: return emptyList()
+        val out = ArrayList<Row>(arr.length())
+        for (i in 0 until arr.length()) {
+            val r = arr.optJSONObject(i) ?: continue
+            val itemsArr = r.optJSONArray("items") ?: continue
+            val items = ArrayList<RowItem>(itemsArr.length())
+            for (j in 0 until itemsArr.length()) {
+                val o = itemsArr.optJSONObject(j) ?: continue
+                items.add(
+                    RowItem(
+                        tmdbId = o.optInt("tmdbId"),
+                        title = o.optString("title"),
+                        year = if (o.isNull("year")) null else o.optString("year"),
+                        type = o.optString("type", "movie"),
+                        rating = if (o.isNull("rating")) null else o.optDouble("rating"),
+                        poster = if (o.isNull("poster")) null else o.optString("poster"),
+                        backdrop = if (o.isNull("backdrop")) null else o.optString("backdrop"),
+                        description = if (o.isNull("description")) null else o.optString("description"),
+                    )
+                )
+            }
+            out.add(Row(r.optString("id"), r.optString("title"), items))
+        }
+        return out
+    }
+
     /** Full-text search across the engine's provider set. */
     fun search(query: String): List<Item> {
         val json = getJson("/v1/search?q=" + java.net.URLEncoder.encode(query, "UTF-8"))

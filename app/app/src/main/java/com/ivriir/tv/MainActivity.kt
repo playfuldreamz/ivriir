@@ -20,6 +20,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import coil.compose.AsyncImage
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -95,7 +100,9 @@ class MainActivity : ComponentActivity() {
 }
 
 private sealed interface Screen {
+    data object Home : Screen
     data object Search : Screen
+    data class Detail(val item: EngineApi.RowItem) : Screen
     data class Player(
         val title: String,
         val embedUrl: String,
@@ -117,9 +124,14 @@ private class SearchState {
 
 @Composable
 private fun App(qaTmdb: Int = 0, qaType: String = "movie") {
-    var screen by remember { mutableStateOf<Screen>(Screen.Search) }
+    var screen by remember { mutableStateOf<Screen>(Screen.Home) }
     val search = remember { SearchState() }
-    BackHandler(enabled = screen is Screen.Player) { screen = Screen.Search }
+    BackHandler(enabled = screen !is Screen.Home) {
+        screen = when (screen) {
+            is Screen.Player -> Screen.Home
+            else -> Screen.Home
+        }
+    }
 
     LaunchedEffect(qaTmdb) {
         if (qaTmdb > 0) {
@@ -136,17 +148,219 @@ private fun App(qaTmdb: Int = 0, qaType: String = "movie") {
                     )
                 }
             } catch (_: Exception) {
-                // stay on search
+                // stay on home
             }
         }
     }
 
     when (val s = screen) {
+        Screen.Home -> HomeScreen(
+            onOpen = { screen = Screen.Detail(it) },
+            onSearch = { screen = Screen.Search },
+        )
         Screen.Search -> SearchScreen(search, onPlay = { title, embed, hls, subs, provider ->
             screen = Screen.Player(title, embed, hls, subs, provider)
         })
+        is Screen.Detail -> DetailScreen(s.item, onPlay = { title, embed, hls, subs, provider ->
+            screen = Screen.Player(title, embed, hls, subs, provider)
+        })
         is Screen.Player -> PlayerScreen(s.title, s.embedUrl, s.hlsUrl, s.subtitles, s.provider) {
-            screen = Screen.Search
+            screen = Screen.Home
+        }
+    }
+}
+
+// ---------------------------------------------------------------- home
+
+@Composable
+private fun HomeScreen(onOpen: (EngineApi.RowItem) -> Unit, onSearch: () -> Unit) {
+    var rows by remember { mutableStateOf<List<EngineApi.Row>>(emptyList()) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(true) }
+    val firstCard = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        try {
+            rows = withContext(Dispatchers.IO) { EngineApi.rows() }
+        } catch (e: Exception) {
+            error = e.message
+        } finally {
+            loading = false
+        }
+    }
+
+    LaunchedEffect(rows) {
+        if (rows.isNotEmpty()) {
+            kotlinx.coroutines.delay(120)
+            runCatching { firstCard.requestFocus() }
+        }
+    }
+
+    Column(Modifier.fillMaxSize().background(Color(0xFF0B0B0F)).padding(top = 28.dp, bottom = 20.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 48.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("IVRIIR", style = MaterialTheme.typography.displaySmall, color = Color(0xFFE8E8F0))
+            Spacer(Modifier.width(24.dp))
+            Text(
+                if (loading) "loadingÃ¢â‚¬Â¦" else "Search once. It plays.",
+                color = Color(0xFF8A8AA0),
+                fontSize = 16.sp,
+            )
+            Spacer(Modifier.weight(1f))
+            TvButton("Search") { onSearch() }
+        }
+        Spacer(Modifier.height(16.dp))
+        error?.let {
+            Text("Engine: $it", color = Color(0xFFFF8A80), fontSize = 15.sp, modifier = Modifier.padding(horizontal = 48.dp))
+            Spacer(Modifier.height(8.dp))
+        }
+
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(22.dp)) {
+            itemsIndexed(rows) { rowIndex, row ->
+                Column {
+                    Text(
+                        row.title,
+                        color = Color(0xFFB9B9CC),
+                        fontSize = 19.sp,
+                        modifier = Modifier.padding(horizontal = 48.dp, vertical = 6.dp),
+                    )
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        contentPadding = PaddingValues(horizontal = 48.dp),
+                    ) {
+                        itemsIndexed(row.items) { itemIndex, item ->
+                            PosterCard(
+                                item = item,
+                                focusRequester = if (rowIndex == 0 && itemIndex == 0) firstCard else null,
+                                onClick = { onOpen(item) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PosterCard(
+    item: EngineApi.RowItem,
+    focusRequester: FocusRequester?,
+    onClick: () -> Unit,
+) {
+    Card(
+        onClick = onClick,
+        colors = CardDefaults.colors(containerColor = Color(0xFF14141C)),
+        modifier = Modifier
+            .width(190.dp)
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
+    ) {
+        Column {
+            AsyncImage(
+                model = item.poster,
+                contentDescription = item.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxWidth().height(270.dp),
+            )
+            Text(
+                item.title,
+                color = Color(0xFFF2F2F8),
+                fontSize = 15.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            )
+        }
+    }
+}
+
+// -------------------------------------------------------------- detail
+
+@Composable
+private fun DetailScreen(
+    item: EngineApi.RowItem,
+    onPlay: (String, String, String?, List<EngineApi.Subtitle>, String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var queued by remember { mutableStateOf<String?>(null) }
+    val playFocus = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) { runCatching { playFocus.requestFocus() } }
+
+    fun start() {
+        scope.launch {
+            loading = true
+            error = null
+            try {
+                val pb = withContext(Dispatchers.IO) { EngineApi.playback(item.tmdbId, item.type) }
+                val best = pb.options.firstOrNull { it.playable } ?: pb.options.firstOrNull()
+                if (best == null) {
+                    error = "no playable source"
+                } else {
+                    val native = pb.hlsUrl ?: best.hlsUrl
+                    if (native == null) {
+                        withContext(Dispatchers.IO) { EngineApi.requestTitle(item.tmdbId, item.type, item.title) }
+                        queued = "resolving in background - using fallback player for now"
+                    }
+                    onPlay(item.title, best.embedUrl, native, pb.subtitles, best.provider)
+                }
+            } catch (e: Exception) {
+                error = e.message
+            } finally {
+                loading = false
+            }
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(Color(0xFF0B0B0F))) {
+        item.backdrop?.let {
+            AsyncImage(
+                model = it,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                alpha = 0.35f,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        Column(Modifier.fillMaxSize().padding(56.dp)) {
+            Text(item.title, color = Color(0xFFF5F5FA), fontSize = 40.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                listOfNotNull(item.year, item.type.uppercase(), item.rating?.let { "Ã¢Ëœâ€¦ $it" }).joinToString("   Ã‚Â·   "),
+                color = Color(0xFFB9B9CC),
+                fontSize = 17.sp,
+            )
+            Spacer(Modifier.height(18.dp))
+            item.description?.let {
+                Text(it, color = Color(0xFFD6D6E2), fontSize = 17.sp, maxLines = 5, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth(0.75f))
+                Spacer(Modifier.height(20.dp))
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Card(
+                    onClick = { start() },
+                    colors = CardDefaults.colors(containerColor = Color(0xFF7BD88F)),
+                    modifier = Modifier.focusRequester(playFocus),
+                ) {
+                    Box(Modifier.padding(horizontal = 34.dp, vertical = 16.dp)) {
+                        Text(if (loading) "WORKINGÃ¢â‚¬Â¦" else "PLAY", color = Color(0xFF0B0B0F), fontSize = 20.sp)
+                    }
+                }
+                Spacer(Modifier.width(16.dp))
+                Text("BACK = home", color = Color(0xFF7A7A90), fontSize = 15.sp)
+            }
+            error?.let {
+                Spacer(Modifier.height(12.dp))
+                Text("Engine: $it", color = Color(0xFFFF8A80), fontSize = 15.sp)
+            }
+            queued?.let {
+                Spacer(Modifier.height(12.dp))
+                Text(it, color = Color(0xFF7BD88F), fontSize = 15.sp)
+            }
         }
     }
 }
@@ -280,7 +494,7 @@ private fun SearchScreen(state: SearchState, onPlay: (String, String, String?, L
 
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             TvButton("Search") { doSearch(query) }
-            TvButton(if (loading) "WorkingÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦" else "Refresh") { doSearch(query) }
+            TvButton(if (loading) "WorkingÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¦" else "Refresh") { doSearch(query) }
         }
 
         Spacer(Modifier.height(20.dp))
@@ -335,8 +549,8 @@ private fun ResultRow(item: EngineApi.Item, onClick: () -> Unit) {
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    listOfNotNull(item.year, item.type.uppercase(), item.rating?.let { "ÃƒÂ¢Ã‹Å“Ã¢â‚¬Â¦ $it" })
-                        .joinToString("  Ãƒâ€šÃ‚Â·  "),
+                    listOfNotNull(item.year, item.type.uppercase(), item.rating?.let { "ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã¢â‚¬Â¹Ãƒâ€¦Ã¢â‚¬Å“ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦ $it" })
+                        .joinToString("  ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â·  "),
                     color = Color(0xFF8A8AA0),
                     fontSize = 15.sp,
                 )
@@ -359,7 +573,7 @@ private fun PlayerScreen(
     // Native first (Media3 renders inside this activity - no external app, no Intent).
     // Fall back to the vendor's WebView player only if the cached HLS URL fails.
     var fallbackToWeb by remember { mutableStateOf(hlsUrl == null) }
-    var status by remember { mutableStateOf(if (hlsUrl == null) "resolvingÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦" else "bufferingÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦") }
+    var status by remember { mutableStateOf(if (hlsUrl == null) "resolvingÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¦" else "bufferingÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¦") }
 
     Column(Modifier.fillMaxSize().background(Color.Black)) {
         Row(
@@ -519,8 +733,8 @@ private fun NativePlayer(
                     .padding(horizontal = 40.dp, vertical = 20.dp),
             ) {
                 Text(
-                    "${if (isPlaying) "PLAYING" else "PAUSED"}  Â·  subs: ${if (subsOn) "en" else "off"}" +
-                        "  Â·  audio: $audioLang  Â·  left/right = 10s  Â·  OK = play/pause",
+                    "${if (isPlaying) "PLAYING" else "PAUSED"}  Ãƒâ€šÃ‚Â·  subs: ${if (subsOn) "en" else "off"}" +
+                        "  Ãƒâ€šÃ‚Â·  audio: $audioLang  Ãƒâ€šÃ‚Â·  left/right = 10s  Ãƒâ€šÃ‚Â·  OK = play/pause",
                     color = Color(0xFFE8E8F0),
                     fontSize = 16.sp,
                 )

@@ -13,6 +13,8 @@ interface Env {
   DB: D1Database
   /** Shared secret for POST /v1/ingest (set with `wrangler secret put INGEST_TOKEN`). */
   INGEST_TOKEN?: string
+  /** TMDB API key for catalog rows (set with `wrangler secret put TMDB_API_KEY`). */
+  TMDB_API_KEY?: string
 }
 
 interface ProviderEntry {
@@ -481,6 +483,47 @@ export default {
     }
 
     // ---- client-facing API -------------------------------------------------
+    // Catalog rows for the TV home screen. TMDB stays server-side; the app never sees a key.
+    if (pathname === '/v1/rows') {
+      const key = env.TMDB_API_KEY
+      if (!key) return json({ error: 'TMDB_API_KEY not configured' }, 500)
+      const rowsSpec = [
+        { id: 'trending', title: 'Trending this week', path: '/trending/all/week' },
+        { id: 'popular-movies', title: 'Popular movies', path: '/movie/popular' },
+        { id: 'top-rated', title: 'Top rated', path: '/movie/top_rated' },
+        { id: 'popular-tv', title: 'Popular series', path: '/tv/popular' },
+      ]
+      const rows = await Promise.all(
+        rowsSpec.map(async (spec) => {
+          try {
+            const res = await fetch(
+              `https://api.themoviedb.org/3${spec.path}?api_key=${key}&language=en-US&page=1`,
+              { signal: AbortSignal.timeout(8000) },
+            )
+            if (!res.ok) return { id: spec.id, title: spec.title, items: [] }
+            const body = (await res.json()) as { results?: Array<Record<string, unknown>> }
+            const items = (body.results ?? [])
+              .filter((r) => r && (r.media_type ?? 'movie') !== 'person')
+              .slice(0, 20)
+              .map((r) => ({
+                tmdbId: r.id,
+                title: r.title ?? r.name ?? '',
+                year: String(r.release_date ?? r.first_air_date ?? '').slice(0, 4) || null,
+                type: (r.media_type as string) ?? (spec.path.includes('/tv/') ? 'tv' : 'movie'),
+                rating: typeof r.vote_average === 'number' ? Math.round(r.vote_average * 10) / 10 : null,
+                poster: r.poster_path ? `https://image.tmdb.org/t/p/w342${r.poster_path}` : null,
+                backdrop: r.backdrop_path ? `https://image.tmdb.org/t/p/w780${r.backdrop_path}` : null,
+                description: (r.overview as string) ?? null,
+              }))
+            return { id: spec.id, title: spec.title, items }
+          } catch {
+            return { id: spec.id, title: spec.title, items: [] }
+          }
+        }),
+      )
+      return json({ rows: rows.filter((r) => r.items.length > 0) })
+    }
+
     // Search: proxy the provider search that works from Workers (7movies).
     if (pathname === '/v1/search') {
       const q = new URL(request.url).searchParams.get('q')?.trim() ?? ''
