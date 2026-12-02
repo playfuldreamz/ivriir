@@ -1,0 +1,38 @@
+name: probe
+
+# Free deep-probe runner: walks the real play path (search -> boot -> master.m3u8) using
+# curl_cffi for browser TLS impersonation, then posts results to the Ivriir engine.
+# No paid services. Public repo => free Actions minutes.
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"   # every 6 hours (UTC)
+  workflow_dispatch:
+  push:
+    paths:
+      - "tools/probe/**"
+      - ".github/workflows/probe.yml"
+
+concurrency:
+  group: probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install runner deps
+        run: pip install --quiet curl_cffi
+
+      - name: Run probes and ingest
+        env:
+          IVRIIR_INGEST_URL: ${{ secrets.IVRIIR_INGEST_URL }}
+          IVRIIR_INGEST_TOKEN: ${{ secrets.IVRIIR_INGEST_TOKEN }}
+        run: python tools/probe/probe.py

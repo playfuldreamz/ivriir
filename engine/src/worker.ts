@@ -11,6 +11,8 @@ import { ADAPTERS, CANARIES } from './adapters'
 
 interface Env {
   DB: D1Database
+  /** Shared secret for POST /v1/ingest (set with `wrangler secret put INGEST_TOKEN`). */
+  INGEST_TOKEN?: string
 }
 
 interface ProviderEntry {
@@ -247,6 +249,56 @@ function json(data: unknown, status = 200): Response {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const { pathname } = new URL(request.url)
+
+    // Ingest: the free probe runner (GitHub Actions) posts deep results here.
+    if (pathname === '/v1/ingest' && request.method === 'POST') {
+      const token = request.headers.get('x-ingest-token') ?? ''
+      if (!env.INGEST_TOKEN || token !== env.INGEST_TOKEN) {
+        return json({ error: 'unauthorized' }, 401)
+      }
+      const body = (await request.json().catch(() => null)) as {
+        runner?: string
+        results?: Array<{
+          provider?: string
+          level?: string
+          ok?: boolean
+          status?: number | null
+          ms?: number
+          detail?: string
+        }>
+      } | null
+      const incoming = body?.results
+      if (!Array.isArray(incoming) || incoming.length === 0) {
+        return json({ error: 'results[] required' }, 400)
+      }
+      const valid = incoming.filter((r) => typeof r.provider === 'string' && r.provider.length > 0)
+      if (valid.length === 0) return json({ error: 'no valid results' }, 400)
+
+      const now = new Date().toISOString()
+      await env.DB.batch(
+        valid.map((r) =>
+          env.DB.prepare(
+            'INSERT INTO probe_history (provider_id, level, ok, http_status, latency_ms, detail, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          ).bind(
+            String(r.provider).slice(0, 64),
+            String(r.level ?? 'L2').slice(0, 8),
+            r.ok === true ? 1 : 0,
+            typeof r.status === 'number' ? r.status : null,
+            typeof r.ms === 'number' ? r.ms : null,
+            String(r.detail ?? '').slice(0, 200),
+            now,
+          ),
+        ),
+      )
+      await recomputeStates(env)
+      return json({
+        ok: true,
+        runner: body?.runner ?? 'unknown',
+        accepted: valid.length,
+        passed: valid.filter((r) => r.ok === true).length,
+      })
+    }
+
     if (request.method !== 'GET') return json({ error: 'GET only' }, 405)
 
     if (pathname === '/v1/registry') {
