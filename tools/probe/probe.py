@@ -102,13 +102,23 @@ def fetch_queue(ingest_url: str, token: str, limit: int = 20) -> list[dict]:
         return []
 
 
-def run_queue(queue: list[dict], backend: dict) -> list[StreamUrl]:
-    """Resolve every requested title/episode the cache was missing."""
+def run_queue(queue: list[dict], backend: dict, budget_seconds: int = 240) -> list[StreamUrl]:
+    """Resolve every requested title/episode the cache was missing.
+
+    Bounded by wall-clock: a queue of 20 titles through the slow (browser) backends can take
+    longer than the 10-minute CI timeout, and a cancelled run delivers nothing. Items left
+    over stay queued (their attempt counter is what limits retries).
+    """
     streams: list[StreamUrl] = []
     if not queue:
         return streams
     sess = _session("ivriir-engine")
-    for item in queue:
+    started = time.monotonic()
+    for index, item in enumerate(queue):
+        if time.monotonic() - started > budget_seconds:
+            print(f"  queue: {budget_seconds}s budget spent after {index} titles, "
+                  f"leaving {len(queue) - index} for the next run")
+            break
         # The queue row is a single episode for TV, so the canary must carry it or we would
         # resolve (and cache) the wrong episode.
         canary = {
@@ -476,12 +486,13 @@ def main(argv: list[str]) -> int:
     results = run(PROVIDERS, CANARIES)
     backend_results, streams = run_backends(BACKENDS, CANARIES)
 
-    # Drain titles users asked for that were not in the cache.
+    # Drain titles users asked for that were not in the cache. Capped: the queue is a user
+    # waiting for playback, so a few episodes per run beat a run that times out and serves none.
     if args.ingest_url and args.token:
-        pending = fetch_queue(args.ingest_url, args.token)
+        pending = fetch_queue(args.ingest_url, args.token, limit=10)
         if pending:
             print(f"--- queue ({len(pending)}) ---")
-            streams.extend(run_queue(pending, BACKENDS[0]))
+            streams.extend(run_queue(pending, BACKENDS[0], budget_seconds=240))
 
         # Warm what the TV home screen shows, so the first tap on a poster plays natively.
         base = args.ingest_url.rsplit("/v1/", 1)[0]
