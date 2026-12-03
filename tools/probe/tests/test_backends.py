@@ -333,7 +333,9 @@ def test_browser_backend_page_urls():
     movie = b.page_url(ResolveRequest(157336, "movie"))
     tv = b.page_url(ResolveRequest(1399, "tv", 2, 5))
     assert movie.startswith("https://cinesrc.st/embed/movie/157336")
-    assert tv.startswith("https://cinesrc.st/embed/tv/1399/2/5")
+    # Regression: cinesrc's TV path is dash-separated on the id. Path segments
+    # (/embed/tv/1399/2/5) return 404, which silently made every series unresolvable.
+    assert tv.startswith("https://cinesrc.st/embed/tv/1399-2-5"), tv
     assert "subtitlelang=English" in movie
 
 

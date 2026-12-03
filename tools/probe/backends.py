@@ -255,9 +255,12 @@ class BrowserBackend:
     # Browser media CDNs have not been measured from a second IP yet; assume portable until a
     # cross-IP fetch says otherwise (unlike vixsrc, which is measured IP-bound).
     portable = True
-    # {kind} = movie|tv, {id} = tmdb id, {tail} = "" or "/season/episode"
+    # {kind} = movie|tv, {id} = tmdb id, {tail} = "" or the TV episode suffix
     page_template = ""
     page_query = ""
+    # How the episode is appended for TV. Most sites use path segments ("/2/3"); cinesrc uses
+    # dashes on the id ("/embed/tv/1399-2-3"), which 404s with path segments.
+    tv_tail = "/{season}/{episode}"
     # the Referer the CDN expects; None means "use the page URL"
     referer_override: str | None = None
     # a captured URL is only accepted if it matches one of these
@@ -267,7 +270,11 @@ class BrowserBackend:
 
     def page_url(self, req: ResolveRequest) -> str:
         kind = "tv" if req.media_type == "tv" else "movie"
-        tail = f"/{req.season}/{req.episode}" if req.media_type == "tv" else ""
+        tail = (
+            self.tv_tail.format(season=req.season, episode=req.episode)
+            if req.media_type == "tv"
+            else ""
+        )
         return self.page_template.format(kind=kind, id=req.tmdb_id, tail=tail) + self.page_query
 
     def accepts(self, url: str) -> bool:
@@ -292,10 +299,17 @@ class BrowserBackend:
 
 
 class CinesrcBackend(BrowserBackend):
-    """cinesrc.st - powers shuttletv; 1080p fMP4/HLS from nebula.bright67.online."""
+    """cinesrc.st - powers shuttletv; 1080p fMP4/HLS from nebula.bright67.online.
+
+    URL shape differs per media type (measured 2026-12-03):
+      movie: /embed/movie/{tmdb}                    -> 200
+      tv:    /embed/tv/{tmdb}-{season}-{episode}    -> 200  (path segments 404!)
+    The TV page echoes the exact "1399-2-3" token, so the episode really is in the URL.
+    """
 
     id = "cinesrc"
     page_template = "https://cinesrc.st/embed/{kind}/{id}{tail}"
+    tv_tail = "-{season}-{episode}"
     page_query = "?back=close&subtitles=auto&subtitlelang=English"
     media_host = "nebula.bright67.online"
 

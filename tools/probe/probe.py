@@ -172,14 +172,29 @@ def fetch_rows(base: str) -> list[dict]:
         return []
 
 
-def run_warm(items: list[dict], backend: dict, already: set, impls=None) -> list[StreamUrl]:
+def run_warm(
+    items: list[dict],
+    backend: dict,
+    already: set,
+    impls=None,
+    browser_budget: int = 8,
+    deadline: float | None = None,
+) -> list[StreamUrl]:
     """Resolve a slice of the home screen so first taps hit the cache.
 
-    Uses only the FAST backends: browser-driven ones cost ~8 s each and would blow the CI
-    budget when warming dozens of speculative titles. They are reserved for the request queue.
+    Fast (HTTP) backends first for everything. Browser-driven backends cost ~9 s per title and
+    would blow the CI budget across a whole catalogue, so they get a small per-run budget - but
+    they are the ONLY portable source for most series (vidrift misses them, and vixsrc/vidfast
+    are IP-bound and therefore never cacheable). Without spending that budget the TV rows stay
+    permanently uncovered.
     """
     streams: list[StreamUrl] = []
-    sess = _session("ivriir-engine")
+    all_impls = impls or BACKEND_IMPLS
+    # Fast path: only backends that answer over plain HTTP (browser ones are subclasses).
+    fast = [i for i in all_impls if not isinstance(i, BrowserBackend)]
+    # Slow path: browser backends that are known to produce CLIENT-PORTABLE URLs.
+    slow = [i for i in all_impls if isinstance(i, BrowserBackend) and getattr(i, "portable", True)]
+    spent = 0
     for item in items:
         is_tv = item.get("type") == "tv"
         season = int(item.get("season") or 1) if is_tv else 0
@@ -193,10 +208,16 @@ def run_warm(items: list[dict], backend: dict, already: set, impls=None) -> list
             season=season or 1,
             episode=episode or 1,
         )
-        got = resolve_with_all(req, (impls or BACKEND_IMPLS)[:2])
+        got = resolve_with_all(req, fast)
+        if not got and slow and spent < browser_budget:
+            if deadline is None or time.monotonic() < deadline:
+                spent += 1
+                got = resolve_with_all(req, slow)
         if got:
             streams.extend(got)
             already.add(key)
+    if spent:
+        print(f"  warm: spent {spent} browser resolutions (budget {browser_budget})")
     return streams
 
 
@@ -610,11 +631,20 @@ def main(argv: list[str]) -> int:
         base = args.ingest_url.rsplit("/v1/", 1)[0]
         rows = fetch_rows(base)
         if rows:
+            # Series first: the movies are already served by the fast backends, whereas most
+            # series only resolve through a browser backend - and the browser budget is small.
+            rows.sort(key=lambda r: 0 if r.get("type") == "tv" else 1)
             already = {
                 (s.media_type, int(s.tmdb_id), s.season or 0, s.episode or 0)
                 for s in streams
             }
-            warm = run_warm(rows, BACKENDS[0], already)
+            warm = run_warm(
+                rows,
+                BACKENDS[0],
+                already,
+                browser_budget=8,
+                deadline=started + args.budget_seconds - 45,
+            )
             print(f"--- home rows: {len(rows)} titles, warmed {len(warm)} ---")
             streams.extend(warm)
 

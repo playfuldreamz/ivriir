@@ -100,13 +100,19 @@ class MainActivity : ComponentActivity() {
         val qaType = intent?.getStringExtra("type") ?: "movie"
         val qaSeason = intent?.getIntExtra("season", 1) ?: 1
         val qaEpisode = intent?.getIntExtra("episode", 1) ?: 1
+        // --ei startAt <ms>: start this far in. Lets QA reach the end of an episode (and thus
+        // exercise "up next") without pressing right-arrow for twenty minutes.
+        val qaStartMs = intent?.getIntExtra("startAt", 0) ?: 0
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                App(qaTmdb, qaType, qaSeason, qaEpisode)
+                App(qaTmdb, qaType, qaSeason, qaEpisode, qaStartMs)
             }
         }
     }
 }
+
+/** Which episode comes after this one. Resolved by the picker (it already has the season list). */
+private data class EpisodeRef(val season: Int, val episode: Int)
 
 /**
  * Everything the player needs for one playback, including the identity used for Continue
@@ -133,6 +139,8 @@ private data class PlayRequest(
     val provider: String,
     /** Resume point; 0 = start from the beginning. */
     val startPositionMs: Long = 0L,
+    /** Next episode to offer when this one ends (null = series finale or a movie). */
+    val next: EpisodeRef? = null,
 )
 
 private sealed interface Screen {
@@ -161,7 +169,13 @@ private class SearchState {
 }
 
 @Composable
-private fun App(qaTmdb: Int = 0, qaType: String = "movie", qaSeason: Int = 1, qaEpisode: Int = 1) {
+private fun App(
+    qaTmdb: Int = 0,
+    qaType: String = "movie",
+    qaSeason: Int = 1,
+    qaEpisode: Int = 1,
+    qaStartMs: Int = 0,
+) {
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
     val search = remember { SearchState() }
     BackHandler(enabled = screen !is Screen.Home) {
@@ -189,6 +203,8 @@ private fun App(qaTmdb: Int = 0, qaType: String = "movie", qaSeason: Int = 1, qa
                     ),
                     initialSeason = qaSeason,
                     initialEpisode = qaEpisode,
+                    initialPositionMs = qaStartMs.toLong(),
+                    autoStart = qaStartMs > 0,
                 )
             } else {
                 try {
@@ -263,9 +279,29 @@ private fun App(qaTmdb: Int = 0, qaType: String = "movie", qaSeason: Int = 1, qa
             autoStart = s.autoStart,
             onPlay = { request -> screen = Screen.Player(request) },
         )
-        is Screen.Player -> PlayerScreen(s.request) {
-            screen = Screen.Home
-        }
+        is Screen.Player -> PlayerScreen(
+            request = s.request,
+            onExit = { screen = Screen.Home },
+            onNext = { next ->
+                // Auto-advance reuses the whole Detail path (engine cache -> device vixsrc ->
+                // queue -> fallback), so a new episode resolves exactly like a first play.
+                screen = Screen.Detail(
+                    item = EngineApi.RowItem(
+                        tmdbId = s.request.tmdbId,
+                        title = s.request.baseTitle,
+                        year = null,
+                        type = s.request.type,
+                        rating = null,
+                        poster = s.request.poster,
+                        backdrop = s.request.backdrop,
+                        description = null,
+                    ),
+                    initialSeason = next.season,
+                    initialEpisode = next.episode,
+                    autoStart = true,
+                )
+            },
+        )
     }
 }
 
@@ -283,6 +319,13 @@ private fun HomeScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     val firstCard = remember { FocusRequester() }
+
+    // Menu key on a Continue Watching card forgets that entry (finished/abandoned). Reloading
+    // from disk keeps the row honest without a second source of truth.
+    fun forget(entry: ContinueWatching.Entry) {
+        ContinueWatching.remove(context, entry.type, entry.tmdbId, entry.season, entry.episode)
+        resume = ContinueWatching.list(context)
+    }
 
     LaunchedEffect(Unit) {
         // Reloaded every time Home is composed, so a position saved by the player shows up as
@@ -327,12 +370,14 @@ private fun HomeScreen(
         }
 
         if (resume.isNotEmpty()) {
-            Text(
-                "Continue watching",
-                color = Color(0xFFB9B9CC),
-                fontSize = 19.sp,
-                modifier = Modifier.padding(horizontal = 48.dp, vertical = 6.dp),
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 48.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Continue watching", color = Color(0xFFB9B9CC), fontSize = 19.sp)
+                Spacer(Modifier.width(16.dp))
+                Text("MENU = remove", color = Color(0xFF6F6F85), fontSize = 13.sp)
+            }
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 contentPadding = PaddingValues(horizontal = 48.dp),
@@ -342,6 +387,7 @@ private fun HomeScreen(
                         entry = entry,
                         focusRequester = if (index == 0) firstCard else null,
                         onClick = { onResume(entry) },
+                        onRemove = { forget(entry) },
                     )
                 }
             }
@@ -385,12 +431,23 @@ private fun ResumeCard(
     entry: ContinueWatching.Entry,
     focusRequester: FocusRequester?,
     onClick: () -> Unit,
+    onRemove: () -> Unit,
 ) {
     Card(
         onClick = onClick,
         colors = CardDefaults.colors(containerColor = Color(0xFF14141C)),
         modifier = Modifier
             .width(260.dp)
+            // Fire TV remote MENU key. Long-press on a tv-material3 Card is not exposed, and a
+            // dedicated key is more discoverable on a remote than a hidden gesture.
+            .onPreviewKeyEvent { event ->
+                if (event.type == KeyEventType.KeyDown && event.key == Key.Menu) {
+                    onRemove()
+                    true
+                } else {
+                    false
+                }
+            }
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
     ) {
         Column {
@@ -521,6 +578,20 @@ private fun DetailScreen(
         val seasonNumber = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
         val episodeNumber = if (isTv) episode else 1
         val label = if (isTv) "${item.title}  S$seasonNumber E$episodeNumber" else item.title
+        // "Up next" is computed here because this is the only place that has the whole season
+        // list; the player then needs no network call when the episode ends.
+        val nextEpisode = if (isTv) {
+            val seasons = tvInfo?.seasons ?: emptyList()
+            val season = seasons.getOrNull(seasonIdx)
+            when {
+                season == null -> null
+                episodeNumber < season.episodes -> EpisodeRef(seasonNumber, episodeNumber + 1)
+                seasonIdx + 1 < seasons.size -> EpisodeRef(seasons[seasonIdx + 1].number, 1)
+                else -> null
+            }
+        } else {
+            null
+        }
         scope.launch {
             loading = true
             error = null
@@ -601,6 +672,7 @@ private fun DetailScreen(
                             subtitles = pb.subtitles,
                             provider = provider,
                             startPositionMs = initialPositionMs,
+                            next = nextEpisode,
                         ),
                     )
                 }
@@ -1014,7 +1086,7 @@ private fun EngineApi.Item.asRowItem(): EngineApi.RowItem = EngineApi.RowItem(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit) {
+private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (EpisodeRef) -> Unit) {
     // Native first (Media3 renders inside this activity - no external app, no Intent).
     // Fall back to the vendor's WebView player only if the cached HLS URL fails.
     // Fire TV's screensaver kicks in on inactivity and covers the video; hold the screen on
@@ -1065,6 +1137,33 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit) {
         mutableStateOf(if (attempts.isEmpty()) "not cached yet - queued - fallback player" else "buffering...")
     }
 
+    // Up next. When an episode finishes we show a countdown and roll on to the next one, which is
+    // what makes a series watchable without touching the remote. BACK cancels the countdown; OK
+    // starts it immediately; a movie (or a finale) simply returns home.
+    val next = request.next
+    var ended by remember { mutableStateOf(false) }
+    var countdown by remember { mutableStateOf(UP_NEXT_SECONDS) }
+
+    LaunchedEffect(ended) {
+        if (!ended) return@LaunchedEffect
+        if (next == null) {
+            // Nothing to follow on: leave the finished video instead of parking on its last frame.
+            onExit()
+            return@LaunchedEffect
+        }
+        countdown = UP_NEXT_SECONDS
+        while (countdown > 0) {
+            kotlinx.coroutines.delay(1000)
+            countdown -= 1
+        }
+        onNext(next)
+    }
+    // Cancel the countdown and stay on this (finished) episode.
+    BackHandler(enabled = ended && next != null) {
+        ended = false
+        countdown = UP_NEXT_SECONDS
+    }
+
     // Registered BEFORE the player body so the in-player menu's BackHandler (composed later)
     // wins: the first BACK closes a menu, the next one exits the player.
     BackHandler { onExit() }
@@ -1083,6 +1182,8 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit) {
             Text("BACK = exit", color = Color(0xFF6F6F85), fontSize = 14.sp)
         }
 
+        // The player fills the rest of the screen; the up-next card sits on top of it.
+        Box(Modifier.weight(1f).fillMaxWidth()) {
         if (!fallbackToWeb && attempt < attempts.size) {
             val (url, ref, mime) = attempts[attempt]
             NativePlayer(
@@ -1111,13 +1212,53 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit) {
                         fallbackToWeb = true
                     }
                 },
+                onEnded = {
+                    // A failover attempt that ends instantly is a broken rendition, not a finished
+                    // episode: if there are more candidates, treat it as a failure instead.
+                    ended = true
+                    status = "finished"
+                },
                 attemptKey = attempt,
             )
+            if (ended && next != null) {
+                // Countdown card over the video: it must be readable without the OSD.
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .background(Color(0xF00B0B0F))
+                        .padding(horizontal = 40.dp, vertical = 24.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "UP NEXT  -  S${next.season} E${next.episode}",
+                                color = Color(0xFF7BD88F),
+                                fontSize = 20.sp,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "playing in ${countdown}s  -  OK = play now  -  BACK = stay here",
+                                color = Color(0xFFB9B9CC),
+                                fontSize = 15.sp,
+                            )
+                        }
+                        PlayerButton("Play now") {
+                            ended = false
+                            onNext(next)
+                        }
+                    }
+                }
+            }
         } else {
             WebPlayer(request.watchUrl ?: request.embedUrl)
         }
+        }
     }
 }
+
+/** Seconds the "up next" card waits before rolling on to the following episode. */
+private const val UP_NEXT_SECONDS = 10
 
 /** Which in-player menu is open. */
 private sealed interface PlayerMenu {
@@ -1152,6 +1293,7 @@ private fun NativePlayer(
     onReady: () -> Unit,
     onProgress: (Long, Long) -> Unit,
     onError: (String) -> Unit,
+    onEnded: () -> Unit,
     attemptKey: Int,
 ) {
     val context = LocalContext.current
@@ -1211,6 +1353,8 @@ private fun NativePlayer(
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY) onReady()
+                // STATE_ENDED = the episode reached its last frame (not a failure).
+                if (state == Player.STATE_ENDED) onEnded()
             }
 
             override fun onPlayerError(error: PlaybackException) {
