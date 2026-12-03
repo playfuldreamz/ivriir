@@ -1,0 +1,116 @@
+package com.ivriir.tv
+
+import android.util.Log
+import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
+
+/**
+ * Playback diagnostics: attribute stalls to a cause instead of guessing.
+ *
+ * The user-visible symptom was "it pauses half the time". Measured advance ratio was 0.31x while
+ * the WiFi link was excellent (RSSI -53 dBm, 866 Mbps) and the CDN served 36-43 Mbps to a PC, so
+ * "the network is slow" was not an explanation. This listener records, per load:
+ *
+ *   - bytes and elapsed time  -> real throughput to THIS device (the only honest number)
+ *   - buffer level after each load
+ *   - rebuffer events (BUFFERING entered after playback had started) and their duration
+ *   - HTTP errors / timeouts, and the URL host so the responsible backend is identifiable
+ *
+ * Logged under one tag so it can be scraped with `adb logcat -s IvriirDiag` on a release build
+ * (no debuggable flag needed) and later shipped to the engine.
+ */
+object PlaybackDiagnostics {
+    private const val TAG = "IvriirDiag"
+
+    fun attach(player: ExoPlayer, label: String): () -> Unit {
+        val listener = object : AnalyticsListener {
+            private var rebufferStartMs = 0L
+            private var playingSinceMs = 0L
+            private var totalRebufferMs = 0L
+            private var rebufferCount = 0
+            private var loadCount = 0
+            private var bytesTotal = 0L
+
+            override fun onLoadCompleted(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+            ) {
+                loadCount++
+                val bytes = (loadEventInfo.bytesLoaded.coerceAtLeast(0)).toLong()
+                bytesTotal += bytes
+                val ms = (loadEventInfo.loadDurationMs.coerceAtLeast(1))
+                val mbps = if (ms > 0) (bytes * 8.0 / 1000.0) / ms else 0.0
+                val buffer = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0)
+                val host = runCatching { android.net.Uri.parse(loadEventInfo.uri.toString()).host }
+                    .getOrNull() ?: "?"
+                Log.i(
+                    TAG,
+                    "load#$loadCount host=$host type=${typeName(mediaLoadData.dataType)} " +
+                        "bytes=$bytes ms=$ms mbps=${"%.2f".format(mbps)} " +
+                        "bufferMs=$buffer posMs=${player.currentPosition}",
+                )
+            }
+
+            override fun onPlayerError(eventTime: AnalyticsListener.EventTime, error: PlaybackException) {
+                Log.w(TAG, "playerError ${error.errorCodeName} ${error.message?.take(120)}")
+            }
+
+            override fun onPlaybackStateChanged(
+                eventTime: AnalyticsListener.EventTime,
+                state: Int,
+            ) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                when (state) {
+                    ExoPlayer.STATE_READY -> {
+                        if (rebufferStartMs > 0) {
+                            val stall = now - rebufferStartMs
+                            totalRebufferMs += stall
+                            Log.w(TAG, "rebufferEnd stallMs=$stall totalStallMs=$totalRebufferMs count=$rebufferCount")
+                            rebufferStartMs = 0
+                        }
+                        playingSinceMs = now
+                        Log.i(TAG, "state=READY bufferMs=${(player.bufferedPosition - player.currentPosition).coerceAtLeast(0)}")
+                    }
+                    ExoPlayer.STATE_BUFFERING -> {
+                        // Only a rebuffer if we had already been playing; the initial load is not.
+                        if (playingSinceMs > 0 && rebufferStartMs == 0L) {
+                            rebufferStartMs = now
+                            rebufferCount++
+                            Log.w(
+                                TAG,
+                                "rebufferStart count=$rebufferCount posMs=${player.currentPosition} " +
+                                    "bufferMs=${(player.bufferedPosition - player.currentPosition).coerceAtLeast(0)}",
+                            )
+                        }
+                    }
+                    ExoPlayer.STATE_ENDED -> {
+                        val playedMs = (now - playingSinceMs).coerceAtLeast(0)
+                        val ratio = if (playedMs > 0) totalRebufferMs.toDouble() / playedMs else 0.0
+                        Log.i(
+                            TAG,
+                            "ended label=$label loads=$loadCount bytes=$bytesTotal " +
+                                "playedMs=$playedMs stallMs=$totalRebufferMs stallRatio=${"%.3f".format(ratio)}",
+                        )
+                    }
+                }
+            }
+
+            private fun typeName(dataType: Int): String = when (dataType) {
+                C.DATA_TYPE_MEDIA -> "media"
+                C.DATA_TYPE_MANIFEST -> "manifest"
+                C.DATA_TYPE_MEDIA_INITIALIZATION -> "init"
+                C.DATA_TYPE_DRM -> "drm"
+                C.DATA_TYPE_AD -> "ad"
+                else -> "other"
+            }
+        }
+        player.addAnalyticsListener(listener)
+        Log.i(TAG, "attached label=$label")
+        return { player.removeAnalyticsListener(listener) }
+    }
+}

@@ -72,6 +72,9 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.datasource.DefaultDataSource
@@ -1178,7 +1181,13 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
             Spacer(Modifier.weight(1f))
             Text(status, color = Color(0xFF8A8AA0), fontSize = 14.sp)
             Spacer(Modifier.width(16.dp))
-            Text("via ${request.provider}", color = Color(0xFF6F6F85), fontSize = 14.sp)
+            Text(
+                "via ${request.provider}" + (attempts.getOrNull(attempt)?.first?.let { u ->
+                    runCatching { android.net.Uri.parse(u).host }.getOrNull()?.let { " / $it" }
+                } ?: ""),
+                color = Color(0xFF6F6F85),
+                fontSize = 14.sp,
+            )
             Spacer(Modifier.width(16.dp))
             Text("BACK = exit", color = Color(0xFF6F6F85), fontSize = 14.sp)
         }
@@ -1315,20 +1324,38 @@ private fun NativePlayer(
             // the default 50 s buffer kept running dry and the ABR flapped 1080p<->720p (each
             // switch re-inits the decoder - the visible "stops, then continues"). A deeper
             // buffer rides out a slow segment instead of stalling on it.
+            .setTrackSelector(
+                // AdaptiveTrackSelection's hysteresis is constructor-only in 1.5.1, and its
+                // defaults (upshift after 10 s of bandwidth, downshift after 25 s) with an
+                // 8 s segment and zero headroom is exactly the 15 s flap measured on the TV.
+                // Longer upshift hysteresis + a stricter bandwidth fraction stops the ping-pong.
+                DefaultTrackSelector(
+                    context,
+                    AdaptiveTrackSelection.Factory(
+                        20_000,  // min duration before a quality INCREASE
+                        40_000,  // max duration before a quality DECREASE
+                        40_000,  // min duration to retain after a discard
+                        0.6f,    // bandwidthFraction: require 60% headroom, not 70%
+                    ),
+                ),
+            )
             .setLoadControl(
                 DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(
-                        60_000,   // min buffer to maintain
-                        180_000,  // max buffer (ahead of the playhead)
-                        // Start after 2 s rather than 3. These CDNs serve 8 s fMP4
-                        // segments, so the buffer threshold is what decides how long the user
-                        // stares at "buffering..."; fMP4 parses incrementally, so 2 s is safe
-                        // and the deep buffer keeps filling while it plays.
-                        2_000,    // buffer needed to start playback
-                        5_000,    // buffer needed to resume after a rebuffer
-                    )
+                    // 30/60 s at the ~3 Mbps target is ~11-22 MB: enough to ride out a slow
+                    // 8 s segment without the 180 s / ~130 MB configuration, which on a 2 GB
+                    // device kept the pipe saturated for minutes and left no memory headroom.
+                    // 45/90 s: at the ~2.6 Mbps 720p rendition that is ~15-29 MB, and the
+                    // measured stall (buffer hit 0 after the loader idled at the 60 s ceiling)
+                    // came from too little reserve, not from slow segments - loads arrive at
+                    // 100-160 Mbps.
+                    .setBufferDurationsMs(45_000, 90_000, 3_000, 8_000)
+                    // Explicit byte guard so memory cannot creep past this regardless of bitrate.
+                    .setTargetBufferBytes(64 * 1024 * 1024)
                     .build(),
             )
+            // Fire TV powers the WiFi radio down aggressively; a power-save window looks exactly
+            // like a CDN stall to ExoPlayer (and to the user).
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
             .apply {
                 playWhenReady = true
@@ -1346,16 +1373,20 @@ private fun NativePlayer(
                 // rendition makes Auto smooth by default; the quality menu still offers 1080p.
                 // A quality the user pinned last time wins over the Auto default, so a device
                 // that needed 720p keeps 720p for the next episode.
-                .setMaxVideoSize(1920, 1080)
+                // PIN the size. `setMaxVideoBitrate` compares the playlist's DECLARED
+                // BANDWIDTH, and these CDNs under-declare it, so a bitrate cap alone let the
+                // 5.7 Mbps 1080p rendition through and the selector kept flapping to it.
+                // A 1280x720 ceiling is the only reliable way to stop that.
+                .setMaxVideoSize(
+                    if (savedQuality != null) savedQuality * 16 / 9 else 1280,
+                    savedQuality ?: 720,
+                )
                 .setMaxVideoBitrate(savedQuality?.let { Int.MAX_VALUE } ?: AUTO_MAX_BITRATE)
                 // Start on the lightest rendition so the first segment downloads quickly, then
                 // let the ABR climb (see onPlaybackStateChanged). NOTE: not measurably faster on
                 // this CDN (measured 12.5 s -> 13 s), kept because it costs nothing and helps
                 // when the lowest rendition really is the cheaper first fetch.
                 .setForceLowestBitrate(savedQuality == null)
-                .apply {
-                    if (savedQuality != null) setMaxVideoSize(savedQuality * 16 / 9, savedQuality)
-                }
                 .build()
         }
     }
@@ -1389,7 +1420,14 @@ private fun NativePlayer(
     LaunchedEffect(menu, menuIndex) {
         if (menu != null) runCatching { menuListState.animateScrollToItem(menuIndex) }
     }
-    DisposableEffect(attemptKey) { onDispose { exoPlayer.release() } }
+    // Per-load throughput + rebuffer accounting, so stalls can be attributed instead of guessed.
+    DisposableEffect(attemptKey) {
+        val detach = PlaybackDiagnostics.attach(exoPlayer, "attempt$attemptKey")
+        onDispose {
+            detach()
+            exoPlayer.release()
+        }
+    }
 
     LaunchedEffect(attemptKey, hlsUrl) {
         // The stream host 403s any request without a Referer (measured: plain HTTP + this
@@ -1405,10 +1443,15 @@ private fun NativePlayer(
             // Defaults are 8 s connect / 8 s read. These CDNs regularly take longer than that on
             // a slow segment; the default turned a hiccup into a failed load + retry, which is
             // exactly the "freezes for ages, then resumes" behaviour.
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(30_000)
+            .setConnectTimeoutMs(10_000)
+            // Fail fast so the retry/ABR logic reacts; a 30 s read timeout just parks the player
+            // on a stalled socket while the user watches a frozen frame.
+            .setReadTimeoutMs(15_000)
             .setAllowCrossProtocolRedirects(true)
         val sourceFactory = DefaultMediaSourceFactory(DefaultDataSource.Factory(context, httpFactory))
+            // More retries than the default 3: the backends hiccup, and a retry is invisible to
+            // the user, whereas a failed load tears down the player.
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(5))
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY) {
@@ -1491,7 +1534,7 @@ private fun NativePlayer(
         val ladder = sortedSetOf<Int>()
         ladder.addAll(listOf(2160, 1440, 1080, 720, 480))
         ladder.addAll(present)
-        val auto = QualityChoice(null, "Auto (adaptive, 1080p cap)", currentQuality == null)
+        val auto = QualityChoice(null, "Auto (720p - smoothest on WiFi)", currentQuality == null)
         qualityChoices = listOf(auto) + ladder.sortedDescending().map {
             QualityChoice(it, heightLabel(it), currentQuality == it)
         }
@@ -1537,9 +1580,13 @@ private fun NativePlayer(
         if (height == null) {
             params.setMaxVideoSize(1920, 1080).setMaxVideoBitrate(AUTO_MAX_BITRATE)
         } else {
-            // "This resolution or lower": no bitrate ceiling, so the selector can still step
-            // down when the link dips instead of stalling on one fixed rendition.
-            params.setMaxVideoSize(height * 16 / 9, height).setMaxVideoBitrate(Int.MAX_VALUE)
+            // Pin EXACTLY this rendition. Allowing "this or lower" let the adaptive selector
+            // oscillate 1080p<->720p (measured: 8 switches and 2 rebuffers in 60 s at a 1080p
+            // choice), and each switch costs a decoder re-init and buffer risk. A pinned
+            // rendition is predictable; the user steps down if their link cannot hold it.
+            params.setMaxVideoSize(height * 16 / 9, height)
+                .setMinVideoSize((height * 16 / 9) * 3 / 4, height * 3 / 4)
+                .setMaxVideoBitrate(Int.MAX_VALUE)
         }
         params.setForceLowestBitrate(false)
         exoPlayer.trackSelectionParameters = params.build()
@@ -1765,7 +1812,11 @@ private fun NativePlayer(
                         highlighted = controlsActive && controlIndex == 1,
                     ) { openQualityMenu() }
                     Spacer(Modifier.width(20.dp))
-                    Text("UP = video   -   BACK = exit", color = Color(0xFF7A7A90), fontSize = 13.sp)
+                    Text(
+                        "UP = video   -   BACK = exit   -   1080p/4K can re-buffer on WiFi",
+                        color = Color(0xFF7A7A90),
+                        fontSize = 13.sp,
+                    )
                 }
             }
         }
