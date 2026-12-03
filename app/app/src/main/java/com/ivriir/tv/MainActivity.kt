@@ -1317,6 +1317,8 @@ private fun NativePlayer(
     val context = LocalContext.current
     // Read once per player instance; changes go through applyQuality().
     val savedQuality = remember(attemptKey) { PlayerPrefs.quality(context) }
+    // 2160p-class playback needs different buffer/decoder treatment than 720p.
+    val wantsUhd = (savedQuality ?: 0) >= 1440
     val exoPlayer = remember(attemptKey) {
         ExoPlayer.Builder(context)
             // Buffer generously. Measured on this Fire TV: the cinesrc CDN serves 8 s fMP4
@@ -1348,9 +1350,19 @@ private fun NativePlayer(
                     // measured stall (buffer hit 0 after the loader idled at the 60 s ceiling)
                     // came from too little reserve, not from slow segments - loads arrive at
                     // 100-160 Mbps.
-                    .setBufferDurationsMs(45_000, 90_000, 3_000, 8_000)
-                    // Explicit byte guard so memory cannot creep past this regardless of bitrate.
-                    .setTargetBufferBytes(64 * 1024 * 1024)
+                    // Buffer policy depends on the rendition: 90 s at 4K H.264 (~16 Mbps) is
+                    // ~180 MB, which a 1.5 GB box cannot spare, so 4K gets a shorter, wider
+                    // buffer while 720p/1080p keep the long one.
+                    .setBufferDurationsMs(
+                        if (wantsUhd) 20_000 else 45_000,
+                        if (wantsUhd) 45_000 else 90_000,
+                        3_000,
+                        8_000,
+                    )
+                    // Byte ceiling sized to hold that buffer at the chosen bitrate.
+                    .setTargetBufferBytes(if (wantsUhd) 192 * 1024 * 1024 else 64 * 1024 * 1024)
+                    // At 4K the byte target is the binding constraint, so let it win.
+                    .setPrioritizeTimeOverSizeThresholds(!wantsUhd)
                     .build(),
             )
             // Fire TV powers the WiFi radio down aggressively; a power-save window looks exactly
@@ -1365,6 +1377,13 @@ private fun NativePlayer(
             trackSelectionParameters = trackSelectionParameters.buildUpon()
                 .setPreferredAudioLanguage("en")
                 .setPreferredTextLanguage("en")
+                // Prefer HEVC over H.264 when a source offers both: on this SoC (mt8695) HEVC is
+                // the hardware-efficient path and 4K H.264 is the one that drops frames.
+                .setPreferredVideoMimeTypes(
+                    androidx.media3.common.MimeTypes.VIDEO_H265,
+                    androidx.media3.common.MimeTypes.VIDEO_H264,
+                    androidx.media3.common.MimeTypes.VIDEO_AV1,
+                )
                 // Fire TV sticks choke on 4K H.264 (measured: "Dropping 410 frames" -> black
                 // screen). Cap the rendition at 1080p; a quality menu can raise it later.
                 // Also cap the bitrate: this CDN's 1080p rendition is ~5.7 Mbps and the WiFi
