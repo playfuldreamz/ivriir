@@ -678,13 +678,15 @@ private fun DetailScreen(
                     }
                     val referer = direct?.referer ?: pb.hlsReferer
                     val mime = if (direct != null) "application/x-mpegURL" else pb.hlsMimeType
+                    // Prefer the cached source that can deliver the best rendition.
+                    val ranked = withContext(Dispatchers.IO) { EngineApi.rankCandidates(pb.candidates) }
                     val candidates = buildList {
                         direct?.let {
                             // Try the device-minted stream first; the engine's cached backends are
                             // the failover, not the other way round.
                             add(EngineApi.Candidate("vixsrc-direct", it.url, it.referer, "application/x-mpegURL"))
                         }
-                        addAll(pb.candidates)
+                        addAll(ranked)
                     }
                     // For a series the fallback must be the embed (it carries the episode in its
                     // query string); the provider's bare watch page would show S1E1 instead.

@@ -210,6 +210,26 @@ object EngineApi {
         return if (uri.startsWith("http")) uri else base + uri
     }
 
+/**
+     * Order candidates by the quality they can actually deliver: highest max rendition first,
+     * and among equals the leanest bitrate. The engine orders by recency, which is not the same
+     * thing - a freshly cached 480p-capable source would beat a cached 1080p one.
+     */
+    fun rankCandidates(candidates: List<Candidate>): List<Candidate> {
+        if (candidates.size < 2) return candidates
+        val scored = candidates.map { c ->
+            val rends = runCatching { renditions(c.url, c.referer) }.getOrDefault(emptyList())
+            val maxH = rends.maxOfOrNull { it.height } ?: 0
+            val kbps = rends.filter { it.height == maxH }.maxOfOrNull { it.bitrateKbps } ?: 0
+            Triple(c, maxH, kbps)
+        }
+        return scored.sortedWith(
+            compareByDescending<Triple<Candidate, Int, Int>> { it.second }
+                .thenBy { it.third }
+                .thenBy { it.first.backend },
+        ).map { it.first }
+    }
+
     /** Full-text search across the engine's provider set. */
     fun search(query: String): List<Item> {
         val json = getJson("/v1/search?q=" + java.net.URLEncoder.encode(query, "UTF-8"))

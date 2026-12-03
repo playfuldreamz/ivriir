@@ -218,7 +218,7 @@ def run_warm(
     already: set,
     impls=None,
     browser_budget: int = 24,
-    second_source_budget: int = 10,
+    second_source_budget: int = 26,
     skip: set | None = None,
     want_second: set | None = None,
     deadline: float | None = None,
@@ -741,7 +741,7 @@ def main(argv: list[str]) -> int:
                 browser_budget=24,
                 # Second sources cost a browser resolution each; a handful per run gradually
                 # builds failover coverage across the catalogue without blowing the budget.
-                second_source_budget=10,
+                second_source_budget=26,
                 skip=skip,
                 want_second=want_second,
                 deadline=started + args.budget_seconds - 45,
