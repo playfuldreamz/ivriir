@@ -87,3 +87,40 @@ Any future change to the player must be checked with these, on the TV, with the 
   [preloading](https://developer.android.com/media/media3/exoplayer/preloading-media/preloadmanager).
 - Netflix buffer-based ABR (SIGCOMM'14), BOLA (dash.js), hls.js/Shaka EWMA parameters — the
   industry practice behind the buffer and hysteresis choices.
+
+## 10. 1080p is origin-bound on cinesrc (transport proof, 2026-12-03)
+
+Transport was previously opaque: segment fetches ran on `DefaultHttpDataSource`
+(HttpURLConnection), which exposes no pool control and no per-call timing. Now on
+`OkHttpDataSource` with connect 3 s, `ConnectionPool(5, 20 s)`, `pingInterval(15 s)`,
+retry-on-failure, and an `EventListener` logging `dnsMs/connectMs/reused/ttfbMs/addr` plus
+`cf-cache-status/age/server/cf-ray` for any call over 1.5 s.
+
+What it showed (release build, 1080p):
+
+| call | ttfb | total | bytes | cf-cache | ray |
+|---|---|---|---|---|---|
+| 1 | 7.8 s | 19.9 s | 2.91 MB | **MISS** | `-ATL` |
+| 2 | 7.9 s | 18.5 s | 2.59 MB | **MISS** | `-ATL` |
+| 3 | 9.4 s | 15.0 s | 3.09 MB | **MISS** | `-ATL` |
+| 4 | 11.1 s | 17.0 s | 3.53 MB | **MISS** | `-ATL` |
+
+All `reused=true`, `connectMs=-1`, `server=cloudflare` → not stale sockets, not IPv6/connect
+hangs. It is a **Cloudflare origin pull at ~1.2–1.6 Mbps effective** while the 1080p rendition
+needs 5.7 Mbps. 720p segments are edge **HIT** at 100–200 Mbps.
+
+Two consequences:
+
+1. **Prefetch cannot fix it.** A persistent deficit (2 Mbps in, 5.7 Mbps out) is not a transient,
+   so a parallel prefetch just delays the stall.
+2. **Runner pre-warming would help only from the same PoP.** The TV and a local PC both hit
+   `-ATL`, and a segment the PC had already fetched was `HIT` for the PC while the TV saw `MISS`
+   for another - so warming from GitHub Actions (IAD/ORD) would warm a different colo.
+
+Also measured: aborting a cold pull to "fail fast and retry" is **counter-productive** - a partial
+origin pull does not populate the edge, so the retry MISSes again (6 s read timeout gave 3
+rebuffers and 3 aborted pulls). Read timeout is 25 s, buffer 60/90 s with an 80 MiB ceiling.
+
+Net: `720p` is the correct default for cinesrc; `1080p` plays and then auto-drops on a real
+stall. Getting true 1080p needs a source whose 1080p is edge-warm or light enough to fit the
+origin pull rate.

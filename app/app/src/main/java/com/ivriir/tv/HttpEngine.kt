@@ -98,6 +98,7 @@ object HttpEngine {
         private var cf = "-"
         private var age = "-"
         private var server = "-"
+        private var ray = "-"
 
         override fun responseHeadersEnd(call: Call, response: Response) {
             status = response.code
@@ -105,6 +106,7 @@ object HttpEngine {
             cf = response.header("cf-cache-status") ?: "-"
             age = response.header("age") ?: "-"
             server = response.header("server") ?: "-"
+            ray = response.header("cf-ray") ?: "-"
         }
 
         override fun responseBodyEnd(call: Call, byteCount: Long) {
@@ -121,7 +123,7 @@ object HttpEngine {
                 TAG,
                 "httpSlow host=$host totalMs=$total dnsMs=${ms(dnsStart)} connectMs=$connectMs " +
                     "reused=${reused ?: "?"} ttfbMs=$ttfbMs addr=${addr?.hostAddress ?: "?"} " +
-                    "status=$status bytes=$bytes cf=$cf age=$age server=$server",
+                    "status=$status bytes=$bytes cf=$cf age=$age server=$server ray=$ray",
             )
         }
 
