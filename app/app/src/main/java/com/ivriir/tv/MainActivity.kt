@@ -71,6 +71,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.datasource.DefaultDataSource
@@ -1257,6 +1258,14 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     }
 }
 
+/**
+ * Bitrate ceiling for the default ("Auto") quality. Measured on this Fire TV: the cinesrc CDN's
+ * 1080p rendition is ~5.7 Mbps and the WiFi link cannot hold it, which produced constant ABR
+ * flapping plus audio underruns. 4.5 Mbps keeps Auto on 720p for this catalogue while leaving
+ * 480p/720p/1080p selectable in the quality menu.
+ */
+private const val AUTO_MAX_BITRATE = 4_500_000
+
 /** Seconds the "up next" card waits before rolling on to the following episode. */
 private const val UP_NEXT_SECONDS = 10
 
@@ -1298,8 +1307,29 @@ private fun NativePlayer(
 ) {
     val context = LocalContext.current
     val exoPlayer = remember(attemptKey) {
-        ExoPlayer.Builder(context).build().apply {
-            playWhenReady = true
+        ExoPlayer.Builder(context)
+            // Buffer generously. Measured on this Fire TV: the cinesrc CDN serves 8 s fMP4
+            // segments at ~5.7 Mbps for 1080p, and the WiFi link sits right at that edge, so
+            // the default 50 s buffer kept running dry and the ABR flapped 1080p<->720p (each
+            // switch re-inits the decoder - the visible "stops, then continues"). A deeper
+            // buffer rides out a slow segment instead of stalling on it.
+            .setLoadControl(
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(
+                        60_000,   // min buffer to maintain
+                        180_000,  // max buffer (ahead of the playhead)
+                        // Start after 2 s rather than 3. These CDNs serve 8 s fMP4
+                        // segments, so the buffer threshold is what decides how long the user
+                        // stares at "buffering..."; fMP4 parses incrementally, so 2 s is safe
+                        // and the deep buffer keeps filling while it plays.
+                        2_000,    // buffer needed to start playback
+                        5_000,    // buffer needed to resume after a rebuffer
+                    )
+                    .build(),
+            )
+            .build()
+            .apply {
+                playWhenReady = true
             // Providers serve the first audio track, which is often not English, and the HLS
             // playlist declares no language tags. English subtitles are always available from
             // the per-title endpoint, so attach them and select them by default.
@@ -1308,7 +1338,17 @@ private fun NativePlayer(
                 .setPreferredTextLanguage("en")
                 // Fire TV sticks choke on 4K H.264 (measured: "Dropping 410 frames" -> black
                 // screen). Cap the rendition at 1080p; a quality menu can raise it later.
+                // Also cap the bitrate: this CDN's 1080p rendition is ~5.7 Mbps and the WiFi
+                // link sits at that edge, so the adaptive selector flipped between 1080p and
+                // 720p every ~15 s (audible underruns, visible hitches). Excluding the heaviest
+                // rendition makes Auto smooth by default; the quality menu still offers 1080p.
                 .setMaxVideoSize(1920, 1080)
+                .setMaxVideoBitrate(AUTO_MAX_BITRATE)
+                // Start on the lightest rendition so the first segment downloads quickly, then
+                // let the ABR climb (see onPlaybackStateChanged). NOTE: not measurably faster on
+                // this CDN (measured 12.5 s -> 13 s), kept because it costs nothing and helps
+                // when the lowest rendition really is the cheaper first fetch.
+                .setForceLowestBitrate(true)
                 .build()
         }
     }
@@ -1328,6 +1368,9 @@ private fun NativePlayer(
     var controlIndex by remember { mutableStateOf(0) }   // 0 = Subtitles, 1 = Quality
     var menuIndex by remember { mutableStateOf(0) }
     var currentQuality by remember { mutableStateOf<Int?>(null) }
+    // True once the first frame is up and the "start on the lightest rendition" constraint has
+    // been released (declared outside the player so a failover attempt resets it).
+    var releasedStart by remember(attemptKey) { mutableStateOf(false) }
     var qualityChoices by remember { mutableStateOf<List<QualityChoice>>(emptyList()) }
     var subtitleChoices by remember { mutableStateOf<List<SubtitleChoice>>(emptyList()) }
     val menuListState = rememberLazyListState()
@@ -1349,10 +1392,27 @@ private fun NativePlayer(
                 "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) AppleWebKit/537.36 " +
                     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             )
+            // Defaults are 8 s connect / 8 s read. These CDNs regularly take longer than that on
+            // a slow segment; the default turned a hiccup into a failed load + retry, which is
+            // exactly the "freezes for ages, then resumes" behaviour.
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(30_000)
+            .setAllowCrossProtocolRedirects(true)
         val sourceFactory = DefaultMediaSourceFactory(DefaultDataSource.Factory(context, httpFactory))
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_READY) onReady()
+                if (state == Player.STATE_READY) {
+                    onReady()
+                    // First frame is up: let the adaptive selector choose freely again. A
+                    // pinned quality (user picked one in the menu) is left alone.
+                    if (!releasedStart && currentQuality == null) {
+                        releasedStart = true
+                        exoPlayer.trackSelectionParameters =
+                            exoPlayer.trackSelectionParameters.buildUpon()
+                                .setForceLowestBitrate(false)
+                                .build()
+                    }
+                }
                 // STATE_ENDED = the episode reached its last frame (not a failure).
                 if (state == Player.STATE_ENDED) onEnded()
             }
@@ -1457,7 +1517,7 @@ private fun NativePlayer(
     fun applyQuality(height: Int?) {
         val params = exoPlayer.trackSelectionParameters.buildUpon()
         if (height == null) {
-            params.setMaxVideoSize(1920, 1080).setMaxVideoBitrate(Int.MAX_VALUE)
+            params.setMaxVideoSize(1920, 1080).setMaxVideoBitrate(AUTO_MAX_BITRATE)
         } else {
             var bestBitrate = 0
             for (group in exoPlayer.currentTracks.groups) {
