@@ -382,6 +382,15 @@ private fun DetailScreen(
                     error = "no playable source"
                 } else {
                     var native = pb.hlsUrl ?: best.hlsUrl
+                    // The cloud runner cannot mint a vixsrc token that works here (its tokens are
+                    // IP-bound), so ask vixsrc from this device first: ~2 s instead of a WebView.
+                    var direct: VixsrcDirect.Stream? = null
+                    if (native == null) {
+                        direct = withContext(Dispatchers.IO) {
+                            VixsrcDirect.resolve(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                        }
+                        native = direct?.url
+                    }
                     if (native == null) {
                         // First time this title/episode is played: ask the engine to resolve it and
                         // wait briefly, so it plays natively instead of falling back. The runner
@@ -407,10 +416,21 @@ private fun DetailScreen(
                         }
                         best = pb.options.firstOrNull { it.playable } ?: best
                     }
+                    val referer = direct?.referer ?: pb.hlsReferer
+                    val mime = if (direct != null) "application/x-mpegURL" else pb.hlsMimeType
+                    val candidates = buildList {
+                        direct?.let {
+                            // Try the device-minted stream first; the engine's cached backends are
+                            // the failover, not the other way round.
+                            add(EngineApi.Candidate("vixsrc-direct", it.url, it.referer, "application/x-mpegURL"))
+                        }
+                        addAll(pb.candidates)
+                    }
                     // For a series the fallback must be the embed (it carries the episode in its
                     // query string); the provider's bare watch page would show S1E1 instead.
                     val fallbackWatch = if (isTv) null else pb.watchUrl
-                    onPlay(label, best.embedUrl, fallbackWatch, native, pb.hlsReferer, pb.hlsMimeType, pb.candidates, pb.subtitles, best.provider)
+                    val provider = if (direct != null) "vixsrc (device)" else best.provider
+                    onPlay(label, best.embedUrl, fallbackWatch, native, referer, mime, candidates, pb.subtitles, provider)
                 }
             } catch (e: Exception) {
                 error = e.message
@@ -615,7 +635,16 @@ private fun SearchScreen(
                 }
                 val best = opts.options.firstOrNull { it.playable } ?: opts.options.firstOrNull()
                 if (best != null) {
-                    val nativeUrl = opts.hlsUrl ?: best.hlsUrl
+                    var nativeUrl = opts.hlsUrl ?: best.hlsUrl
+                    // vixsrc tokens are IP-bound, so the engine's copy would 403 here; mint one
+                    // from this device instead (see VixsrcDirect).
+                    var direct: VixsrcDirect.Stream? = null
+                    if (nativeUrl == null) {
+                        direct = withContext(Dispatchers.IO) {
+                            VixsrcDirect.resolve(item.tmdbId, item.type)
+                        }
+                        nativeUrl = direct?.url
+                    }
                     if (nativeUrl == null) {
                         // Not in the cache yet: queue it so the runner resolves it, and play
                         // the fallback meanwhile. Next attempt is native.
@@ -624,7 +653,23 @@ private fun SearchScreen(
                         }
                         queuedHint = "resolving in background - this may use the fallback player"
                     }
-                    onPlay(item.title, best.embedUrl, opts.watchUrl, nativeUrl, opts.hlsReferer, opts.hlsMimeType, opts.candidates, opts.subtitles, best.provider)
+                    val candidates = buildList {
+                        direct?.let {
+                            add(EngineApi.Candidate("vixsrc-direct", it.url, it.referer, "application/x-mpegURL"))
+                        }
+                        addAll(opts.candidates)
+                    }
+                    onPlay(
+                        item.title,
+                        best.embedUrl,
+                        opts.watchUrl,
+                        nativeUrl,
+                        direct?.referer ?: opts.hlsReferer,
+                        if (direct != null) "application/x-mpegURL" else opts.hlsMimeType,
+                        candidates,
+                        opts.subtitles,
+                        if (direct != null) "vixsrc (device)" else best.provider,
+                    )
                 } else {
                     error = "no playable source for ${item.title}"
                 }

@@ -228,6 +228,29 @@ def test_resolved_movie_stream_has_no_episode():
 def test_stream_url_defaults_are_movie_shaped():
     s = StreamUrl(603, "movie", "vidrift", "https://x/a.m3u8")
     assert (s.season, s.episode) == (None, None)
+    assert s.portable is True
+
+
+class NonPortableStub(StubBackend):
+    """Resolves, but the URL only works from the resolver's IP (vixsrc's behaviour)."""
+
+    portable = False
+
+
+def test_vixsrc_is_marked_non_portable():
+    # Measured 2026-12-03: a URL minted by the runner returns 403 from every other IP, so it
+    # must never be cached and handed to a device.
+    assert VixsrcBackend.portable is False
+    assert VidriftBackend().portable is True
+    assert CinesrcBackend.portable is True
+
+
+def test_resolve_with_all_skips_non_portable_answer():
+    ip_bound = NonPortableStub("vixsrc", ["https://x/ip-bound.m3u8"])
+    portable = StubBackend("vidrift", ["https://x/portable.m3u8"])
+    got = resolve_with_all(ResolveRequest(603), [ip_bound, portable])
+    assert [s.backend for s in got] == ["vidrift"]
+    assert ip_bound.called, "the IP-bound backend is still asked (health/coverage evidence)"
 
 
 # ------------------------------------------------------------------ vixsrc

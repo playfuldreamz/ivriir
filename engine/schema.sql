@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS backend_state (
 -- vidrift's origin rejects its TLS fingerprint). Clients play these directly with Media3.
 -- Keyed per EPISODE for TV: a live HLS URL serves exactly one episode. Movies use the 0/0
 -- sentinel because SQLite treats NULLs as distinct inside a PRIMARY KEY.
+-- portable = 0 means the URL only works from the resolver's IP (vixsrc tokens); such rows are
+-- recorded but never served to clients.
 CREATE TABLE IF NOT EXISTS stream_cache (
   tmdb_id INTEGER NOT NULL,
   media_type TEXT NOT NULL,
@@ -57,6 +59,7 @@ CREATE TABLE IF NOT EXISTS stream_cache (
   url TEXT NOT NULL,
   checked_at TEXT NOT NULL DEFAULT (datetime('now')),
   referer TEXT,
+  portable INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (tmdb_id, media_type, season, episode, backend)
 );
 CREATE INDEX IF NOT EXISTS idx_stream_cache_lookup

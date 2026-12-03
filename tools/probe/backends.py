@@ -52,6 +52,9 @@ class StreamUrl:
     # resolved HLS URL serves exactly one episode and the engine caches per episode.
     season: int | None = None
     episode: int | None = None
+    # False when the URL is only valid for the machine that minted it, so caching it would hand
+    # every client a 403. Measured: vixsrc tokens are bound to the resolver's IP.
+    portable: bool = True
 
 
 class Backend(Protocol):
@@ -138,6 +141,8 @@ class VidriftBackend:
     id = "vidrift"
     host = "https://embed.vidrift.net"
     warm_path = "/embed2/play"
+    # Measured: a vidrift URL fetched from another IP than the resolver still serves 200.
+    portable = True
 
     def boot_url(self, req: ResolveRequest) -> str:
         qs = (
@@ -169,7 +174,6 @@ class VidriftBackend:
                 return [StreamUrl(req.tmdb_id, req.media_type, self.id, url, self.host + "/")]
         return []
 
-
 class VixsrcBackend:
     """vixsrc.to - clean REST API keyed on plain TMDB ids.
 
@@ -184,6 +188,10 @@ class VixsrcBackend:
 
     id = "vixsrc"
     host = "https://vixsrc.to"
+    # Measured 2026-12-03: a vixsrc playlist fetched from an IP other than the one that minted
+    # it returns 403 (the fresh token works ~200 from the minting IP). Its URLs must never be
+    # cached for clients; the *app* mints its own from the device's IP instead.
+    portable = False
 
     def api_path(self, req: ResolveRequest) -> str:
         if req.media_type == "tv":
@@ -217,7 +225,18 @@ class VixsrcBackend:
             playlist = f"{url.group(1)}?token={tok.group(1)}&expires={exp.group(1)}&lang=en"
             if verify_media(session, playlist, embed):
                 # vixsrc only accepts the exact embed URL as Referer.
-                return [StreamUrl(req.tmdb_id, req.media_type, self.id, playlist, embed)]
+                return [
+                    StreamUrl(
+                        req.tmdb_id,
+                        req.media_type,
+                        self.id,
+                        playlist,
+                        embed,
+                        season=req.season if req.media_type == "tv" else None,
+                        episode=req.episode if req.media_type == "tv" else None,
+                        portable=self.portable,
+                    )
+                ]
         except Exception:  # noqa: BLE001
             return []
         return []
@@ -233,6 +252,9 @@ class BrowserBackend:
     """
 
     id = "browser"
+    # Browser media CDNs have not been measured from a second IP yet; assume portable until a
+    # cross-IP fetch says otherwise (unlike vixsrc, which is measured IP-bound).
+    portable = True
     # {kind} = movie|tv, {id} = tmdb id, {tail} = "" or "/season/episode"
     page_template = ""
     page_query = ""
@@ -341,10 +363,18 @@ def stamp_streams(streams: list[StreamUrl], req: ResolveRequest) -> list[StreamU
 def resolve_with_all(
     req: ResolveRequest, backends: list[Backend] | None = None
 ) -> list[StreamUrl]:
-    """Try every backend until one produces a verified stream."""
+    """Try every backend until one produces a verified stream a *client* can play.
+
+    Non-portable backends (vixsrc: tokens are bound to the resolver's IP) are skipped as an
+    answer - caching such a URL would hand every device a 403 - so resolution continues to the
+    next backend instead of stopping at them.
+    """
     session = new_session()
     for backend in backends if backends is not None else BACKENDS:
         got = backend.resolve(req, session)
-        if got:
-            return stamp_streams(got, req)
+        if not got:
+            continue
+        if not getattr(backend, "portable", True):
+            continue
+        return stamp_streams(got, req)
     return []

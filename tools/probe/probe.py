@@ -487,6 +487,9 @@ def stream_payload(streams: list[StreamUrl]) -> list[dict]:
             "backend": s.backend,
             "url": s.url,
             "referer": s.referer,
+            # False = only playable from the resolving machine (vixsrc is IP-bound). The engine
+            # stores these but never serves them.
+            "portable": s.portable,
         }
         for s in streams
     ]

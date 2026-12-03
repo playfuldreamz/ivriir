@@ -357,6 +357,7 @@ export default {
           backend?: string
           url?: string
           referer?: string
+          portable?: boolean
         }>
       } | null
       const incoming = body?.results
@@ -415,28 +416,40 @@ export default {
           const stype = String(s.type ?? 'movie').slice(0, 8)
           const sseason = stype === 'tv' ? Number(s.season ?? 0) || 0 : 0
           const sepisode = stype === 'tv' ? Number(s.episode ?? 0) || 0 : 0
+          const sbackend = String(s.backend ?? 'unknown').slice(0, 32)
+          const surl = String(s.url).slice(0, 500)
+          // Backends measured to bind stream tokens to the resolver's IP. Enforced here rather
+          // than trusting the runner, so an older runner can never publish an unplayable URL.
+          const ipBound = sbackend === 'vixsrc' || surl.includes('vixsrc.to/playlist/')
           return env.DB.prepare(
-            `INSERT INTO stream_cache (tmdb_id, media_type, season, episode, backend, url, checked_at, referer)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO stream_cache
+               (tmdb_id, media_type, season, episode, backend, url, checked_at, referer, portable)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(tmdb_id, media_type, season, episode, backend) DO UPDATE SET
-               url = excluded.url, checked_at = excluded.checked_at, referer = excluded.referer`,
+               url = excluded.url, checked_at = excluded.checked_at, referer = excluded.referer,
+               portable = excluded.portable`,
           ).bind(
             Number(s.tmdbId),
             stype,
             sseason,
             sepisode,
-            String(s.backend ?? 'unknown').slice(0, 32),
-            String(s.url).slice(0, 500),
+            sbackend,
+            surl,
             now,
             String(s.referer ?? '').slice(0, 300) || null,
+            ipBound || s.portable === false ? 0 : 1,
           )
         }),
       ]
       await env.DB.batch(statements)
       // A resolved stream answers any outstanding request for that exact title *and* episode.
-      if (validStreams.length > 0) {
+      // Only portable streams count: an IP-bound URL cannot play on the device that asked.
+      const servableStreams = validStreams.filter(
+        (s) => s.portable !== false && String(s.backend ?? '') !== 'vixsrc',
+      )
+      if (servableStreams.length > 0) {
         await env.DB.batch(
-          validStreams.map((s) => {
+          servableStreams.map((s) => {
             const stype = String(s.type ?? 'movie').slice(0, 8)
             const sseason = stype === 'tv' ? Number(s.season ?? 0) || 0 : 0
             const sepisode = stype === 'tv' ? Number(s.episode ?? 0) || 0 : 0
@@ -685,7 +698,7 @@ export default {
       const { results: cached } = await env.DB.prepare(
         `SELECT backend, url, referer FROM stream_cache
          WHERE tmdb_id = ? AND media_type = ? AND season = ? AND episode = ?
-           AND checked_at >= datetime('now', '-12 hours')
+           AND portable = 1 AND checked_at >= datetime('now', '-12 hours')
          ORDER BY checked_at DESC LIMIT 5`,
       )
         .bind(id, type, cacheSeason, cacheEpisode)
@@ -849,7 +862,7 @@ export default {
       const { results } = await env.DB.prepare(
         `SELECT backend, url, checked_at FROM stream_cache
          WHERE tmdb_id = ? AND media_type = ? AND season = ? AND episode = ?
-           AND checked_at >= datetime('now', '-12 hours')
+           AND portable = 1 AND checked_at >= datetime('now', '-12 hours')
          ORDER BY checked_at DESC LIMIT 5`,
       )
         .bind(tmdbId, type, season, episode)
