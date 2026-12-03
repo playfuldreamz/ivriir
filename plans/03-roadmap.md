@@ -208,9 +208,9 @@ persistence (a user who picks 1080p should keep it for the next episode).
   the stream reports, and a chosen height means "this resolution or lower".
 
 Open items worth doing next:
-1. **Run cadence**: the cron is every 15 min and a run now takes ~6.5 min, so runs queue behind
-   each other. Moving the schedule to `*/30` (or letting the deadline cut deeper) would stop the
-   treadmill - the cache has a 12 h TTL, so 30-min refreshes are plenty.
+1. ~~**Run cadence**~~ - DONE: cron moved to `*/30` in both `engine/wrangler.toml` (the cron that
+   actually dispatches the runner; deployed and confirmed) and the workflow's own `on.schedule`.
+   Queue drains are unaffected because `POST /v1/request` dispatches immediately.
 2. Coverage of *new releases* (13 movies): no portable backend carries them yet - this is the case
    for device-side capture (vidfast) or another backend, not more warming.
 3. Landing page + install guide + signed release APK (the app is still `assembleDebug`).
