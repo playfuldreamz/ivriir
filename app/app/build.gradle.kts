@@ -93,6 +93,10 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3")
     implementation("androidx.media3:media3-ui:$media3")
+    // OkHttp transport for segment fetches: gives us connection-pool tuning, fast
+    // fallback off dead routes, HTTP/2 pings and per-call timing (ConnectionPool /
+    // EventListener are impossible with DefaultHttpDataSource's HttpURLConnection).
+    implementation("androidx.media3:media3-datasource-okhttp:$media3")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

@@ -70,7 +70,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection
@@ -1394,9 +1394,16 @@ private fun NativePlayer(
                     // times over. 60/90 s = 30 s of idle between refills (keeps connections
                     // warmish) with a 60 s cushion; 90 s at ~5.7 Mbps is ~64 MB, inside the
                     // 96 MiB byte cap.
+                    // Keep the network WARM: with 90 s max and 60 s min the loader goes silent
+                    // for 30 s, which is long enough for NAT/CDN to drop idle TCP state. 55 s max
+                    // / 45 s min fetches a segment every few seconds and holds ~50 s of reserve.
+                    // 60/90 s: a single cold-MISS segment can take ~24 s, and two in a row
+                    // must still not empty the buffer. (The idle-gap theory was wrong: the slow
+                    // fetches are cf=MISS origin pulls, not stale sockets - audio/video sockets
+                    // come back reused=true.)
                     .setBufferDurationsMs(
-                        if (wantsUhd) 20_000 else 60_000,
-                        if (wantsUhd) 45_000 else 90_000,
+                        if (wantsUhd) 30_000 else 60_000,
+                        if (wantsUhd) 60_000 else 90_000,
                         // Startup cushion. 3 s was the actual cause of "1080p buffers a lot":
                         // the player began at 5.7 Mbps with 3.4 s in hand, one slow side-load
                         // (a 1.1 s subtitle fetch) drained it and it stalled, which then looked
@@ -1406,7 +1413,7 @@ private fun NativePlayer(
                         8_000,
                     )
                     // Byte ceiling sized to hold that buffer at the chosen bitrate.
-                    .setTargetBufferBytes(if (wantsUhd) 96 * 1024 * 1024 else 96 * 1024 * 1024)
+                    .setTargetBufferBytes(80 * 1024 * 1024)
                     // ALWAYS false (Media3's default): the byte cap must be binding. If time
                     // were prioritised, a mid-playback jump to 4K on the non-UHD profile would
                     // ignore the 64 MiB ceiling and buffer 45-90 s of 4K on the Java heap.
@@ -1525,21 +1532,15 @@ private fun NativePlayer(
         // header returns 200 #EXTM3U). ExoPlayer must send it on every segment request.
         // DefaultMediaSourceFactory builds the HLS source AND merges our external subtitle
         // tracks; constructing HlsMediaSource directly silently drops them.
-        val httpFactory = DefaultHttpDataSource.Factory()
+        // OkHttp (not DefaultHttpDataSource/HttpURLConnection): connection-pool keep-alive,
+        // 3 s connect timeout, HTTP/2 pings, and per-call phase timing are all required to tell
+        // a stale pooled socket apart from a slow CDN. Timeouts live on HttpEngine.client.
+        val httpFactory = OkHttpDataSource.Factory(HttpEngine.client)
             .setDefaultRequestProperties(mapOf("Referer" to referer))
             .setUserAgent(
                 "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) AppleWebKit/537.36 " +
                     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             )
-            // Defaults are 8 s connect / 8 s read. These CDNs regularly take longer than that on
-            // a slow segment; the default turned a hiccup into a failed load + retry, which is
-            // exactly the "freezes for ages, then resumes" behaviour.
-            .setConnectTimeoutMs(10_000)
-            // Measured: median segment fetch is 174 Mbps, but a few take 13-17 s (cold edge /
-            // idle connection). A 15 s read timeout aborts exactly those segments, turning a
-            // slow-but-successful fetch into a failed one plus a retry - so allow 30 s.
-            .setReadTimeoutMs(30_000)
-            .setAllowCrossProtocolRedirects(true)
         val sourceFactory = DefaultMediaSourceFactory(DefaultDataSource.Factory(context, httpFactory))
             // More retries than the default 3: the backends hiccup, and a retry is invisible to
             // the user, whereas a failed load tears down the player.
