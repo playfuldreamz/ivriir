@@ -6,7 +6,11 @@ name: probe
 
 on:
   schedule:
-    - cron: "*/15 * * * *"   # every 15 min - also drains the stream-request queue
+    # Every 30 min, matching engine/wrangler.toml. A run takes ~6.5 min and the cache has a
+    # 12 h TTL, so a 15-minute cadence only queued runs behind the `probe` concurrency group.
+    # In practice the Worker's cron dispatches this workflow; GitHub's own scheduler has proved
+    # unreliable for this repo.
+    - cron: "*/30 * * * *"
   workflow_dispatch:
   push:
     paths:

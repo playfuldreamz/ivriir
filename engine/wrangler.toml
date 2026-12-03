@@ -9,4 +9,8 @@ database_name = "ivriir"
 database_id = "4daa207a-9779-459f-a13e-6e4f9ee788a0"
 
 [triggers]
-crons = ["*/15 * * * *"]
+# Every 30 min. A run takes ~6.5 min, and the stream cache has a 12 h TTL, so 15-minute
+# refreshes just queued runs behind each other (the workflow's `probe` concurrency group
+# serialises them). This cron is the one that actually fires: Cloudflare dispatches probe.yml
+# through the GitHub API because GitHub's own scheduler proved unreliable for this repo.
+crons = ["*/30 * * * *"]
