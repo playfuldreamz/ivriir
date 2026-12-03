@@ -310,6 +310,25 @@ class VidlinkBackend(BrowserBackend):
     media_host = "surge.flooderrr.store"
 
 
+class VidfastBackend(BrowserBackend):
+    """vidfast.pro -> vidfast.vc: plain HLS once its player starts.
+
+    The page first loads a proprietary `/_protection/v3/.../manifest.vfm` blob (plus `.vfs`
+    sections and a `vm-key-v2` call). That layer protects the PLAYER, not the media: when the
+    player starts it requests a normal `master.m3u8` from a CDN host (measured:
+    `moon.goldenkite.top/vd/<token>/master.m3u8?s=...`, segments on `stormhive.top`, 4K/1080p/
+    720p/480p renditions). The playlist 403s without a vidfast Referer.
+    """
+
+    id = "vidfast"
+    page_template = "https://vidfast.vc/{kind}/{id}{tail}"
+    page_query = ""
+    # The page URL is the Referer that makes the CDN serve the playlist.
+    referer_override = None
+    media_host = "moon.goldenkite.top"
+    url_markers = (".m3u8",)
+
+
 def run_browser_resolve(page_url: str, timeout_ms: int = 30000) -> dict | None:
     """Run browser_resolve.js with node and return its JSON (None when unavailable)."""
     import json
@@ -341,10 +360,12 @@ def run_browser_resolve(page_url: str, timeout_ms: int = 30000) -> dict | None:
 
 
 # Registry: resolution tries these in order. Browser backends are slowest (5-10 s), so last.
+# cinesrc and vidfast are browser-driven but carry a much wider catalogue than vidlink.
 BACKENDS: list[Backend] = [
     VidriftBackend(),
     VixsrcBackend(),
     CinesrcBackend(),
+    VidfastBackend(),
     VidlinkBackend(),
 ]
 

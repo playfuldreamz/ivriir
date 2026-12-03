@@ -1000,6 +1000,62 @@ export default {
       return json({ result: await kickRunner(env) })
     }
 
+    /**
+     * Cross-IP portability probe (ops only, token + host allowlist).
+     *
+     * A stream URL is only useful if a client on ANOTHER ip can fetch it. This endpoint lets the
+     * runner ask the Worker to fetch a resolved URL from Cloudflare's egress, which is exactly
+     * how the vixsrc "works only where it was minted" bug was found. Hosts are allowlisted and
+     * the response body is truncated, so this cannot be used as a general proxy.
+     */
+    if (pathname === '/v1/diag/fetch') {
+      const token = request.headers.get('x-ingest-token') ?? ''
+      if (!env.INGEST_TOKEN || token !== env.INGEST_TOKEN) return json({ error: 'unauthorized' }, 401)
+      const params = new URL(request.url).searchParams
+      const target = params.get('url') ?? ''
+      const referer = params.get('referer') ?? undefined
+      const allowed = [
+        'vixsrc.to',
+        'goldenkite.top',
+        'stormhive.top',
+        'vidfast.vc',
+        'vidfast.pro',
+        'bright67.online',
+        'flooderrr.store',
+        'vidrift.net',
+      ]
+      let host = ''
+      try {
+        host = new URL(target).hostname
+      } catch {
+        return json({ error: 'bad url' }, 400)
+      }
+      if (!allowed.some((h) => host === h || host.endsWith(`.${h}`))) {
+        return json({ error: `host not allowlisted: ${host}` }, 400)
+      }
+      try {
+        const res = await fetch(target, {
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
+            ...(referer ? { Referer: referer } : {}),
+          },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(15000),
+        })
+        const body = (await res.text()).slice(0, 300)
+        return json({
+          host,
+          status: res.status,
+          contentType: res.headers.get('content-type'),
+          looksLikePlaylist: body.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U'),
+          bodyHead: body.slice(0, 160),
+        })
+      } catch (err) {
+        return json({ host, error: String(err).slice(0, 120) }, 502)
+      }
+    }
+
     if (pathname === '/v1/diag/boot') {
       const ua =
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36'

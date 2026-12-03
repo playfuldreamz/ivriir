@@ -36,7 +36,11 @@ function arg(name, fallback) {
   return i !== -1 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
 }
 
-const MEDIA_RE = /\.m3u8(\?|$)|\.mpd(\?|$)|master\.m3u8|\/manifest/i;
+// Only real playlists/segments count. Deliberately excludes the proprietary .vfm/.vfs blobs
+// some players load first (vidfast: /_protection/v3/.../manifest.vfm) - those are the player's
+// internal protection layer, not media a client can play.
+const MEDIA_RE = /\.m3u8(\?|$)|\.mpd(\?|$)|master\.m3u8|\.mp4(\?|$)/i;
+const NOT_MEDIA_RE = /\.vfm(\?|$)|\.vfs(\?|$)|\/_protection\//i;
 
 (async () => {
   const url = arg('url');
@@ -63,6 +67,7 @@ const MEDIA_RE = /\.m3u8(\?|$)|\.mpd(\?|$)|master\.m3u8|\/manifest/i;
       try {
         const u = res.url();
         const ct = (res.headers()['content-type'] || '').toLowerCase();
+        if (NOT_MEDIA_RE.test(u)) return;
         if (MEDIA_RE.test(u) || ct.includes('mpegurl')) {
           result = { url: u, referer: url, contentType: ct || null, status: res.status() };
         }
@@ -70,8 +75,13 @@ const MEDIA_RE = /\.m3u8(\?|$)|\.mpd(\?|$)|master\.m3u8|\/manifest/i;
     });
 
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout });
-    // Give the player its gesture, then let the handshake play out.
-    try { await page.mouse.click(480, 320); } catch (_) {}
+    // Give the player its gesture. Players differ about where the play button sits (and some
+    // need a second click to unlock audio), so click a few plausible spots before waiting.
+    const spots = [[480, 320], [640, 360], [640, 400]];
+    for (const [x, y] of spots) {
+      try { await page.mouse.click(x, y); } catch (_) {}
+      await new Promise((r) => setTimeout(r, 800));
+    }
     const deadline = Date.now() + timeout;
     while (!result && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 500));

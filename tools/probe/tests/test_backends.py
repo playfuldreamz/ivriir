@@ -25,6 +25,7 @@ from backends import (  # noqa: E402
     StreamUrl,
     BrowserBackend,
     CinesrcBackend,
+    VidfastBackend,
     VidlinkBackend,
     VidriftBackend,
     VixsrcBackend,
@@ -336,6 +337,26 @@ def test_browser_backend_page_urls():
     assert "subtitlelang=English" in movie
 
 
+def test_vidfast_page_urls_and_markers():
+    b = VidfastBackend()
+    assert b.id == "vidfast"
+    assert b.page_url(ResolveRequest(27205, "movie")) == "https://vidfast.vc/movie/27205"
+    assert b.page_url(ResolveRequest(1399, "tv", 2, 3)) == "https://vidfast.vc/tv/1399/2/3"
+    # The .vfm/.vfs protection blobs are not media; only playlists are accepted.
+    assert b.accepts("https://moon.goldenkite.top/vd/tok/master.m3u8?s=1")
+    assert not b.accepts("https://vidfast.vc/_protection/v3/a/b/manifest.vfm")
+    assert not b.accepts("https://vidfast.vc/_protection/v3/a/b/section-1.vfs")
+    assert b.portable is True
+
+
+def test_registry_includes_vidfast_before_vidlink():
+    ids = [b.id for b in BACKENDS]
+    assert "vidfast" in ids
+    assert ids.index("vidfast") < ids.index("vidlink"), (
+        "vidfast carries a wider catalogue than vidlink, so it is tried first"
+    )
+
+
 def test_browser_backend_returns_verified_stream(monkeypatch):
     captured = {}
 
@@ -379,8 +400,9 @@ def test_registry_includes_browser_backend_last():
     assert ids[:2] == ["vidrift", "vixsrc"], (
         "fast HTTP backends must come first"
     )
-    assert ids[2:] == ["cinesrc", "vidlink"], (
-        "browser-based resolution is slowest, so it must be the last resort"
+    assert ids[2:] == ["cinesrc", "vidfast", "vidlink"], (
+        "browser-based resolution is slowest, so it must come last (vidfast before vidlink: "
+        "wider catalogue)"
     )
 
 
