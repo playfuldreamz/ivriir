@@ -139,3 +139,22 @@
 - **Portability rule** (from the vixsrc and vidfast findings): every backend must pass a
   cross-IP fetch (`/v1/diag/fetch`) before its URLs may enter the cache. Currently portable:
   vidrift, cinesrc, vidlink. IP-bound: vixsrc (device-minted in-app), vidfast (excluded).
+
+## Status update (2026-12-03, third pass)
+
+- **Up next**: a finished episode shows a 10 s countdown card ("UP NEXT - S2 E4") and rolls on;
+  OK starts immediately, BACK stays, movies/finales return home. Season rollover handled.
+- **Continue Watching pruning**: MENU removes an entry; the row refreshes and storage is pruned.
+- **cinesrc episode URLs fixed**: `/embed/tv/{id}-{s}-{e}` (path segments 404). Series were
+  completely unresolvable through the only portable backend that carries them - this, not the
+  catalogue, was why TV coverage was zero.
+- **Warmer fixed**: it had degenerated to vidrift-only (vixsrc is now non-portable, and its
+  answers were being discarded). It now warms with the fast backends and spends a small budget of
+  portable browser resolutions, series first.
+- **Engine coverage 31.7% -> 48.8%** (13 -> 20 of 41 home-row titles; cinesrc 3 -> 10, seven of
+  them series). Verified end-to-end: a CI-minted cinesrc episode URL plays natively on the TV.
+
+Remaining gaps for coverage: very new movies (not yet on any backend) and TV shows that cinesrc
+does not carry (Rings of Power-style exclusives aside, the missing TV list is now short). Next
+lever is a device-side capture path for vidfast/vixsrc-style IP-bound backends, which would lift
+coverage without touching the cache.
