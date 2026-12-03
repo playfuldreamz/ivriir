@@ -176,3 +176,20 @@ through the quality menu). After: **3-minute soak with 0 underruns and 0 resolut
 
 Remaining playback work: a buffered-position indicator in the OSD, and per-device quality
 persistence (a user who picks 1080p should keep it for the next episode).
+
+## Status update (2026-12-03, fifth pass) - subtitles + coverage
+
+- **Subtitles fixed for the entire series catalogue.** `/v1/play` built
+  `/api/subtitles/tv/<id>/en`, which 404s for every episode; the TV shape needs
+  `<id>/<season>/<episode>`. Movies were unaffected, so the app kept showing "subs: on" with
+  nothing rendered. The endpoint is TMDB-keyed, so it is a *general* subtitle source (it covers
+  titles vidrift does not stream) - no API key, and es/fr/de work too. Verified by pixel-diffing a
+  paused frame with subtitles off vs on: the only changed pixels were one centred line at the
+  bottom of the frame.
+- **Coverage 48.8% -> 65.9%** (20 -> 27 of 41 home-row titles; cinesrc 10 -> 20). That is purely
+  the warm budget: cinesrc series resolve in ~4 s now (was ~34 s of dead waiting after the URL
+  bug), so warming spends 24 browser resolutions per run instead of 8.
+- Multi-source redundancy improved 2 -> 5 titles (still thin: play-time failover mostly falls
+  back to the device-minted vixsrc stream).
+- Remaining gaps are **all movies (13)**: brand-new releases no backend carries yet. TV is
+  effectively covered (one reality-show title).
