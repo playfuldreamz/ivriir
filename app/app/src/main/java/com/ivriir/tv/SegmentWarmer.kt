@@ -22,6 +22,53 @@ object SegmentWarmer {
     const val TARGET_AHEAD = 20
 
     /**
+     * Continuously keep [ahead] segments warm in front of the playhead.
+     *
+     * A single batch is not enough: Cloudflare caches per OBJECT, so segment #21 onward is cold
+     * again and a 20-segment head start only delays the stall (and a seek lands in cold territory
+     * entirely). This loop follows the playhead, re-anchors after a seek, and refills from the
+     * origin at ~1.9 Mbps in the background while the player consumes the warm ones at 5.7 Mbps.
+     */
+    fun warmLoop(
+        variantUrl: String,
+        referer: String?,
+        ahead: Int = 45,
+        positionMs: () -> Long,
+        shouldStop: () -> Boolean,
+        onProgress: (String) -> Unit,
+    ) {
+        val segments = try { segmentUrls(variantUrl, referer) } catch (_: Exception) { return }
+        if (segments.isEmpty()) return
+        val segMs = 4_000L
+        var cursor = (positionMs() / segMs).toInt().coerceAtLeast(0)
+        var consecutiveFailures = 0
+        while (!shouldStop()) {
+            val target = (positionMs() / segMs).toInt()
+            // Seek detection: the playhead jumped away from where we were warming.
+            if (target > cursor + 5 || target < cursor - 5) cursor = target.coerceAtLeast(0)
+            if (cursor >= segments.size) return
+            if (cursor >= target + ahead) {
+                Thread.sleep(500)
+                continue
+            }
+            val ok = fetch(segments[cursor], referer)
+            if (ok) {
+                consecutiveFailures = 0
+                cursor++
+                onProgress("${cursor - target}/${ahead}")
+            } else {
+                consecutiveFailures++
+                // Back off rather than hammering a failing origin; give up after 5 in a row.
+                if (consecutiveFailures >= 5) {
+                    android.util.Log.w(TAG, "warm loop: giving up after 5 failures")
+                    return
+                }
+                Thread.sleep(1_000)
+            }
+        }
+    }
+
+    /**
      * Fetch the first [count] segments of [variantUrl] sequentially.
      *
      * Sequential on purpose: parallel pulls would compete with the playing stream for the same

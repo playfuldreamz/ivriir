@@ -1130,6 +1130,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // for as long as the player is composed.
     val view = LocalView.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     DisposableEffect(Unit) {
         view.keepScreenOn = true
         onDispose { view.keepScreenOn = false }
@@ -1170,6 +1171,12 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     }
     var attempt by remember { mutableStateOf(0) }
     var fallbackToWeb by remember { mutableStateOf(attempts.isEmpty()) }
+    // Device-minted fallback (see onError): 0 = not tried, 1 = tried.
+    var deviceTry by remember { mutableStateOf(0) }
+    var extraCandidate by remember { mutableStateOf<EngineApi.Candidate?>(null) }
+    val allAttempts = remember(attempts, extraCandidate) {
+        attempts + listOfNotNull(extraCandidate?.let { Triple(it.url, it.referer ?: "https://vixsrc.to/", it.mimeType) })
+    }
     var status by remember {
         mutableStateOf(if (attempts.isEmpty()) "not cached yet - queued - fallback player" else "buffering...")
     }
@@ -1227,8 +1234,8 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
 
         // The player fills the rest of the screen; the up-next card sits on top of it.
         Box(Modifier.weight(1f).fillMaxWidth()) {
-        if (!fallbackToWeb && attempt < attempts.size) {
-            val (url, ref, mime) = attempts[attempt]
+        if (!fallbackToWeb && attempt < allAttempts.size) {
+            val (url, ref, mime) = allAttempts[attempt]
             NativePlayer(
                 hlsUrl = url,
                 referer = ref,
@@ -1247,9 +1254,34 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 },
                 onError = { msg ->
                     // Move to the next backend natively; only give up when none are left.
-                    if (attempt + 1 < attempts.size) {
+                    if (attempt + 1 < allAttempts.size) {
                         attempt += 1
                         status = "source failed - trying next backend..."
+                    } else if (deviceTry == 0) {
+                        // Last native resort: mint a vixsrc stream from THIS device. Cached
+                        // streams go stale (measured: a cached vidrift URL 403s now) and a
+                        // WebView fallback shows the site's player at whatever quality it feels
+                        // like - which is not our player at all.
+                        deviceTry = 1
+                        status = "cached source failed - resolving on this device..."
+                        scope.launch {
+                            val direct = withContext(Dispatchers.IO) {
+                                VixsrcDirect.resolve(
+                                    request.tmdbId, request.type, request.season, request.episode,
+                                )
+                            }
+                            if (direct != null) {
+                                extraCandidate = EngineApi.Candidate(
+                                    "vixsrc-direct", direct.url, direct.referer,
+                                    "application/x-mpegURL",
+                                )
+                                attempt += 1
+                                status = "device source found - retrying natively..."
+                            } else {
+                                status = "native failed ($msg) - fallback player"
+                                fallbackToWeb = true
+                            }
+                        }
                     } else {
                         status = "native failed ($msg) - fallback player"
                         fallbackToWeb = true
@@ -1463,7 +1495,11 @@ private fun NativePlayer(
                 // let the ABR climb (see onPlaybackStateChanged). NOTE: not measurably faster on
                 // this CDN (measured 12.5 s -> 13 s), kept because it costs nothing and helps
                 // when the lowest rendition really is the cheaper first fetch.
-                .setForceLowestBitrate(savedQuality == null)
+                // Do NOT start on the lowest rendition: with Auto (720p ceiling) this made
+                // playback begin at 480p (measured rend=854x464) and ABR climbs slowly, which is
+                // exactly the "quality is wack" complaint. Start at the ceiling instead - the
+                // buffer and edge-warming handle the first segments, and ABR can still downshift.
+                .setForceLowestBitrate(false)
                 .build()
         }
     }
@@ -1492,6 +1528,25 @@ private fun NativePlayer(
     var lastQualityChangeMs by remember(attemptKey) { mutableStateOf(0L) }
     // Shown in the OSD while the edge cache is being warmed for a 1080p/4K promotion.
     var warming by remember(attemptKey) { mutableStateOf<String?>(null) }
+    // Variant playlist of the warmed rendition; when set, a background loop keeps the next ~45
+    // segments warm in front of the playhead (a single batch only covers the episode's head).
+    var warmVariant by remember(attemptKey) { mutableStateOf<String?>(null) }
+    // ExoPlayer state is main-thread only: the warmer runs on IO, so it reads these snapshots
+    // (updated by the 500 ms poll loop / the listener) instead of touching the player.
+    val warmPosMs = remember(attemptKey) { java.util.concurrent.atomic.AtomicLong(0) }
+    val warmEnded = remember(attemptKey) { java.util.concurrent.atomic.AtomicBoolean(false) }
+
+    LaunchedEffect(warmVariant) {
+        val variant = warmVariant ?: return@LaunchedEffect
+        withContext(Dispatchers.IO) {
+            SegmentWarmer.warmLoop(
+                variantUrl = variant,
+                referer = referer,
+                positionMs = { warmPosMs.get() },
+                shouldStop = { warmEnded.get() },
+            ) { progress -> warming = "1080p warm $progress" }
+        }
+    }
     // True once the first frame is up and the "start on the lightest rendition" constraint has
     // been released (declared outside the player so a failover attempt resets it).
     var releasedStart by remember(attemptKey) { mutableStateOf(false) }
@@ -1562,7 +1617,10 @@ private fun NativePlayer(
                     }
                 }
                 // STATE_ENDED = the episode reached its last frame (not a failure).
-                if (state == Player.STATE_ENDED) onEnded()
+                if (state == Player.STATE_ENDED) {
+                    warmEnded.set(true)
+                    onEnded()
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -1590,6 +1648,7 @@ private fun NativePlayer(
                         ) { n -> warming = "warming ${heightLabel(savedQuality!!)} $n/${SegmentWarmer.TARGET_AHEAD}" }
                     }
                     warming = null
+                    warmVariant = variant
                 }
             }
         }
@@ -1644,6 +1703,7 @@ private fun NativePlayer(
             val d = exoPlayer.duration
             duration = if (d == C.TIME_UNSET) 0 else d
             buffered = exoPlayer.bufferedPosition.coerceAtLeast(0)
+            warmPosMs.set(position)
             audioLang = currentAudioLanguage(exoPlayer)
             subsOn = currentSubtitlesOn(exoPlayer)
             onProgress(position, duration)
@@ -1756,18 +1816,18 @@ private fun NativePlayer(
                     EngineApi.renditionUrl(hlsUrl, referer, height!!)
                 }
                 if (variant != null) {
-                    warming = "warming ${heightLabel(height)} 0/${SegmentWarmer.TARGET_AHEAD}"
+                    // Warm a head start, then keep following the playhead while 1080p is active.
+                    warming = "warming ${heightLabel(height)}"
                     withContext(Dispatchers.IO) {
                         SegmentWarmer.warm(
                             variantUrl = variant,
                             referer = referer,
                             fromSegment = (position / 4_000L).toInt(),
                             shouldStop = { false },
-                        ) { n ->
-                            warming = "warming ${heightLabel(height)} $n/${SegmentWarmer.TARGET_AHEAD}"
-                        }
+                        ) { n -> warming = "warming ${heightLabel(height)} $n" }
                     }
                     warming = null
+                    warmVariant = variant
                 }
                 applyQuality(height, warmFirst = false)
             }
