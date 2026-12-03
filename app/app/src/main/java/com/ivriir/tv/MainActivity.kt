@@ -1306,6 +1306,8 @@ private fun NativePlayer(
     attemptKey: Int,
 ) {
     val context = LocalContext.current
+    // Read once per player instance; changes go through applyQuality().
+    val savedQuality = remember(attemptKey) { PlayerPrefs.quality(context) }
     val exoPlayer = remember(attemptKey) {
         ExoPlayer.Builder(context)
             // Buffer generously. Measured on this Fire TV: the cinesrc CDN serves 8 s fMP4
@@ -1342,19 +1344,27 @@ private fun NativePlayer(
                 // link sits at that edge, so the adaptive selector flipped between 1080p and
                 // 720p every ~15 s (audible underruns, visible hitches). Excluding the heaviest
                 // rendition makes Auto smooth by default; the quality menu still offers 1080p.
+                // A quality the user pinned last time wins over the Auto default, so a device
+                // that needed 720p keeps 720p for the next episode.
                 .setMaxVideoSize(1920, 1080)
-                .setMaxVideoBitrate(AUTO_MAX_BITRATE)
+                .setMaxVideoBitrate(savedQuality?.let { Int.MAX_VALUE } ?: AUTO_MAX_BITRATE)
                 // Start on the lightest rendition so the first segment downloads quickly, then
                 // let the ABR climb (see onPlaybackStateChanged). NOTE: not measurably faster on
                 // this CDN (measured 12.5 s -> 13 s), kept because it costs nothing and helps
                 // when the lowest rendition really is the cheaper first fetch.
-                .setForceLowestBitrate(true)
+                .setForceLowestBitrate(savedQuality == null)
+                .apply {
+                    if (savedQuality != null) setMaxVideoSize(savedQuality * 16 / 9, savedQuality)
+                }
                 .build()
         }
     }
     var isPlaying by remember { mutableStateOf(true) }
     var position by remember { mutableStateOf(0L) }
     var duration by remember { mutableStateOf(0L) }
+    // How far ahead the buffer has downloaded: the difference between "paused" and "about to
+    // stall", and the fastest way for a user to see the link keeping up.
+    var buffered by remember { mutableStateOf(0L) }
     var audioLang by remember { mutableStateOf("?") }
     var subsOn by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
@@ -1367,7 +1377,7 @@ private fun NativePlayer(
     var controlsActive by remember { mutableStateOf(false) }
     var controlIndex by remember { mutableStateOf(0) }   // 0 = Subtitles, 1 = Quality
     var menuIndex by remember { mutableStateOf(0) }
-    var currentQuality by remember { mutableStateOf<Int?>(null) }
+    var currentQuality by remember(attemptKey) { mutableStateOf(savedQuality) }
     // True once the first frame is up and the "start on the lightest rendition" constraint has
     // been released (declared outside the player so a failover attempt resets it).
     var releasedStart by remember(attemptKey) { mutableStateOf(false) }
@@ -1435,6 +1445,7 @@ private fun NativePlayer(
             position = exoPlayer.currentPosition.coerceAtLeast(0)
             val d = exoPlayer.duration
             duration = if (d == C.TIME_UNSET) 0 else d
+            buffered = exoPlayer.bufferedPosition.coerceAtLeast(0)
             audioLang = currentAudioLanguage(exoPlayer)
             subsOn = currentSubtitlesOn(exoPlayer)
             onProgress(position, duration)
@@ -1465,16 +1476,23 @@ private fun NativePlayer(
     }
 
     fun openQualityMenu() {
-        val heights = sortedSetOf<Int>()
+        // A fixed ladder, not `currentTracks` heights: the Auto bitrate cap filters the heaviest
+        // rendition out of the track list, so reading heights from it made 1080p/4K disappear
+        // from the menu entirely. Heights actually present are merged in, and a chosen height
+        // means "this resolution or better" for the adaptive selector.
+        val present = sortedSetOf<Int>()
         for (group in exoPlayer.currentTracks.groups) {
             if (group.type != C.TRACK_TYPE_VIDEO) continue
             for (i in 0 until group.length) {
                 val f = group.getTrackFormat(i)
-                if (f.height > 0) heights.add(f.height)
+                if (f.height > 0) present.add(f.height)
             }
         }
+        val ladder = sortedSetOf<Int>()
+        ladder.addAll(listOf(2160, 1440, 1080, 720, 480))
+        ladder.addAll(present)
         val auto = QualityChoice(null, "Auto (adaptive, 1080p cap)", currentQuality == null)
-        qualityChoices = listOf(auto) + heights.sortedDescending().map {
+        qualityChoices = listOf(auto) + ladder.sortedDescending().map {
             QualityChoice(it, heightLabel(it), currentQuality == it)
         }
         subtitleChoices = emptyList()
@@ -1519,19 +1537,14 @@ private fun NativePlayer(
         if (height == null) {
             params.setMaxVideoSize(1920, 1080).setMaxVideoBitrate(AUTO_MAX_BITRATE)
         } else {
-            var bestBitrate = 0
-            for (group in exoPlayer.currentTracks.groups) {
-                if (group.type != C.TRACK_TYPE_VIDEO) continue
-                for (i in 0 until group.length) {
-                    val f = group.getTrackFormat(i)
-                    if (f.height == height && f.bitrate > bestBitrate) bestBitrate = f.bitrate
-                }
-            }
-            params.setMaxVideoSize(height * 16 / 9, height)
-            if (bestBitrate > 0) params.setMaxVideoBitrate(bestBitrate)
+            // "This resolution or lower": no bitrate ceiling, so the selector can still step
+            // down when the link dips instead of stalling on one fixed rendition.
+            params.setMaxVideoSize(height * 16 / 9, height).setMaxVideoBitrate(Int.MAX_VALUE)
         }
+        params.setForceLowestBitrate(false)
         exoPlayer.trackSelectionParameters = params.build()
         currentQuality = height
+        PlayerPrefs.setQuality(context, height)
         closeMenus()
     }
 
@@ -1679,10 +1692,18 @@ private fun NativePlayer(
                             .height(6.dp)
                             .background(Color(0xFF33333F)),
                     ) {
-                        val frac = if (duration > 0) (position.toFloat() / duration) else 0f
+                        val played = if (duration > 0) (position.toFloat() / duration) else 0f
+                        val ahead = if (duration > 0) (buffered.toFloat() / duration) else 0f
+                        // Buffered-but-not-played shows dim, so a starving buffer is visible.
                         Box(
                             Modifier
-                                .fillMaxWidth(frac.coerceIn(0f, 1f))
+                                .fillMaxWidth(ahead.coerceIn(0f, 1f))
+                                .height(6.dp)
+                                .background(Color(0xFF2F5A3C)),
+                        )
+                        Box(
+                            Modifier
+                                .fillMaxWidth(played.coerceIn(0f, 1f))
                                 .height(6.dp)
                                 .background(Color(0xFF7BD88F)),
                         )
