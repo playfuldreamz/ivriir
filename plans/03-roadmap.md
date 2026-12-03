@@ -7,8 +7,8 @@
 
 ## Phase 0 — Foundations (week 0–1)
 
-- [ ] Confirm app name (working title: VeriStream) and package id.
-- [ ] `git init` this root; commit plan docs.
+- [x] Confirm app name: **Ivriir** (package `com.ivriir.tv`). `.com` free per RDAP 404; registration deferred by user.
+- [x] `git init` this root; commit plan docs. Public repo: https://github.com/playfuldreamz/ivriir
 - [ ] **Registry v0:** hand-curate 10–15 providers from FMHY superstar tier (7Movies-class, P-Stream forks) into `registry/providers/*.json`.
 - [ ] Verify TMDB API key & metadata mapping for the curated set.
 
@@ -25,7 +25,7 @@
   (search finds canary by TMDB id, detail resolves). movy/shuttletv are client-rendered (L0 only).
 - [ ] L1/L2 for the remaining providers (needs per-site API discovery, or Browser Rendering
   for the browser-gated vidrift family — `7movies`' `playback-token` 403s to Workers).
-- [ ] Scoring + state machine (green/yellow/red) + `GET /v1/registry`.
+- [x] Scoring + state machine (green/yellow/red, best-of provider/backend) + `GET /v1/registry`.
 - [ ] Ops alerting to Discord/Telegram on state changes.
 - [ ] Health dashboard page (simple web view of statuses).
 
@@ -35,11 +35,11 @@
 
 ## Phase 2 — Client MVP (week 3–6)
 
-- [ ] Android TV app: Compose for TV + Media3.
-- [ ] Screens: Home rows (TMDB trending), Search, Detail, Player.
-- [ ] Engine integration: search → ranked candidates → **auto-play #1**.
-- [ ] Silent fallback on playback failure.
-- [ ] Deploy to a real Shield TV + Fire TV Stick 4K.
+- [x] Android TV app: Compose for TV + Media3 (1.5.1; compileSdk 35).
+- [x] Screens: Home rows (TMDB trending + popular series), Search, Detail (with season/episode picker), Player.
+- [x] Engine integration: search → ranked candidates → **auto-play #1** (cache → device vixsrc → queue → WebView fallback).
+- [x] Silent fallback on playback failure (per-candidate native failover, then WebView).
+- [x] Deploy to a real Fire TV Stick 4K Max (AFTMM, Fire OS 7.1.2).
 
 **Acceptance:** from fresh install, with zero configuration, a non-technical user can search a current movie and be watching in under 30 seconds; no source list ever shown.
 
@@ -49,7 +49,7 @@
 
 - [ ] Domain failover (mirror probe + auto-promotion).
 - [ ] Continue Watching + resume playback (local persistence).
-- [ ] Subtitle handling (external subs from providers).
+- [x] Subtitle handling (external subs from providers, English preferred, attached to Media3).
 - [ ] Stremio-addon adapter (unlock that ecosystem as providers).
 - [ ] In-app self-update (GitHub Releases).
 
@@ -87,3 +87,35 @@
 3. Curate registry v0 (10–15 providers).
 4. Stand up engine repo skeleton and first probe.
 5. Wire TMDB key.
+
+---
+
+## Status snapshot (2026-12-03) — what actually shipped since this roadmap was written
+
+**Done beyond the checklist above**
+
+- **Backends are the health axis, not sites.** Four backends implemented and health-tracked:
+  `vidrift` (fast, primary), `vixsrc` (fast, coverage), `cinesrc` (headless Chrome, wide
+  catalogue), `vidlink` (headless Chrome, narrow). Coverage sweep: **13/14 = 92%** of home-row
+  titles, 11 titles with ≥2 sources.
+- **The Worker cannot resolve by itself** (vidrift gates on TLS fingerprint), so resolution runs
+  on a free GitHub Actions runner (curl_cffi + puppeteer-core) that drains a request queue and
+  ingests into D1. The Worker's cron dispatches the workflow through the GitHub API because
+  GitHub's own `schedule` never fired (0 events in 14 h).
+- **Episode granularity.** Cached streams are keyed per episode; the app has a D-pad
+  season/episode picker fed by TMDB and verified on-device (GoT S2E3 plays natively).
+- **Stream portability.** vixsrc tokens are bound to the resolver's IP, so cached vixsrc URLs
+  403 on every device. The engine only serves `portable = 1` rows, and the app mints its own
+  vixsrc token from the TV (`VixsrcDirect`) - verified native playback.
+- **Native playback** in Media3 with per-stream Referer, explicit HLS mime type, 1080p cap
+  (Fire TV drops 4K H.264), English audio/subtitles preference, play-time failover across
+  cached backends, then a WebView player as the last resort.
+
+**Still open**
+
+- Continue Watching / resume (local persistence).
+- Quality + subtitle menus (currently automatic: English preferred, 1080p cap).
+- Coverage endpoint (`/v1/coverage`) so sweeps are not a manual script.
+- Backend #5: vidfast (custom `.vfm` manifest - needs a playability check).
+- Domain failover, alerts, dashboard, Stremio adapter, self-update (Phase 3+).
+- Register `ivriir.com` (user decision, deferred).
