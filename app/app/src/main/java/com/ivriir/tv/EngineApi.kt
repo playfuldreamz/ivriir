@@ -131,6 +131,49 @@ object EngineApi {
         return out
     }
 
+/**
+     * The renditions a stream actually offers, parsed from its HLS master playlist.
+     *
+     * Why: the quality menu used to show a fixed ladder including 4K, even when the source
+     * topped out at 1080p - so picking "4K" silently played 1080p. Parsing the master is the
+     * only honest answer, and it also tells us the codec per rendition (4K here is AVC, 16 Mbps).
+     */
+    data class Rendition(val width: Int, val height: Int, val bitrateKbps: Int, val codecs: String)
+
+    fun renditions(masterUrl: String, referer: String?): List<Rendition> {
+        val body = try {
+            val req = Request.Builder()
+                .url(masterUrl)
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) " +
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                .apply { if (!referer.isNullOrEmpty()) header("Referer", referer) }
+                .build()
+            http.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return emptyList()
+                res.body?.string() ?: ""
+            }
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        if (!body.contains("#EXT-X-STREAM-INF")) return emptyList()
+        val out = ArrayList<Rendition>()
+        for (line in body.lineSequence()) {
+            if (!line.startsWith("#EXT-X-STREAM-INF")) continue
+            val res = Regex("RESOLUTION=(\\d+)x(\\d+)").find(line) ?: continue
+            val bandwidth = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            val codecs = Regex("CODECS=\"([^\"]+)\"").find(line)?.groupValues?.get(1) ?: ""
+            out.add(
+                Rendition(
+                    width = res.groupValues[1].toInt(),
+                    height = res.groupValues[2].toInt(),
+                    bitrateKbps = (bandwidth / 1000).toInt(),
+                    codecs = codecs,
+                ),
+            )
+        }
+        return out.distinctBy { it.height to it.codecs }.sortedByDescending { it.height }
+    }
+
     /** Full-text search across the engine's provider set. */
     fun search(query: String): List<Item> {
         val json = getJson("/v1/search?q=" + java.net.URLEncoder.encode(query, "UTF-8"))

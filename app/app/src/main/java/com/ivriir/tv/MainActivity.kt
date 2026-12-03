@@ -107,9 +107,15 @@ class MainActivity : ComponentActivity() {
         // --ei startAt <ms>: start this far in. Lets QA reach the end of an episode (and thus
         // exercise "up next") without pressing right-arrow for twenty minutes.
         val qaStartMs = intent?.getIntExtra("startAt", 0) ?: 0
+        // --es hls <url> [--es ref <referer>]: play any HLS stream, for hardware soak tests
+        // (e.g. does this box really decode 2160p AVC without dropping frames?).
+        val qaHls = intent?.getStringExtra("hls")
+        val qaRef = intent?.getStringExtra("ref")
+        // Once per process: what this box can really decode (4K is codec-dependent here).
+        DeviceCapabilities.log()
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                App(qaTmdb, qaType, qaSeason, qaEpisode, qaStartMs)
+                App(qaTmdb, qaType, qaSeason, qaEpisode, qaStartMs, qaHls, qaRef)
             }
         }
     }
@@ -179,6 +185,8 @@ private fun App(
     qaSeason: Int = 1,
     qaEpisode: Int = 1,
     qaStartMs: Int = 0,
+    qaHls: String? = null,
+    qaRef: String? = null,
 ) {
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
     val search = remember { SearchState() }
@@ -186,6 +194,31 @@ private fun App(
         screen = when (screen) {
             is Screen.Player -> Screen.Home
             else -> Screen.Home
+        }
+    }
+
+    LaunchedEffect(qaHls) {
+        if (!qaHls.isNullOrEmpty()) {
+            screen = Screen.Player(
+                PlayRequest(
+                    tmdbId = 0,
+                    type = "movie",
+                    title = "qa stream",
+                    baseTitle = "qa stream",
+                    season = 0,
+                    episode = 0,
+                    poster = null,
+                    backdrop = null,
+                    embedUrl = qaHls,
+                    watchUrl = null,
+                    hlsUrl = qaHls,
+                    hlsReferer = qaRef,
+                    hlsMimeType = "application/x-mpegURL",
+                    candidates = listOf(EngineApi.Candidate("qa", qaHls, qaRef, "application/x-mpegURL")),
+                    subtitles = emptyList(),
+                    provider = "qa",
+                ),
+            )
         }
     }
 
@@ -1315,6 +1348,8 @@ private fun NativePlayer(
     attemptKey: Int,
 ) {
     val context = LocalContext.current
+    // Used to fetch/parse the master playlist when the quality menu opens.
+    val scope = rememberCoroutineScope()
     // Read once per player instance; changes go through applyQuality().
     val savedQuality = remember(attemptKey) { PlayerPrefs.quality(context) }
     // 2160p-class playback needs different buffer/decoder treatment than 720p.
@@ -1360,7 +1395,7 @@ private fun NativePlayer(
                         8_000,
                     )
                     // Byte ceiling sized to hold that buffer at the chosen bitrate.
-                    .setTargetBufferBytes(if (wantsUhd) 192 * 1024 * 1024 else 64 * 1024 * 1024)
+                    .setTargetBufferBytes(if (wantsUhd) 96 * 1024 * 1024 else 64 * 1024 * 1024)
                     // At 4K the byte target is the binding constraint, so let it win.
                     .setPrioritizeTimeOverSizeThresholds(!wantsUhd)
                     .build(),
@@ -1379,10 +1414,13 @@ private fun NativePlayer(
                 .setPreferredTextLanguage("en")
                 // Prefer HEVC over H.264 when a source offers both: on this SoC (mt8695) HEVC is
                 // the hardware-efficient path and 4K H.264 is the one that drops frames.
+                // HEVC before H.264 only: this SoC has no hardware AV1 decoder, so listing AV1
+                // would risk a software decode. (Note: DefaultTrackSelector compares MIME
+                // preference BEFORE resolution, so this can prefer a lower-res HEVC track; the
+                // size bounds below still apply.)
                 .setPreferredVideoMimeTypes(
                     androidx.media3.common.MimeTypes.VIDEO_H265,
                     androidx.media3.common.MimeTypes.VIDEO_H264,
-                    androidx.media3.common.MimeTypes.VIDEO_AV1,
                 )
                 // Fire TV sticks choke on 4K H.264 (measured: "Dropping 410 frames" -> black
                 // screen). Cap the rendition at 1080p; a quality menu can raise it later.
@@ -1538,10 +1576,9 @@ private fun NativePlayer(
     }
 
     fun openQualityMenu() {
-        // A fixed ladder, not `currentTracks` heights: the Auto bitrate cap filters the heaviest
-        // rendition out of the track list, so reading heights from it made 1080p/4K disappear
-        // from the menu entirely. Heights actually present are merged in, and a chosen height
-        // means "this resolution or better" for the adaptive selector.
+        // Show what the STREAM actually has, parsed from its master playlist. A fixed ladder
+        // advertised 4K on sources that top out at 1080p, and selecting it silently played
+        // 1080p. Heights are still merged in from Tracks as a fallback.
         val present = sortedSetOf<Int>()
         for (group in exoPlayer.currentTracks.groups) {
             if (group.type != C.TRACK_TYPE_VIDEO) continue
@@ -1550,17 +1587,31 @@ private fun NativePlayer(
                 if (f.height > 0) present.add(f.height)
             }
         }
-        val ladder = sortedSetOf<Int>()
-        ladder.addAll(listOf(2160, 1440, 1080, 720, 480))
-        ladder.addAll(present)
         val auto = QualityChoice(null, "Auto (720p - smoothest on WiFi)", currentQuality == null)
-        qualityChoices = listOf(auto) + ladder.sortedDescending().map {
+        qualityChoices = listOf(auto) + present.sortedDescending().map {
             QualityChoice(it, heightLabel(it), currentQuality == it)
         }
         subtitleChoices = emptyList()
         menuIndex = 0
         menu = PlayerMenu.Quality
         bump()
+        // Replace the provisional list with the parsed one as soon as the master arrives.
+        scope.launch {
+            val parsed = withContext(Dispatchers.IO) {
+                EngineApi.renditions(hlsUrl, referer)
+            }
+            if (parsed.isNotEmpty()) {
+                qualityChoices = listOf(auto) + parsed.map { r ->
+                    val tag = when {
+                        r.codecs.contains("hvc1", true) || r.codecs.contains("hev1", true) -> " HEVC"
+                        r.codecs.contains("av01", true) -> " AV1"
+                        else -> ""
+                    }
+                    QualityChoice(r.height, "${heightLabel(r.height)}$tag (${r.bitrateKbps} kbps)",
+                        currentQuality == r.height)
+                }
+            }
+        }
     }
 
     fun openSubtitleMenu() {
@@ -1599,12 +1650,10 @@ private fun NativePlayer(
         if (height == null) {
             params.setMaxVideoSize(1920, 1080).setMaxVideoBitrate(AUTO_MAX_BITRATE)
         } else {
-            // Pin EXACTLY this rendition. Allowing "this or lower" let the adaptive selector
-            // oscillate 1080p<->720p (measured: 8 switches and 2 rebuffers in 60 s at a 1080p
-            // choice), and each switch costs a decoder re-init and buffer risk. A pinned
-            // rendition is predictable; the user steps down if their link cannot hold it.
+            // Ceiling only, NOT a min pin: pinning both disables downshift, so a 10 s WiFi
+            // dip becomes a stall instead of a temporary step down. The ABR hysteresis
+            // (20 s up / 40 s down at 0.6 bandwidth fraction) already damps oscillation.
             params.setMaxVideoSize(height * 16 / 9, height)
-                .setMinVideoSize((height * 16 / 9) * 3 / 4, height * 3 / 4)
                 .setMaxVideoBitrate(Int.MAX_VALUE)
         }
         params.setForceLowestBitrate(false)
