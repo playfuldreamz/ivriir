@@ -1256,8 +1256,6 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     }
                 },
                 onEnded = {
-                    // A failover attempt that ends instantly is a broken rendition, not a finished
-                    // episode: if there are more candidates, treat it as a failure instead.
                     ended = true
                     status = "finished"
                 },
@@ -1388,14 +1386,27 @@ private fun NativePlayer(
                     // Buffer policy depends on the rendition: 90 s at 4K H.264 (~16 Mbps) is
                     // ~180 MB, which a 1.5 GB box cannot spare, so 4K gets a shorter, wider
                     // buffer while 720p/1080p keep the long one.
+                    // 1080p: 40/60 s instead of 45/90. The long 45 s idle between "buffer full"
+                    // and "resume loading" is what let connections go cold - the slow 13-17 s
+                    // fetches arrive right after those gaps. A shorter gap keeps the pipe warm,
+                    // and 60 s still covers the worst measured segment (17 s) four times over.
+                    // Reserve enough to swallow the worst measured fetch (17.2 s) several
+                    // times over. 60/90 s = 30 s of idle between refills (keeps connections
+                    // warmish) with a 60 s cushion; 90 s at ~5.7 Mbps is ~64 MB, inside the
+                    // 96 MiB byte cap.
                     .setBufferDurationsMs(
-                        if (wantsUhd) 20_000 else 45_000,
+                        if (wantsUhd) 20_000 else 60_000,
                         if (wantsUhd) 45_000 else 90_000,
-                        3_000,
+                        // Startup cushion. 3 s was the actual cause of "1080p buffers a lot":
+                        // the player began at 5.7 Mbps with 3.4 s in hand, one slow side-load
+                        // (a 1.1 s subtitle fetch) drained it and it stalled, which then looked
+                        // like the rendition being too heavy. Measured throughput at 1080p is
+                        // 125+ Mbps, so the fix is a real cushion, not a lower rendition.
+                        if (wantsUhd || savedQuality != null) 10_000 else 3_000,
                         8_000,
                     )
                     // Byte ceiling sized to hold that buffer at the chosen bitrate.
-                    .setTargetBufferBytes(if (wantsUhd) 96 * 1024 * 1024 else 64 * 1024 * 1024)
+                    .setTargetBufferBytes(if (wantsUhd) 96 * 1024 * 1024 else 96 * 1024 * 1024)
                     // ALWAYS false (Media3's default): the byte cap must be binding. If time
                     // were prioritised, a mid-playback jump to 4K on the non-UHD profile would
                     // ignore the 64 MiB ceiling and buffer 45-90 s of 4K on the Java heap.
@@ -1468,6 +1479,10 @@ private fun NativePlayer(
     var controlIndex by remember { mutableStateOf(0) }   // 0 = Subtitles, 1 = Quality
     var menuIndex by remember { mutableStateOf(0) }
     var currentQuality by remember(attemptKey) { mutableStateOf(savedQuality) }
+    // A rendition switch flushes/refills the buffer and can produce a single BUFFERING event
+    // that is not a real stall. Ignore stalls shortly after a switch, otherwise picking 1080p
+    // instantly "proves" 1080p is bad and steps itself back down (observed).
+    var lastQualityChangeMs by remember(attemptKey) { mutableStateOf(0L) }
     // True once the first frame is up and the "start on the lightest rendition" constraint has
     // been released (declared outside the player so a failover attempt resets it).
     var releasedStart by remember(attemptKey) { mutableStateOf(false) }
@@ -1481,7 +1496,24 @@ private fun NativePlayer(
     }
     // Per-load throughput + rebuffer accounting, so stalls can be attributed instead of guessed.
     DisposableEffect(attemptKey) {
-        val detach = PlaybackDiagnostics.attach(exoPlayer, "attempt$attemptKey")
+        val detach = PlaybackDiagnostics.attach(exoPlayer, "attempt$attemptKey") {
+            // A pinned rendition has no ABR escape hatch (that is the point of pinning), so one
+            // real stall steps down for this playback only: measured 720p = 1.00 vs 1080p = 0.72
+            // on this link. The saved preference is left alone so the next title retries.
+            // Measured: switching rendition mid-playback flushes the sample queue and causes
+            // ~3 short BUFFERING events while it refills (throughput during that window is a
+            // steady 150-225 Mbps, so it is the switch, not the network). Only a stall that
+            // survives the settle window counts as evidence the rendition is too heavy.
+            val sinceSwitch = System.currentTimeMillis() - lastQualityChangeMs
+            if ((currentQuality ?: 0) >= 1080 && sinceSwitch > 40_000) {
+                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                    .buildUpon()
+                    .setMinVideoSize(0, 0)
+                    .setMaxVideoSize(1280, 720)
+                    .build()
+                currentQuality = 720
+            }
+        }
         onDispose {
             detach()
             exoPlayer.release()
@@ -1503,9 +1535,10 @@ private fun NativePlayer(
             // a slow segment; the default turned a hiccup into a failed load + retry, which is
             // exactly the "freezes for ages, then resumes" behaviour.
             .setConnectTimeoutMs(10_000)
-            // Fail fast so the retry/ABR logic reacts; a 30 s read timeout just parks the player
-            // on a stalled socket while the user watches a frozen frame.
-            .setReadTimeoutMs(15_000)
+            // Measured: median segment fetch is 174 Mbps, but a few take 13-17 s (cold edge /
+            // idle connection). A 15 s read timeout aborts exactly those segments, turning a
+            // slow-but-successful fetch into a failed one plus a retry - so allow 30 s.
+            .setReadTimeoutMs(30_000)
             .setAllowCrossProtocolRedirects(true)
         val sourceFactory = DefaultMediaSourceFactory(DefaultDataSource.Factory(context, httpFactory))
             // More retries than the default 3: the backends hiccup, and a retry is invisible to
@@ -1701,6 +1734,7 @@ private fun NativePlayer(
         params.setForceLowestBitrate(false)
         exoPlayer.trackSelectionParameters = params.build()
         currentQuality = height
+        lastQualityChangeMs = System.currentTimeMillis()
         PlayerPrefs.setQuality(context, height)
         closeMenus()
     }

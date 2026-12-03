@@ -26,7 +26,7 @@ import androidx.media3.exoplayer.source.MediaLoadData
 object PlaybackDiagnostics {
     private const val TAG = "IvriirDiag"
 
-    fun attach(player: ExoPlayer, label: String): () -> Unit {
+    fun attach(player: ExoPlayer, label: String, onStall: () -> Unit = {}): () -> Unit {
         val listener = object : AnalyticsListener {
             private var rebufferStartMs = 0L
             private var playingSinceMs = 0L
@@ -48,11 +48,14 @@ object PlaybackDiagnostics {
                 val buffer = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0)
                 val host = runCatching { android.net.Uri.parse(loadEventInfo.uri.toString()).host }
                     .getOrNull() ?: "?"
+                val vf = player.videoFormat
+                val rendition = if (vf == null) "?" else "${vf.width}x${vf.height}"
                 Log.i(
                     TAG,
                     "load#$loadCount host=$host type=${typeName(mediaLoadData.dataType)} " +
                         "bytes=$bytes ms=$ms mbps=${"%.2f".format(mbps)} " +
-                        "bufferMs=$buffer posMs=${player.currentPosition}",
+                        "bufferMs=$buffer posMs=${player.currentPosition} " +
+                        "rend=$rendition dropped=${player.videoDecoderCounters?.droppedBufferCount ?: -1}",
                 )
             }
 
@@ -81,10 +84,14 @@ object PlaybackDiagnostics {
                         if (playingSinceMs > 0 && rebufferStartMs == 0L) {
                             rebufferStartMs = now
                             rebufferCount++
+                            runCatching { onStall() }
+                            val vf2 = player.videoFormat
                             Log.w(
                                 TAG,
                                 "rebufferStart count=$rebufferCount posMs=${player.currentPosition} " +
-                                    "bufferMs=${(player.bufferedPosition - player.currentPosition).coerceAtLeast(0)}",
+                                    "bufferMs=${(player.bufferedPosition - player.currentPosition).coerceAtLeast(0)} " +
+                                    "rend=${vf2?.width}x${vf2?.height} " +
+                                    "dropped=${player.videoDecoderCounters?.droppedBufferCount ?: -1}",
                             )
                         }
                     }
@@ -94,6 +101,7 @@ object PlaybackDiagnostics {
                         Log.i(
                             TAG,
                             "ended label=$label loads=$loadCount bytes=$bytesTotal " +
+                                "dropped=${player.videoDecoderCounters?.droppedBufferCount ?: -1} " +
                                 "playedMs=$playedMs stallMs=$totalRebufferMs stallRatio=${"%.3f".format(ratio)}",
                         )
                     }
