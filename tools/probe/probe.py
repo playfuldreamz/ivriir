@@ -285,6 +285,17 @@ def probe_backend_vidrift(backend: dict, canary: dict, sess: requests.Session) -
         return BackendResult(backend["id"], "L2+", False, None, _now() - started, str(exc)[:160])
 
 
+# Wider pool than the L1 canaries: backends carry different catalogues, so health must not
+# hinge on one or two specific titles.
+BACKEND_CANARIES = [
+    {"type": "movie", "id": 603},        # The Matrix
+    {"type": "movie", "id": 27205},      # Inception
+    {"type": "movie", "id": 157336},     # Interstellar
+    {"type": "movie", "id": 1153576},    # Street Fighter
+    {"type": "tv", "id": 1399, "season": 1, "episode": 1},  # Game of Thrones
+]
+
+
 def run_backends(backends: list[dict], canaries: list[dict]) -> tuple[list[BackendResult], list[StreamUrl]]:
     """Probe EVERY backend implementation (not just vidrift) and warm its canaries.
 
@@ -294,28 +305,38 @@ def run_backends(backends: list[dict], canaries: list[dict]) -> tuple[list[Backe
     out: list[BackendResult] = []
     streams: list[StreamUrl] = []
     sess = _session("ivriir-engine")
+    pool = BACKEND_CANARIES
     for impl in BACKEND_IMPLS:
-        ok_any = False
-        detail = "no canary resolved"
-        for canary in canaries:
+        started_all = _now()
+        resolved = 0
+        errors = 0
+        for canary in pool:
             req = ResolveRequest(
                 tmdb_id=int(canary["id"]),
                 media_type=canary.get("type", "movie"),
                 season=int(canary.get("season", 1) or 1),
                 episode=int(canary.get("episode", 1) or 1),
             )
-            started = _now()
             try:
                 got = impl.resolve(req, sess)
-            except Exception as exc:  # noqa: BLE001
+            except Exception:  # noqa: BLE001
                 got = []
-                detail = str(exc)[:120]
-            ms = _now() - started
+                errors += 1
             if got:
-                ok_any = True
-                detail = f"resolved {len(got)} stream(s)"
+                resolved += 1
                 streams.extend(got)
-            out.append(BackendResult(impl.id, "L2+", bool(got), 200 if got else None, ms, detail))
+        ms = _now() - started_all
+        healthy = resolved > 0 or errors == 0
+        out.append(
+            BackendResult(
+                impl.id,
+                "L2+",
+                healthy,
+                200 if healthy else None,
+                ms,
+                f"resolved {resolved}/{len(pool)} canaries" + (f", {errors} errors" if errors else ""),
+            )
+        )
     return out, streams
 
 

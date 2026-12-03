@@ -284,7 +284,7 @@ class VidlinkBackend(BrowserBackend):
     media_host = "surge.flooderrr.store"
 
 
-def run_browser_resolve(page_url: str, timeout_ms: int = 50000) -> dict | None:
+def run_browser_resolve(page_url: str, timeout_ms: int = 30000) -> dict | None:
     """Run browser_resolve.js with node and return its JSON (None when unavailable)."""
     import json
     import os
