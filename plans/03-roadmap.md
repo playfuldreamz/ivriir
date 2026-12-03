@@ -193,3 +193,24 @@ persistence (a user who picks 1080p should keep it for the next episode).
   back to the device-minted vixsrc stream).
 - Remaining gaps are **all movies (13)**: brand-new releases no backend carries yet. TV is
   effectively covered (one reality-show title).
+
+## Status update (2026-12-03, sixth pass) - redundancy + player polish
+
+- **Failover is real now.** Warming records a second portable source for titles that only have
+  one, and it reads `GET /v1/coverage?detail=1` first so repeat runs skip titles that are already
+  redundant and spend the budget only where a backup is missing. Multi-source grew 5 -> 7 and
+  keeps climbing per run; coverage 68.3% at peak (67.5% as the TMDB row rotates).
+- **Quality is remembered per device** (720p chosen once stays chosen, verified across a restart)
+  and **the OSD shows buffered progress** (dim bar ahead of the playhead; verified by pixel
+  measurement: 423 px of buffer ahead of the play position).
+- **Regression fixed:** the Auto bitrate cap had filtered 1080p/4K out of the quality menu
+  (the menu was built from the filtered track list). It now uses a fixed ladder merged with what
+  the stream reports, and a chosen height means "this resolution or lower".
+
+Open items worth doing next:
+1. **Run cadence**: the cron is every 15 min and a run now takes ~6.5 min, so runs queue behind
+   each other. Moving the schedule to `*/30` (or letting the deadline cut deeper) would stop the
+   treadmill - the cache has a 12 h TTL, so 30-min refreshes are plenty.
+2. Coverage of *new releases* (13 movies): no portable backend carries them yet - this is the case
+   for device-side capture (vidfast) or another backend, not more warming.
+3. Landing page + install guide + signed release APK (the app is still `assembleDebug`).
