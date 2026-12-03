@@ -35,7 +35,7 @@ object SegmentWarmer {
         ahead: Int = 45,
         positionMs: () -> Long,
         shouldStop: () -> Boolean,
-        onProgress: (String) -> Unit,
+        onProgress: (Int) -> Unit,
     ) {
         val segments = try { segmentUrls(variantUrl, referer) } catch (_: Exception) { return }
         if (segments.isEmpty()) return
@@ -55,7 +55,7 @@ object SegmentWarmer {
             if (ok) {
                 consecutiveFailures = 0
                 cursor++
-                onProgress("${cursor - target}/${ahead}")
+                onProgress(cursor - target)
             } else {
                 consecutiveFailures++
                 // Back off rather than hammering a failing origin; give up after 5 in a row.

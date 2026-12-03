@@ -84,6 +84,7 @@ import androidx.tv.material3.CardDefaults
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import androidx.tv.material3.darkColorScheme
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -1537,6 +1538,11 @@ private fun NativePlayer(
     // (updated by the 500 ms poll loop / the listener) instead of touching the player.
     val warmPosMs = remember(attemptKey) { java.util.concurrent.atomic.AtomicLong(0) }
     val warmEnded = remember(attemptKey) { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val warmAhead = remember(attemptKey) { java.util.concurrent.atomic.AtomicInteger(0) }
+    // Segments of the target rendition that must be warm AHEAD of the playhead before switching.
+    // Promoting after the first 20-segment batch while the warmer was still behind caused 11
+    // rebuffers on a cold title (measured), so the switch waits for real lead.
+    val promoteAt = 12
 
     LaunchedEffect(warmVariant) {
         val variant = warmVariant ?: return@LaunchedEffect
@@ -1546,7 +1552,10 @@ private fun NativePlayer(
                 referer = referer,
                 positionMs = { warmPosMs.get() },
                 shouldStop = { warmEnded.get() },
-            ) { progress -> warming = "1080p warm $progress" }
+            ) { aheadNow ->
+                warmAhead.set(aheadNow)
+                warming = "warm ${if (aheadNow < promoteAt) "$aheadNow/$promoteAt" else "ready"}"
+            }
         }
     }
     // True once the first frame is up and the "start on the lightest rendition" constraint has
@@ -1678,7 +1687,9 @@ private fun NativePlayer(
                             .setMaxVideoBitrate(AUTO_MAX_BITRATE)
                             .build()
                         currentQuality = null
-                        PlayerPrefs.setQuality(context, null)
+                        // NOTE: do NOT persist - the preference is the user's, the clamp is
+                        // about this stream. Persisting it downgraded every later title
+                        // (measured: a 1080p preference became a permanent 480p cap).
                     }
                     savedQuality > streamMax -> {
                         val nearest = streamMax
@@ -1687,7 +1698,7 @@ private fun NativePlayer(
                             .setMaxVideoSize(nearest * 16 / 9, nearest)
                             .build()
                         currentQuality = nearest
-                        PlayerPrefs.setQuality(context, nearest)
+                        // Same: per-playback clamp only, the saved preference stays intact.
                     }
                 }
             }
@@ -1818,18 +1829,16 @@ private fun NativePlayer(
                     EngineApi.renditionUrl(hlsUrl, referer, height!!)
                 }
                 if (variant != null) {
-                    // Warm a head start, then keep following the playhead while 1080p is active.
                     warming = "warming ${heightLabel(height)}"
-                    withContext(Dispatchers.IO) {
-                        SegmentWarmer.warm(
-                            variantUrl = variant,
-                            referer = referer,
-                            fromSegment = (position / 4_000L).toInt(),
-                            shouldStop = { false },
-                        ) { n -> warming = "warming ${heightLabel(height)} $n" }
+                    warmVariant = variant            // starts the continuous loop
+                    // Wait for real lead before switching, otherwise the switch lands on cold
+                    // segments and stalls (measured: 11 rebuffers).
+                    var waited = 0
+                    while (warmAhead.get() < promoteAt && waited < 90_000) {
+                        kotlinx.coroutines.delay(500)
+                        waited += 500
                     }
                     warming = null
-                    warmVariant = variant
                 }
                 applyQuality(height, warmFirst = false)
             }
