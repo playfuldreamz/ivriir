@@ -103,6 +103,33 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * Everything the player needs for one playback, including the identity used for Continue
+ * Watching. One object instead of a nine-argument lambda keeps the screen wiring readable.
+ */
+private data class PlayRequest(
+    val tmdbId: Int,
+    val type: String,
+    /** Display title ("Game of Thrones  S2 E3" for series). */
+    val title: String,
+    /** Clean title without the episode suffix, for Continue Watching. */
+    val baseTitle: String,
+    val season: Int,
+    val episode: Int,
+    val poster: String?,
+    val backdrop: String?,
+    val embedUrl: String,
+    val watchUrl: String?,
+    val hlsUrl: String?,
+    val hlsReferer: String?,
+    val hlsMimeType: String?,
+    val candidates: List<EngineApi.Candidate>,
+    val subtitles: List<EngineApi.Subtitle>,
+    val provider: String,
+    /** Resume point; 0 = start from the beginning. */
+    val startPositionMs: Long = 0L,
+)
+
 private sealed interface Screen {
     data object Home : Screen
     data object Search : Screen
@@ -110,18 +137,12 @@ private sealed interface Screen {
         val item: EngineApi.RowItem,
         val initialSeason: Int = 1,
         val initialEpisode: Int = 1,
+        /** Resume point handed straight to the player (Continue Watching). */
+        val initialPositionMs: Long = 0L,
+        /** Start playing as soon as the stream resolves (Continue Watching skips the picker). */
+        val autoStart: Boolean = false,
     ) : Screen
-    data class Player(
-        val title: String,
-        val embedUrl: String,
-        val watchUrl: String?,
-        val hlsUrl: String?,
-        val hlsReferer: String?,
-        val hlsMimeType: String?,
-        val candidates: List<EngineApi.Candidate>,
-        val subtitles: List<EngineApi.Subtitle>,
-        val provider: String,
-    ) : Screen
+    data class Player(val request: PlayRequest) : Screen
 }
 
 /** Search state kept at App level so leaving the player does not wipe the query/results. */
@@ -172,15 +193,24 @@ private fun App(qaTmdb: Int = 0, qaType: String = "movie", qaSeason: Int = 1, qa
                     val best = pb.options.firstOrNull { it.playable } ?: pb.options.firstOrNull()
                     if (best != null) {
                         screen = Screen.Player(
-                            title = "tmdb:$qaTmdb",
-                            embedUrl = best.embedUrl,
-                            watchUrl = pb.watchUrl,
-                            hlsUrl = pb.hlsUrl ?: best.hlsUrl,
-                            hlsReferer = pb.hlsReferer,
-                            hlsMimeType = pb.hlsMimeType,
-                            candidates = pb.candidates,
-                            subtitles = pb.subtitles,
-                            provider = best.provider,
+                            PlayRequest(
+                                tmdbId = qaTmdb,
+                                type = qaType,
+                                title = "tmdb:$qaTmdb",
+                                baseTitle = "tmdb:$qaTmdb",
+                                season = qaSeason,
+                                episode = qaEpisode,
+                                poster = null,
+                                backdrop = null,
+                                embedUrl = best.embedUrl,
+                                watchUrl = pb.watchUrl,
+                                hlsUrl = pb.hlsUrl ?: best.hlsUrl,
+                                hlsReferer = pb.hlsReferer,
+                                hlsMimeType = pb.hlsMimeType,
+                                candidates = pb.candidates,
+                                subtitles = pb.subtitles,
+                                provider = best.provider,
+                            ),
                         )
                     }
                 } catch (_: Exception) {
@@ -194,23 +224,41 @@ private fun App(qaTmdb: Int = 0, qaType: String = "movie", qaSeason: Int = 1, qa
         Screen.Home -> HomeScreen(
             onOpen = { screen = Screen.Detail(it) },
             onSearch = { screen = Screen.Search },
+            onResume = { entry ->
+                // Jump straight back into the episode: the picker is preselected and the player
+                // seeks to the saved position, so "continue" is one button press.
+                screen = Screen.Detail(
+                    item = EngineApi.RowItem(
+                        tmdbId = entry.tmdbId,
+                        title = entry.title,
+                        year = null,
+                        type = entry.type,
+                        rating = null,
+                        poster = entry.poster,
+                        backdrop = entry.backdrop,
+                        description = null,
+                    ),
+                    initialSeason = entry.season.coerceAtLeast(1),
+                    initialEpisode = entry.episode.coerceAtLeast(1),
+                    initialPositionMs = entry.positionMs,
+                    autoStart = true,
+                )
+            },
         )
         Screen.Search -> SearchScreen(
             state = search,
-            onPlay = { title, embed, watch, hls, referer, mime, cands, subs, provider ->
-                screen = Screen.Player(title, embed, watch, hls, referer, mime, cands, subs, provider)
-            },
+            onPlay = { request -> screen = Screen.Player(request) },
             onOpenDetail = { screen = Screen.Detail(it) },
         )
         is Screen.Detail -> DetailScreen(
             item = s.item,
             initialSeason = s.initialSeason,
             initialEpisode = s.initialEpisode,
-            onPlay = { title, embed, watch, hls, referer, mime, cands, subs, provider ->
-                screen = Screen.Player(title, embed, watch, hls, referer, mime, cands, subs, provider)
-            },
+            initialPositionMs = s.initialPositionMs,
+            autoStart = s.autoStart,
+            onPlay = { request -> screen = Screen.Player(request) },
         )
-        is Screen.Player -> PlayerScreen(s.title, s.embedUrl, s.watchUrl, s.hlsUrl, s.hlsReferer, s.hlsMimeType, s.candidates, s.subtitles, s.provider) {
+        is Screen.Player -> PlayerScreen(s.request) {
             screen = Screen.Home
         }
     }
@@ -219,13 +267,22 @@ private fun App(qaTmdb: Int = 0, qaType: String = "movie", qaSeason: Int = 1, qa
 // ---------------------------------------------------------------- home
 
 @Composable
-private fun HomeScreen(onOpen: (EngineApi.RowItem) -> Unit, onSearch: () -> Unit) {
+private fun HomeScreen(
+    onOpen: (EngineApi.RowItem) -> Unit,
+    onSearch: () -> Unit,
+    onResume: (ContinueWatching.Entry) -> Unit,
+) {
+    val context = LocalContext.current
     var rows by remember { mutableStateOf<List<EngineApi.Row>>(emptyList()) }
+    var resume by remember { mutableStateOf<List<ContinueWatching.Entry>>(emptyList()) }
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     val firstCard = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
+        // Reloaded every time Home is composed, so a position saved by the player shows up as
+        // soon as the user backs out.
+        resume = withContext(Dispatchers.IO) { ContinueWatching.list(context) }
         try {
             rows = withContext(Dispatchers.IO) { EngineApi.rows() }
         } catch (e: Exception) {
@@ -235,7 +292,8 @@ private fun HomeScreen(onOpen: (EngineApi.RowItem) -> Unit, onSearch: () -> Unit
         }
     }
 
-    LaunchedEffect(rows) {
+    LaunchedEffect(rows, resume) {
+        // Continue Watching owns the first focus when it has entries: the most likely action.
         if (rows.isNotEmpty()) {
             kotlinx.coroutines.delay(120)
             runCatching { firstCard.requestFocus() }
@@ -263,6 +321,28 @@ private fun HomeScreen(onOpen: (EngineApi.RowItem) -> Unit, onSearch: () -> Unit
             Spacer(Modifier.height(8.dp))
         }
 
+        if (resume.isNotEmpty()) {
+            Text(
+                "Continue watching",
+                color = Color(0xFFB9B9CC),
+                fontSize = 19.sp,
+                modifier = Modifier.padding(horizontal = 48.dp, vertical = 6.dp),
+            )
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                contentPadding = PaddingValues(horizontal = 48.dp),
+            ) {
+                itemsIndexed(resume) { index, entry ->
+                    ResumeCard(
+                        entry = entry,
+                        focusRequester = if (index == 0) firstCard else null,
+                        onClick = { onResume(entry) },
+                    )
+                }
+            }
+            Spacer(Modifier.height(18.dp))
+        }
+
         LazyColumn(verticalArrangement = Arrangement.spacedBy(22.dp)) {
             itemsIndexed(rows) { rowIndex, row ->
                 Column {
@@ -279,13 +359,78 @@ private fun HomeScreen(onOpen: (EngineApi.RowItem) -> Unit, onSearch: () -> Unit
                         itemsIndexed(row.items) { itemIndex, item ->
                             PosterCard(
                                 item = item,
-                                focusRequester = if (rowIndex == 0 && itemIndex == 0) firstCard else null,
+                                focusRequester = if (resume.isEmpty() && rowIndex == 0 && itemIndex == 0) {
+                                    firstCard
+                                } else {
+                                    null
+                                },
                                 onClick = { onOpen(item) },
                             )
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+/** "Continue watching" card: artwork, episode label, remaining time and a progress bar. */
+@Composable
+private fun ResumeCard(
+    entry: ContinueWatching.Entry,
+    focusRequester: FocusRequester?,
+    onClick: () -> Unit,
+) {
+    Card(
+        onClick = onClick,
+        colors = CardDefaults.colors(containerColor = Color(0xFF14141C)),
+        modifier = Modifier
+            .width(260.dp)
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
+    ) {
+        Column {
+            Box {
+                AsyncImage(
+                    model = entry.backdrop ?: entry.poster,
+                    contentDescription = entry.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxWidth().height(146.dp),
+                )
+                // Progress bar pinned to the bottom of the artwork.
+                Box(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .background(Color(0xCC000000)),
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth(entry.progress)
+                            .height(5.dp)
+                            .background(Color(0xFF7BD88F)),
+                    )
+                }
+            }
+            Text(
+                entry.title,
+                color = Color(0xFFF2F2F8),
+                fontSize = 15.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+            Text(
+                buildString {
+                    if (entry.isTv) append("S${entry.season} E${entry.episode}  -  ")
+                    append("${fmt(entry.remainingMs)} left")
+                },
+                color = Color(0xFF8A8AA0),
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 10.dp).padding(bottom = 8.dp),
+            )
         }
     }
 }
@@ -329,7 +474,9 @@ private fun DetailScreen(
     item: EngineApi.RowItem,
     initialSeason: Int = 1,
     initialEpisode: Int = 1,
-    onPlay: (String, String, String?, String?, String?, String?, List<EngineApi.Candidate>, List<EngineApi.Subtitle>, String) -> Unit,
+    initialPositionMs: Long = 0L,
+    autoStart: Boolean = false,
+    onPlay: (PlayRequest) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(false) }
@@ -430,13 +577,42 @@ private fun DetailScreen(
                     // query string); the provider's bare watch page would show S1E1 instead.
                     val fallbackWatch = if (isTv) null else pb.watchUrl
                     val provider = if (direct != null) "vixsrc (device)" else best.provider
-                    onPlay(label, best.embedUrl, fallbackWatch, native, referer, mime, candidates, pb.subtitles, provider)
+                    onPlay(
+                        PlayRequest(
+                            tmdbId = item.tmdbId,
+                            type = item.type,
+                            title = label,
+                            baseTitle = item.title,
+                            season = seasonNumber,
+                            episode = episodeNumber,
+                            poster = item.poster,
+                            backdrop = item.backdrop,
+                            embedUrl = best.embedUrl,
+                            watchUrl = fallbackWatch,
+                            hlsUrl = native,
+                            hlsReferer = referer,
+                            hlsMimeType = mime,
+                            candidates = candidates,
+                            subtitles = pb.subtitles,
+                            provider = provider,
+                            startPositionMs = initialPositionMs,
+                        ),
+                    )
                 }
             } catch (e: Exception) {
                 error = e.message
             } finally {
                 loading = false
             }
+        }
+    }
+
+    // Continue Watching: jump straight into playback once the picker's selection is settled.
+    var autoStarted by remember { mutableStateOf(false) }
+    LaunchedEffect(autoStart, tvInfo) {
+        if (autoStart && !autoStarted && (!isTv || tvInfo != null)) {
+            autoStarted = true
+            start()
         }
     }
 
@@ -586,7 +762,7 @@ private fun StepButton(glyph: String, enabled: Boolean, onClick: () -> Unit) {
 @Composable
 private fun SearchScreen(
     state: SearchState,
-    onPlay: (String, String, String?, String?, String?, String?, List<EngineApi.Candidate>, List<EngineApi.Subtitle>, String) -> Unit,
+    onPlay: (PlayRequest) -> Unit,
     onOpenDetail: (EngineApi.RowItem) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -660,15 +836,24 @@ private fun SearchScreen(
                         addAll(opts.candidates)
                     }
                     onPlay(
-                        item.title,
-                        best.embedUrl,
-                        opts.watchUrl,
-                        nativeUrl,
-                        direct?.referer ?: opts.hlsReferer,
-                        if (direct != null) "application/x-mpegURL" else opts.hlsMimeType,
-                        candidates,
-                        opts.subtitles,
-                        if (direct != null) "vixsrc (device)" else best.provider,
+                        PlayRequest(
+                            tmdbId = item.tmdbId,
+                            type = item.type,
+                            title = item.title,
+                            baseTitle = item.title,
+                            season = 1,
+                            episode = 1,
+                            poster = item.poster,
+                            backdrop = null,
+                            embedUrl = best.embedUrl,
+                            watchUrl = opts.watchUrl,
+                            hlsUrl = nativeUrl,
+                            hlsReferer = direct?.referer ?: opts.hlsReferer,
+                            hlsMimeType = if (direct != null) "application/x-mpegURL" else opts.hlsMimeType,
+                            candidates = candidates,
+                            subtitles = opts.subtitles,
+                            provider = if (direct != null) "vixsrc (device)" else best.provider,
+                        ),
                     )
                 } else {
                     error = "no playable source for ${item.title}"
@@ -824,34 +1009,47 @@ private fun EngineApi.Item.asRowItem(): EngineApi.RowItem = EngineApi.RowItem(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun PlayerScreen(
-    title: String,
-    embedUrl: String,
-    watchUrl: String?,
-    hlsUrl: String?,
-    hlsReferer: String?,
-    hlsMimeType: String?,
-    candidates: List<EngineApi.Candidate>,
-    subtitles: List<EngineApi.Subtitle>,
-    provider: String,
-    onExit: () -> Unit,
-) {
+private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit) {
     // Native first (Media3 renders inside this activity - no external app, no Intent).
     // Fall back to the vendor's WebView player only if the cached HLS URL fails.
     // Fire TV's screensaver kicks in on inactivity and covers the video; hold the screen on
     // for as long as the player is composed.
     val view = LocalView.current
+    val context = LocalContext.current
     DisposableEffect(Unit) {
         view.keepScreenOn = true
         onDispose { view.keepScreenOn = false }
     }
+
+    // Continue Watching: the player owns the truth about position/duration. Write at most every
+    // few seconds (not on every 500 ms poll) and once more on the way out.
+    var latestPos by remember { mutableStateOf(request.startPositionMs) }
+    var latestDur by remember { mutableStateOf(0L) }
+    var lastSaveAt by remember { mutableStateOf(0L) }
+    fun saveProgress() {
+        if (latestDur <= 0L) return
+        ContinueWatching.save(
+            context = context,
+            tmdbId = request.tmdbId,
+            type = request.type,
+            title = request.baseTitle,
+            poster = request.poster,
+            backdrop = request.backdrop,
+            season = request.season,
+            episode = request.episode,
+            positionMs = latestPos,
+            durationMs = latestDur,
+        )
+    }
+    DisposableEffect(Unit) { onDispose { saveProgress() } }
+
     // Play-time failover: try each cached backend natively, best first, before ever showing
     // the WebView player.
-    val attempts = remember(candidates, hlsUrl, hlsReferer, hlsMimeType) {
-        if (candidates.isNotEmpty()) {
-            candidates.map { Triple(it.url, it.referer ?: "https://embed.vidrift.net/", it.mimeType) }
-        } else if (hlsUrl != null) {
-            listOf(Triple(hlsUrl, hlsReferer ?: "https://embed.vidrift.net/", hlsMimeType))
+    val attempts = remember(request.candidates, request.hlsUrl, request.hlsReferer, request.hlsMimeType) {
+        if (request.candidates.isNotEmpty()) {
+            request.candidates.map { Triple(it.url, it.referer ?: "https://embed.vidrift.net/", it.mimeType) }
+        } else if (request.hlsUrl != null) {
+            listOf(Triple(request.hlsUrl, request.hlsReferer ?: "https://embed.vidrift.net/", request.hlsMimeType))
         } else {
             emptyList()
         }
@@ -867,11 +1065,11 @@ private fun PlayerScreen(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(title, color = Color(0xFFE8E8F0), fontSize = 18.sp)
+            Text(request.title, color = Color(0xFFE8E8F0), fontSize = 18.sp)
             Spacer(Modifier.weight(1f))
             Text(status, color = Color(0xFF8A8AA0), fontSize = 14.sp)
             Spacer(Modifier.width(16.dp))
-            Text("via $provider", color = Color(0xFF6F6F85), fontSize = 14.sp)
+            Text("via ${request.provider}", color = Color(0xFF6F6F85), fontSize = 14.sp)
             Spacer(Modifier.width(16.dp))
             Text("BACK = exit", color = Color(0xFF6F6F85), fontSize = 14.sp)
         }
@@ -882,8 +1080,18 @@ private fun PlayerScreen(
                 hlsUrl = url,
                 referer = ref,
                 mimeType = mime,
-                subtitles = subtitles,
+                subtitles = request.subtitles,
+                startPositionMs = request.startPositionMs,
                 onReady = { status = "playing" },
+                onProgress = { pos, dur ->
+                    latestPos = pos
+                    latestDur = dur
+                    val now = System.currentTimeMillis()
+                    if (now - lastSaveAt >= 5_000) {
+                        lastSaveAt = now
+                        saveProgress()
+                    }
+                },
                 onError = { msg ->
                     // Move to the next backend natively; only give up when none are left.
                     if (attempt + 1 < attempts.size) {
@@ -897,7 +1105,7 @@ private fun PlayerScreen(
                 attemptKey = attempt,
             )
         } else {
-            WebPlayer(watchUrl ?: embedUrl)
+            WebPlayer(request.watchUrl ?: request.embedUrl)
         }
     }
     BackHandler { onExit() }
@@ -910,7 +1118,9 @@ private fun NativePlayer(
     referer: String,
     mimeType: String?,
     subtitles: List<EngineApi.Subtitle>,
+    startPositionMs: Long,
     onReady: () -> Unit,
+    onProgress: (Long, Long) -> Unit,
     onError: (String) -> Unit,
     attemptKey: Int,
 ) {
@@ -963,6 +1173,9 @@ private fun NativePlayer(
         })
         exoPlayer.setMediaSource(sourceFactory.createMediaSource(buildMediaItem(hlsUrl, subtitles, mimeType)))
         exoPlayer.prepare()
+        // Continue Watching: ExoPlayer buffers a seek issued before the timeline is ready, so the
+        // resume point is applied without waiting for STATE_READY.
+        if (startPositionMs > 0) exoPlayer.seekTo(startPositionMs)
     }
 
     // Poll player state for the overlay (Compose has no built-in player state).
@@ -974,6 +1187,7 @@ private fun NativePlayer(
             duration = if (d == C.TIME_UNSET) 0 else d
             audioLang = currentAudioLanguage(exoPlayer)
             subsOn = currentSubtitlesOn(exoPlayer)
+            onProgress(position, duration)
             kotlinx.coroutines.delay(500)
         }
     }
