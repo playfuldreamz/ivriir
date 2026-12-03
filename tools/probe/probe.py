@@ -281,14 +281,36 @@ def probe_backend_vidrift(backend: dict, canary: dict, sess: requests.Session) -
 
 
 def run_backends(backends: list[dict], canaries: list[dict]) -> tuple[list[BackendResult], list[StreamUrl]]:
+    """Probe EVERY backend implementation (not just vidrift) and warm its canaries.
+
+    Backend health is the axis the engine scores and the client trusts, so each resolver in
+    backends.BACKENDS gets its own health row here.
+    """
     out: list[BackendResult] = []
     streams: list[StreamUrl] = []
-    for backend in backends:
-        sess = _session("ivriir-engine")
+    sess = _session("ivriir-engine")
+    for impl in BACKEND_IMPLS:
+        ok_any = False
+        detail = "no canary resolved"
         for canary in canaries:
-            if backend["type"] == "vidrift-boot":
-                out.append(probe_backend_vidrift(backend, canary, sess))
-                streams.extend(resolve_streams_vidrift(backend, canary, sess))
+            req = ResolveRequest(
+                tmdb_id=int(canary["id"]),
+                media_type=canary.get("type", "movie"),
+                season=int(canary.get("season", 1) or 1),
+                episode=int(canary.get("episode", 1) or 1),
+            )
+            started = _now()
+            try:
+                got = impl.resolve(req, sess)
+            except Exception as exc:  # noqa: BLE001
+                got = []
+                detail = str(exc)[:120]
+            ms = _now() - started
+            if got:
+                ok_any = True
+                detail = f"resolved {len(got)} stream(s)"
+                streams.extend(got)
+            out.append(BackendResult(impl.id, "L2+", bool(got), 200 if got else None, ms, detail))
     return out, streams
 
 
