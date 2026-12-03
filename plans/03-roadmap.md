@@ -214,3 +214,16 @@ Open items worth doing next:
 2. Coverage of *new releases* (13 movies): no portable backend carries them yet - this is the case
    for device-side capture (vidfast) or another backend, not more warming.
 3. Landing page + install guide + signed release APK (the app is still `assembleDebug`).
+
+## Status update (2026-12-03, seventh pass) - honest metric + first release
+
+- **Coverage was under-reporting by ~17 points.** vixsrc is IP-bound, so its URLs can never be
+  cached, but *whether it carries a title* is a catalogue fact and the app mints its own token on
+  the device. `/v1/coverage` now reports both `coveragePct` (cache: 67.5%) and `playablePct`
+  (cache + device-mintable: **85.0%**), backed by a new `title_capability` table that stores
+  availability only. The 6 genuinely missing titles are unreleased.
+- **First signed, published release: 0.2.0.** Release keystore (passphrase in the DPAPI vault),
+  versionCode 2, 8.5 MB APK verified with apksigner, installed and played on the Fire TV, published
+  as a GitHub prerelease with `INSTALL.md` (Downloader / adb instructions).
+- Remaining Phase 3/5 items: landing page, in-app self-update (GitHub Releases API), telemetry on
+  play success, Stremio adapter, `ivriir.com`.
