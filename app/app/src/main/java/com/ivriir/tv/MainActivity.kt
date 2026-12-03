@@ -1396,8 +1396,10 @@ private fun NativePlayer(
                     )
                     // Byte ceiling sized to hold that buffer at the chosen bitrate.
                     .setTargetBufferBytes(if (wantsUhd) 96 * 1024 * 1024 else 64 * 1024 * 1024)
-                    // At 4K the byte target is the binding constraint, so let it win.
-                    .setPrioritizeTimeOverSizeThresholds(!wantsUhd)
+                    // ALWAYS false (Media3's default): the byte cap must be binding. If time
+                    // were prioritised, a mid-playback jump to 4K on the non-UHD profile would
+                    // ignore the 64 MiB ceiling and buffer 45-90 s of 4K on the Java heap.
+                    .setPrioritizeTimeOverSizeThresholds(false)
                     .build(),
             )
             // Fire TV powers the WiFi radio down aggressively; a power-save window looks exactly
@@ -1533,6 +1535,44 @@ private fun NativePlayer(
         })
         exoPlayer.setMediaSource(sourceFactory.createMediaSource(buildMediaItem(hlsUrl, subtitles, mimeType)))
         exoPlayer.prepare()
+
+        // A saved quality is a PREFERENCE, not a promise: if the user last picked 4K and this
+        // stream tops out at 1080p, honouring 2160p kept the ceiling at 3840x2160, enabled the
+        // heavy rendition and made the selector flap (measured: ratio 0.94, 11 switches, 1
+        // rebuffer on a 1080p-max source). Clamp to the stream's real maximum and persist it.
+        if (savedQuality != null) {
+            // NOTE: must be off the main thread - a blocking fetch here throws
+            // NetworkOnMainThreadException, which the helper swallows into an empty list, and
+            // the clamp silently did nothing (measured: still flapping at 2160p bounds).
+            val streamMax = withContext(Dispatchers.IO) {
+                EngineApi.renditions(hlsUrl, referer).maxOfOrNull { it.height } ?: 0
+            }
+            if (streamMax > 0) {
+                when {
+                    // A UHD preference on a source that tops out below UHD means "4K isn't
+                    // available here", so fall back to the smooth default rather than forcing
+                    // the heaviest available rendition (1080p flaps on this link: ratio 0.88).
+                    savedQuality >= 1440 && streamMax < 1440 -> {
+                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                            .buildUpon()
+                            .setMaxVideoSize(1280, 720)
+                            .setMaxVideoBitrate(AUTO_MAX_BITRATE)
+                            .build()
+                        currentQuality = null
+                        PlayerPrefs.setQuality(context, null)
+                    }
+                    savedQuality > streamMax -> {
+                        val nearest = streamMax
+                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                            .buildUpon()
+                            .setMaxVideoSize(nearest * 16 / 9, nearest)
+                            .build()
+                        currentQuality = nearest
+                        PlayerPrefs.setQuality(context, nearest)
+                    }
+                }
+            }
+        }
         // Continue Watching: ExoPlayer buffers a seek issued before the timeline is ready, so the
         // resume point is applied without waiting for STATE_READY.
         if (startPositionMs > 0) exoPlayer.seekTo(startPositionMs)
@@ -1650,10 +1690,12 @@ private fun NativePlayer(
         if (height == null) {
             params.setMaxVideoSize(1920, 1080).setMaxVideoBitrate(AUTO_MAX_BITRATE)
         } else {
-            // Ceiling only, NOT a min pin: pinning both disables downshift, so a 10 s WiFi
-            // dip becomes a stall instead of a temporary step down. The ABR hysteresis
-            // (20 s up / 40 s down at 0.6 bandwidth fraction) already damps oscillation.
+            // An EXPLICIT choice pins the rendition (min = max). Measured both ways on this
+            // link at 1080p: ceiling-only let ABR flap 1080p<->720p 6 times in 75 s and played
+            // at ratio 0.72; pinning played at 0.88 with zero flaps. Flapping costs more than
+            // the downshift buys here, so a deliberate choice is honoured exactly.
             params.setMaxVideoSize(height * 16 / 9, height)
+                .setMinVideoSize(height * 16 / 9, height)
                 .setMaxVideoBitrate(Int.MAX_VALUE)
         }
         params.setForceLowestBitrate(false)
