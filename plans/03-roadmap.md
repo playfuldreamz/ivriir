@@ -48,7 +48,7 @@
 ## Phase 3 — Resilience (week 6–9)
 
 - [ ] Domain failover (mirror probe + auto-promotion).
-- [ ] Continue Watching + resume playback (local persistence).
+- [x] Continue Watching + resume playback (local persistence, progress bar, auto-resume).
 - [x] Subtitle handling (external subs from providers, English preferred, attached to Media3).
 - [ ] Stremio-addon adapter (unlock that ecosystem as providers).
 - [ ] In-app self-update (GitHub Releases).
@@ -119,3 +119,23 @@
 - Backend #5: vidfast (custom `.vfm` manifest - needs a playability check).
 - Domain failover, alerts, dashboard, Stremio adapter, self-update (Phase 3+).
 - Register `ivriir.com` (user decision, deferred).
+
+## Status update (2026-12-03, second pass)
+
+- **Continue Watching**: local SharedPreferences store, Home row above the catalogue with
+  artwork + progress + remaining time, tap to resume (episode preselected, player seeks before
+  prepare). Verified on the Fire TV for a movie and for a series episode.
+- **Quality menu**: lists the renditions the stream actually offers + Auto (Fire TV-safe 1080p
+  cap); picking a height constrains size and bitrate. Verified via logcat resolution change.
+- **Subtitle menu**: Media3 track list (including the per-title external subs) + Off; selection
+  by TrackSelectionOverride. Verified on-device.
+- **`GET /v1/coverage`**: automated sweep (live TMDB catalogue vs portable cache) with coverage
+  %, multi-source count, per-backend counts and missing titles; the runner prints a coverage line
+  every run and now warms 12 titles per row.
+- **Backend #5 vidfast**: fully reverse-engineered (the `.vfm`/`.vfs` layer is player protection,
+  not media; real streams are normal HLS on a CDN) but **IP-bound**: a runner-minted URL returns
+  403 for every other IP. Per the portability rule it is NOT cached; kept out of the registry
+  with `portable = False`. A future device-side WebView capture could use it.
+- **Portability rule** (from the vixsrc and vidfast findings): every backend must pass a
+  cross-IP fetch (`/v1/diag/fetch`) before its URLs may enter the cache. Currently portable:
+  vidrift, cinesrc, vidlink. IP-bound: vixsrc (device-minted in-app), vidfast (excluded).
