@@ -346,15 +346,18 @@ def test_vidfast_page_urls_and_markers():
     assert b.accepts("https://moon.goldenkite.top/vd/tok/master.m3u8?s=1")
     assert not b.accepts("https://vidfast.vc/_protection/v3/a/b/manifest.vfm")
     assert not b.accepts("https://vidfast.vc/_protection/v3/a/b/section-1.vfs")
-    assert b.portable is True
+    assert b.portable is False
 
 
-def test_registry_includes_vidfast_before_vidlink():
-    ids = [b.id for b in BACKENDS]
-    assert "vidfast" in ids
-    assert ids.index("vidfast") < ids.index("vidlink"), (
-        "vidfast carries a wider catalogue than vidlink, so it is tried first"
-    )
+def test_vidfast_is_kept_out_of_the_registry():
+    """Verdict from the portability tests: vidfast must not be resolved into the cache.
+
+    A runner-minted URL returns 403 from a residential client (measured), so caching it would
+    hand devices a broken stream - the exact bug vixsrc had. The class stays for future
+    device-side capture work.
+    """
+    assert VidfastBackend.portable is False
+    assert "vidfast" not in [b.id for b in BACKENDS]
 
 
 def test_browser_backend_returns_verified_stream(monkeypatch):
@@ -400,9 +403,8 @@ def test_registry_includes_browser_backend_last():
     assert ids[:2] == ["vidrift", "vixsrc"], (
         "fast HTTP backends must come first"
     )
-    assert ids[2:] == ["cinesrc", "vidfast", "vidlink"], (
-        "browser-based resolution is slowest, so it must come last (vidfast before vidlink: "
-        "wider catalogue)"
+    assert ids[2:] == ["cinesrc", "vidlink"], (
+        "browser-based resolution is slowest, so it must come last"
     )
 
 

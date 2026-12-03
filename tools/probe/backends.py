@@ -321,6 +321,11 @@ class VidfastBackend(BrowserBackend):
     """
 
     id = "vidfast"
+    # Measured 2026-12-03 with /v1/diag/fetch and the CI runner: a playlist minted by the runner
+    # returns 403 from a residential client with the correct Referer, and a locally minted one
+    # returns 403 from Cloudflare's egress. Like vixsrc, the token is bound to the IP that minted
+    # it, so it can never be cached or handed to a device. Kept for device-side capture work.
+    portable = False
     page_template = "https://vidfast.vc/{kind}/{id}{tail}"
     page_query = ""
     # The page URL is the Referer that makes the CDN serve the playlist.
@@ -360,12 +365,12 @@ def run_browser_resolve(page_url: str, timeout_ms: int = 30000) -> dict | None:
 
 
 # Registry: resolution tries these in order. Browser backends are slowest (5-10 s), so last.
-# cinesrc and vidfast are browser-driven but carry a much wider catalogue than vidlink.
+# vidfast is deliberately NOT here: its URLs are IP-bound (see its docstring), so resolving it in
+# the runner would only add ~20 s per title and cache a URL no client can play.
 BACKENDS: list[Backend] = [
     VidriftBackend(),
     VixsrcBackend(),
     CinesrcBackend(),
-    VidfastBackend(),
     VidlinkBackend(),
 ]
 

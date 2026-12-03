@@ -471,7 +471,12 @@ export default {
           const surl = String(s.url).slice(0, 500)
           // Backends measured to bind stream tokens to the resolver's IP. Enforced here rather
           // than trusting the runner, so an older runner can never publish an unplayable URL.
-          const ipBound = sbackend === 'vixsrc' || surl.includes('vixsrc.to/playlist/')
+          const ipBound =
+            sbackend === 'vixsrc' ||
+            sbackend === 'vidfast' ||
+            surl.includes('vixsrc.to/playlist/') ||
+            surl.includes('goldenkite.top/vd/') ||
+            surl.includes('stormhive.top/vd/')
           return env.DB.prepare(
             `INSERT INTO stream_cache
                (tmdb_id, media_type, season, episode, backend, url, checked_at, referer, portable)
@@ -496,7 +501,10 @@ export default {
       // A resolved stream answers any outstanding request for that exact title *and* episode.
       // Only portable streams count: an IP-bound URL cannot play on the device that asked.
       const servableStreams = validStreams.filter(
-        (s) => s.portable !== false && String(s.backend ?? '') !== 'vixsrc',
+        (s) =>
+          s.portable !== false &&
+          String(s.backend ?? '') !== 'vixsrc' &&
+          String(s.backend ?? '') !== 'vidfast',
       )
       if (servableStreams.length > 0) {
         await env.DB.batch(
@@ -682,8 +690,8 @@ export default {
         source: `home rows (TMDB, ${perRow}/row) vs portable stream_cache (12h)`,
         note:
           'Engine-served coverage. The client can also mint a vixsrc token from its own IP ' +
-          '(app VixsrcDirect), so on-device coverage is higher than this number - vixsrc URLs ' +
-          'cannot be cached centrally because their tokens are IP-bound.',
+          '(app VixsrcDirect), so on-device coverage is higher than this number. vixsrc and ' +
+          'vidfast URLs are IP-bound (403 for any other IP) and are never counted or served.',
         titles: catalog.length,
         covered: covered.length,
         missing: missing.length,
