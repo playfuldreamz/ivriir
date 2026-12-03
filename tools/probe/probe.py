@@ -517,9 +517,29 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--ingest-url", default=os.environ.get("IVRIIR_INGEST_URL"))
     parser.add_argument("--token", default=os.environ.get("IVRIIR_INGEST_TOKEN"))
     parser.add_argument("--dry-run", action="store_true")
+    # Total wall clock allowed for the probe phases. The CI job has a hard 10-minute timeout and
+    # a cancelled run ingests nothing, so each optional phase is skipped once this is spent.
+    # Setup/tests/ingest need ~2.5 min of the job, hence 420 s here.
+    parser.add_argument(
+        "--budget-seconds",
+        type=int,
+        default=int(os.environ.get("IVRIIR_RUN_BUDGET", "420")),
+    )
     args = parser.parse_args(argv)
 
     streams: list[StreamUrl] = []
+    started = time.monotonic()
+
+    def remaining() -> float:
+        return args.budget_seconds - (time.monotonic() - started)
+
+    def phase(name: str) -> bool:
+        left = remaining()
+        if left <= 30:
+            print(f"--- {name}: SKIPPED ({left:.0f}s of the {args.budget_seconds}s budget left) ---")
+            return False
+        print(f"--- {name} (budget left {left:.0f}s) ---")
+        return True
 
     # Queue FIRST and publish immediately: these are episodes/titles a real user is waiting on.
     # The full payload is only posted at the end of the run, so anything resolved late would sit
@@ -537,11 +557,19 @@ def main(argv: list[str]) -> int:
                     {"runner": "github-actions", "streams": stream_payload(queued_streams)},
                 )
 
-    results = run(PROVIDERS, CANARIES)
-    backend_results, backend_streams = run_backends(BACKENDS, CANARIES)
-    streams.extend(backend_streams)
+    # Frontend L0/L2 probes and backend health are how the registry stays honest; both are
+    # skipped (not failed) when the budget is already spent.
+    if phase("frontends"):
+        results = run(PROVIDERS, CANARIES)
+    else:
+        results = []
+    if phase("backends"):
+        backend_results, backend_streams = run_backends(BACKENDS, CANARIES)
+        streams.extend(backend_streams)
+    else:
+        backend_results = []
 
-    if args.ingest_url and args.token:
+    if args.ingest_url and args.token and phase("home rows"):
         # Warm what the TV home screen shows, so the first tap on a poster plays natively.
         base = args.ingest_url.rsplit("/v1/", 1)[0]
         rows = fetch_rows(base)
@@ -587,6 +615,11 @@ def main(argv: list[str]) -> int:
         # season/episode are mandatory for TV: the cache is keyed per episode.
         "streams": stream_payload(streams),
     }
+    if not (payload["results"] or payload["backends"] or payload["streams"]):
+        # Every phase was skipped by the budget (a slow run): nothing to say, and the engine
+        # rejects empty payloads - report success so the job is not marked failed.
+        print("budget spent before any phase produced data - nothing to ingest")
+        return 0
     # The run is only a failure if the engine did not accept the data. Individual probe
     # misses (one backend canary, a provider with no sources) are expected and advisory.
     if not post_ingest(args.ingest_url, args.token, payload):

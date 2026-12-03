@@ -28,3 +28,4 @@ app/.kotlin/
 # Python bytecode
 __pycache__/
 *.pyc
+qa/
