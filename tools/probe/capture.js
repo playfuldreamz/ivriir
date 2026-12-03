@@ -1,3 +1,10 @@
+// Headful browser capture (diagnostic): some backends sit behind an interactive Cloudflare
+// challenge and/or need a parent-site grant handshake, so headless gets a challenge page while
+// a real Chrome window can (sometimes) proceed. Prints the first media URL plus the
+// vidrift-ish responses that preceded it.
+//
+// Usage: node capture.js --url <player page> [--timeout 60000]
+
 // Headful capture: vidrift sits behind a Cloudflare JS challenge and its embed needs a grant
 // handshake from the parent site, so a real Chrome window has a much better chance than headless.
 // Prints the first media URL it sees, plus whether the player ever started.
