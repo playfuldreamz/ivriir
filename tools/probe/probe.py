@@ -136,7 +136,7 @@ def run_queue(queue: list[dict], backend: dict, budget_seconds: int = 240) -> li
     return streams
 
 
-def fetch_coverage(base: str) -> dict | None:
+def fetch_coverage(base: str, detail: bool = False) -> dict | None:
     """Engine-measured native coverage of what the TV home screen currently shows.
 
     The engine joins the live TMDB catalogue against portable cache rows, so the sweep is
@@ -144,7 +144,8 @@ def fetch_coverage(base: str) -> dict | None:
     work on the device that minted them).
     """
     try:
-        r = requests.get(f"{base}/v1/coverage?perRow=12", timeout=45, impersonate="chrome")
+        query = "/v1/coverage?perRow=12" + ("&detail=1" if detail else "")
+        r = requests.get(base + query, timeout=45, impersonate="chrome")
         if r.status_code != 200:
             print(f"coverage: http {r.status_code}")
             return None
@@ -179,6 +180,8 @@ def run_warm(
     impls=None,
     browser_budget: int = 24,
     second_source_budget: int = 10,
+    skip: set | None = None,
+    want_second: set | None = None,
     deadline: float | None = None,
 ) -> list[StreamUrl]:
     """Resolve a slice of the home screen so first taps hit the cache.
@@ -204,14 +207,23 @@ def run_warm(
     fast = [i for i in all_impls if not isinstance(i, BrowserBackend)]
     # Slow path: browser backends that are known to produce CLIENT-PORTABLE URLs.
     slow = [i for i in all_impls if isinstance(i, BrowserBackend) and getattr(i, "portable", True)]
+    # skip / want_second come from GET /v1/coverage?detail=1: titles that already have two or
+    # more portable sources do not need re-resolving every run (that is what pushed a run past
+    # the 10-minute job limit), and titles with exactly one source are the ones a second lookup
+    # is actually for.
     spent = 0
     extras = 0
+    skipped = 0
     for item in items:
         is_tv = item.get("type") == "tv"
         season = int(item.get("season") or 1) if is_tv else 0
         episode = int(item.get("episode") or 1) if is_tv else 0
         key = (item["type"], int(item["tmdbId"]), season, episode)
         if key in already:
+            continue
+        title_key = (item["type"], int(item["tmdbId"]))
+        if skip and title_key in skip:
+            skipped += 1
             continue
         req = ResolveRequest(
             tmdb_id=int(item["tmdbId"]),
@@ -234,16 +246,18 @@ def run_warm(
         # serves every cached backend to the client in order.
         answered = {s.backend for s in got}
         others = [i for i in slow if i.id not in answered]
-        if others and extras < second_source_budget:
+        wanted = want_second is None or title_key in want_second
+        if others and wanted and extras < second_source_budget:
             if deadline is None or time.monotonic() < deadline:
                 extras += 1
                 fresh = [s for s in resolve_with_all(req, others) if s.backend not in answered]
                 if fresh:
                     streams.extend(fresh)
-    if spent or extras:
+    if spent or extras or skipped:
         print(
             f"  warm: {spent} browser resolutions (budget {browser_budget}), "
-            f"{extras} second-source lookups (budget {second_source_budget})"
+            f"{extras} second-source lookups (budget {second_source_budget}), "
+            f"{skipped} titles already well covered"
         )
     return streams
 
@@ -657,6 +671,21 @@ def main(argv: list[str]) -> int:
         # Warm what the TV home screen shows, so the first tap on a poster plays natively.
         base = args.ingest_url.rsplit("/v1/", 1)[0]
         rows = fetch_rows(base)
+        # Ask the engine what is already covered so repeat runs stay cheap: titles with two or
+        # more portable sources are skipped, titles with exactly one get a backup source.
+        coverage = fetch_coverage(base, detail=True)
+        skip: set = set()
+        want_second: set = set()
+        if coverage:
+            for c in coverage.get("coveredTitles") or []:
+                key = (c.get("type", "movie"), int(c.get("tmdbId") or 0))
+                if len(c.get("backends") or []) >= 2:
+                    skip.add(key)
+                else:
+                    want_second.add(key)
+            print(f"--- coverage before warm: {coverage.get('coveragePct')}% "
+                  f"({coverage.get('covered')}/{coverage.get('titles')}), "
+                  f"{len(skip)} titles already have 2+ sources ---")
         if rows:
             # Series first: the movies are already served by the fast backends, whereas most
             # series only resolve through a browser backend - and the browser budget is small.
@@ -673,13 +702,14 @@ def main(argv: list[str]) -> int:
                 # Second sources cost a browser resolution each; a handful per run gradually
                 # builds failover coverage across the catalogue without blowing the budget.
                 second_source_budget=10,
+                skip=skip,
+                want_second=want_second,
                 deadline=started + args.budget_seconds - 45,
             )
             print(f"--- home rows: {len(rows)} titles, warmed {len(warm)} ---")
             streams.extend(warm)
 
-        # Automated coverage sweep: the engine compares the live catalogue with the portable
-        # cache, so every run leaves a coverage line in the CI log.
+        # Automated coverage sweep (post-warm): every run leaves a coverage line in the CI log.
         coverage = fetch_coverage(base)
         if coverage:
             per_backend = ", ".join(
