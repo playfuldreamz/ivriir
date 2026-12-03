@@ -136,6 +136,24 @@ def run_queue(queue: list[dict], backend: dict, budget_seconds: int = 240) -> li
     return streams
 
 
+def fetch_coverage(base: str) -> dict | None:
+    """Engine-measured native coverage of what the TV home screen currently shows.
+
+    The engine joins the live TMDB catalogue against portable cache rows, so the sweep is
+    automatic instead of a hand-run script (and vixsrc rows are excluded - their tokens only
+    work on the device that minted them).
+    """
+    try:
+        r = requests.get(f"{base}/v1/coverage?perRow=12", timeout=45, impersonate="chrome")
+        if r.status_code != 200:
+            print(f"coverage: http {r.status_code}")
+            return None
+        return r.json()
+    except Exception as exc:  # noqa: BLE001
+        print(f"coverage error: {str(exc)[:100]}")
+        return None
+
+
 def fetch_rows(base: str) -> list[dict]:
     """Catalogue rows shown on the TV home screen - warm these so taps play natively."""
     try:
@@ -144,7 +162,8 @@ def fetch_rows(base: str) -> list[dict]:
             return []
         out = []
         for row in r.json().get("rows", []):
-            for item in row.get("items", [])[:6]:
+            # Warm the whole visible row: coverage is measured against what the TV shows.
+            for item in row.get("items", [])[:12]:
                 if item.get("tmdbId"):
                     out.append({"tmdbId": item["tmdbId"], "type": item.get("type", "movie")})
         return out
@@ -598,6 +617,22 @@ def main(argv: list[str]) -> int:
             warm = run_warm(rows, BACKENDS[0], already)
             print(f"--- home rows: {len(rows)} titles, warmed {len(warm)} ---")
             streams.extend(warm)
+
+        # Automated coverage sweep: the engine compares the live catalogue with the portable
+        # cache, so every run leaves a coverage line in the CI log.
+        coverage = fetch_coverage(base)
+        if coverage:
+            per_backend = ", ".join(
+                f"{k} {v}" for k, v in sorted((coverage.get("perBackend") or {}).items())
+            )
+            print(
+                f"--- coverage: {coverage.get('covered')}/{coverage.get('titles')} = "
+                f"{coverage.get('coveragePct')}% native (multi-source "
+                f"{coverage.get('multiSource')}); {per_backend} ---"
+            )
+            missing = coverage.get("missingTitles") or []
+            if missing:
+                print("  missing: " + ", ".join(m.get("title", "?") for m in missing[:8]))
 
     print("--- backends ---")
     for b in backend_results:

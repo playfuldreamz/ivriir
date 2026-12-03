@@ -321,6 +321,57 @@ function json(data: unknown, status = 200): Response {
   })
 }
 
+/** The catalogue rows the TV home screen shows; coverage is measured against these. */
+const ROW_SPECS = [
+  { id: 'trending', title: 'Trending this week', path: '/trending/all/week' },
+  { id: 'popular-movies', title: 'Popular movies', path: '/movie/popular' },
+  { id: 'top-rated', title: 'Top rated', path: '/movie/top_rated' },
+  { id: 'popular-tv', title: 'Popular series', path: '/tv/popular' },
+]
+
+interface CatalogTitle {
+  tmdbId: number
+  type: string
+  title: string
+}
+
+// TMDB rows barely change between two coverage calls; cache them per isolate for a few minutes
+// so /v1/coverage (and the runner's sweep) does not burn the TMDB rate limit.
+let catalogCache: { at: number; items: CatalogTitle[] } | null = null
+const CATALOG_TTL_MS = 5 * 60_000
+
+async function fetchCatalog(env: Env, perRow = 20): Promise<CatalogTitle[]> {
+  if (catalogCache && Date.now() - catalogCache.at < CATALOG_TTL_MS) return catalogCache.items
+  const key = env.TMDB_API_KEY
+  if (!key) return []
+  const seen = new Map<number, CatalogTitle>()
+  await Promise.all(
+    ROW_SPECS.map(async (spec) => {
+      try {
+        const res = await fetch(
+          `https://api.themoviedb.org/3${spec.path}?api_key=${key}&language=en-US&page=1`,
+          { signal: AbortSignal.timeout(8000) },
+        )
+        if (!res.ok) return
+        const body = (await res.json()) as { results?: Array<Record<string, unknown>> }
+        for (const r of (body.results ?? [])
+          .filter((item) => item && (item.media_type ?? 'movie') !== 'person')
+          .slice(0, perRow)) {
+          const id = Number(r.id)
+          if (!Number.isFinite(id) || id <= 0 || seen.has(id)) continue
+          const type = (r.media_type as string) ?? (spec.path.includes('/tv/') ? 'tv' : 'movie')
+          seen.set(id, { tmdbId: id, type, title: String(r.title ?? r.name ?? '') })
+        }
+      } catch {
+        // one dead TMDB row must not fail the catalogue
+      }
+    }),
+  )
+  const items = [...seen.values()]
+  if (items.length > 0) catalogCache = { at: Date.now(), items }
+  return items
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const { pathname } = new URL(request.url)
@@ -580,6 +631,71 @@ export default {
         }),
       )
       return json({ rows: rows.filter((r) => r.items.length > 0) })
+    }
+
+    /**
+     * Coverage: how much of what the TV actually shows can play NATIVELY from the cache right
+     * now. This replaces the manual "sweep 14 home-row titles through every backend" script:
+     * it compares the live catalogue against portable cache rows (vixsrc rows are excluded
+     * because their tokens are IP-bound - the app mints those on the device).
+     *
+     * ?perRow=12 keeps the TMDB cost low; ?detail=1 adds the covered list.
+     */
+    if (pathname === '/v1/coverage') {
+      const params = new URL(request.url).searchParams
+      const perRow = Math.min(Math.max(Number(params.get('perRow') ?? '12') || 12, 1), 20)
+      const detail = params.get('detail') === '1'
+      const catalog = await fetchCatalog(env, perRow)
+      if (catalog.length === 0) return json({ error: 'catalogue unavailable (TMDB)' }, 502)
+
+      const { results: cacheRows } = await env.DB.prepare(
+        `SELECT tmdb_id, media_type, backend FROM stream_cache
+         WHERE portable = 1 AND checked_at >= datetime('now', '-12 hours')`,
+      ).all<{ tmdb_id: number; media_type: string; backend: string }>()
+
+      const byTitle = new Map<string, Set<string>>()
+      for (const row of cacheRows) {
+        const key = `${row.media_type}:${row.tmdb_id}`
+        const backends = byTitle.get(key) ?? new Set<string>()
+        backends.add(row.backend)
+        byTitle.set(key, backends)
+      }
+
+      const covered: Array<CatalogTitle & { backends: string[] }> = []
+      const missing: CatalogTitle[] = []
+      for (const item of catalog) {
+        const backends = byTitle.get(`${item.type}:${item.tmdbId}`)
+        if (backends && backends.size > 0) {
+          covered.push({ ...item, backends: [...backends].sort() })
+        } else {
+          missing.push(item)
+        }
+      }
+
+      const perBackend: Record<string, number> = {}
+      for (const item of covered) {
+        for (const backend of item.backends) perBackend[backend] = (perBackend[backend] ?? 0) + 1
+      }
+
+      return json({
+        generatedAt: new Date().toISOString(),
+        source: `home rows (TMDB, ${perRow}/row) vs portable stream_cache (12h)`,
+        note:
+          'Engine-served coverage. The client can also mint a vixsrc token from its own IP ' +
+          '(app VixsrcDirect), so on-device coverage is higher than this number - vixsrc URLs ' +
+          'cannot be cached centrally because their tokens are IP-bound.',
+        titles: catalog.length,
+        covered: covered.length,
+        missing: missing.length,
+        coveragePct: catalog.length
+          ? Math.round((covered.length / catalog.length) * 1000) / 10
+          : 0,
+        // Titles with a second source: this is what makes play-time failover real.
+        multiSource: covered.filter((item) => item.backends.length > 1).length,
+        perBackend,
+        missingTitles: missing,
+        ...(detail ? { coveredTitles: covered } : {}),
+      })
     }
 
     // TV shape for the episode picker: which seasons exist and how many episodes each has.
