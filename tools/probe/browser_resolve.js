@@ -75,12 +75,40 @@ const NOT_MEDIA_RE = /\.vfm(\?|$)|\.vfs(\?|$)|\/_protection\//i;
     });
 
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout });
-    // Give the player its gesture. Players differ about where the play button sits (and some
-    // need a second click to unlock audio), so click a few plausible spots before waiting.
-    const spots = [[480, 320], [640, 360], [640, 400]];
-    for (const [x, y] of spots) {
-      try { await page.mouse.click(x, y); } catch (_) {}
-      await new Promise((r) => setTimeout(r, 800));
+    // Give the player its gesture. Many of these sites put the player in an IFRAME, so clicking
+    // only the top document does nothing - walk every frame (repeatedly, since frames appear
+    // late) and click a few plausible spots plus any play-button-looking element.
+    for (let round = 0; round < 3; round++) {
+      await new Promise((r) => setTimeout(r, 1200));
+      const frames = page.frames();
+      for (const f of frames) {
+        try {
+          const box = await (await f.frameElement())?.boundingBox?.() ?? null;
+          const dims = await f.evaluate(() => ({ w: window.innerWidth, h: window.innerHeight })).catch(() => null);
+          if (dims) {
+            await f.evaluate(({ w, h }) => {
+              const fire = (el) => {
+                for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+                  el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: w / 2, clientY: h / 2 }));
+                }
+              };
+              const v = document.querySelector('video');
+              if (v) { try { v.muted = true; v.play(); } catch (_) {} }
+              const sel = ['button', '[class*=play]', '[id*=play]', '.vjs-big-play-button', 'video'];
+              for (const s of sel) {
+                const el = document.querySelector(s);
+                if (el) { try { el.click(); fire(el); } catch (_) {} }
+              }
+            }, dims).catch(() => {});
+          }
+          if (box) {
+            try { await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2); } catch (_) {}
+          }
+        } catch (_) {}
+      }
+      for (const [x, y] of [[480, 320], [640, 360]]) {
+        try { await page.mouse.click(x, y); } catch (_) {}
+      }
     }
     const deadline = Date.now() + timeout;
     while (!result && Date.now() < deadline) {
