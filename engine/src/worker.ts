@@ -875,14 +875,21 @@ export default {
         // often renders the player chrome with no video, because the site normally posts a
         // grant token into the iframe; the watch page does that itself.
         watchUrl: `https://7movies.ws/${type === 'tv' ? 'tv' : 'movie'}/${id}/watch`,
-        // English subtitles are served from a stable per-title URL, so the client can attach
-        // them without another resolution round-trip.
+        // English subtitles come from a stable per-title URL, so the client can attach them
+        // without another resolution round-trip.
+        //
+        // The TV shape needs season AND episode in the path: `/api/subtitles/tv/<id>/en` returns
+        // 404 for every episode, which made subtitles silently dead for the whole series
+        // catalogue while movies worked. Measured 2026-12-03:
+        // `/api/subtitles/tv/1420/1/1/en` -> 200 `text/vtt` (real dialogue), es/fr/de likewise.
         subtitles: [
           {
             lang: 'en',
             label: 'English',
             mimeType: 'text/vtt',
-            url: `https://embed.vidrift.net/api/subtitles/${type}/${id}/en`,
+            url: `https://embed.vidrift.net/api/subtitles/${
+              type === 'tv' ? `tv/${id}/${season}/${episode}` : `movie/${id}`
+            }/en`,
             referer: 'https://embed.vidrift.net/',
           },
         ],

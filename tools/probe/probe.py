@@ -177,16 +177,19 @@ def run_warm(
     backend: dict,
     already: set,
     impls=None,
-    browser_budget: int = 8,
+    browser_budget: int = 24,
     deadline: float | None = None,
 ) -> list[StreamUrl]:
     """Resolve a slice of the home screen so first taps hit the cache.
 
-    Fast (HTTP) backends first for everything. Browser-driven backends cost ~9 s per title and
-    would blow the CI budget across a whole catalogue, so they get a small per-run budget - but
-    they are the ONLY portable source for most series (vidrift misses them, and vixsrc/vidfast
-    are IP-bound and therefore never cacheable). Without spending that budget the TV rows stay
-    permanently uncovered.
+    Fast (HTTP) backends first for everything. Browser-driven backends are the ONLY portable
+    source for most series (vidrift misses them, and vixsrc/vidfast are IP-bound and therefore
+    never cacheable), so they get a per-run budget.
+
+    Measured 2026-12-03: cinesrc series resolve in ~4 s once its TV URL shape was fixed (it was
+    ~34 s of dead waiting before), so the budget went 8 -> 24. That is ~90 s of CI and is what
+    takes coverage past the point where every home-row series is covered; the deadline still
+    trims it if the run is slow.
     """
     streams: list[StreamUrl] = []
     all_impls = impls or BACKEND_IMPLS
@@ -642,7 +645,7 @@ def main(argv: list[str]) -> int:
                 rows,
                 BACKENDS[0],
                 already,
-                browser_budget=8,
+                browser_budget=24,
                 deadline=started + args.budget_seconds - 45,
             )
             print(f"--- home rows: {len(rows)} titles, warmed {len(warm)} ---")
