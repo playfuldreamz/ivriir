@@ -222,22 +222,31 @@ class VixsrcBackend:
 class BrowserBackend:
     """Backend whose stream URL only exists after its player JS runs.
 
-    cinesrc.st (used by shuttletv) protects its API with RSA + staged AES challenges and an
-    obfuscated decryptor (`/donut.js`), so replaying the handshake in Python is a trap. Instead
-    we drive a headless Chrome (puppeteer-core, already installed in CI) to load the embed page
-    and capture the first media response. Works for any similar backend by swapping `page_url`.
+    Several backends gate sources behind JS/crypto that is expensive to re-implement:
+    cinesrc (RSA + staged AES + obfuscated /donut.js), vidlink (tokenised API). Instead we
+    drive a headless Chrome (puppeteer-core) to load the player page and capture the first
+    media response. Subclasses only declare where the page is and which URLs to trust.
     """
 
-    id = "cinesrc"
-    embed = "https://cinesrc.st/embed/{kind}/{tmdb_id}{tail}"
-    media_host = "nebula.bright67.online"
+    id = "browser"
+    # {kind} = movie|tv, {id} = tmdb id, {tail} = "" or "/season/episode"
+    page_template = ""
+    page_query = ""
+    # the Referer the CDN expects; None means "use the page URL"
+    referer_override: str | None = None
+    # a captured URL is only accepted if it matches one of these
+    url_markers: tuple[str, ...] = (".m3u8",)
+    # the media host that identifies this backend (informational)
+    media_host: str | None = None
 
     def page_url(self, req: ResolveRequest) -> str:
         kind = "tv" if req.media_type == "tv" else "movie"
         tail = f"/{req.season}/{req.episode}" if req.media_type == "tv" else ""
-        return self.embed.format(kind=kind, tmdb_id=req.tmdb_id, tail=tail) + (
-            "?back=close&subtitles=auto&subtitlelang=English"
-        )
+        return self.page_template.format(kind=kind, id=req.tmdb_id, tail=tail) + self.page_query
+
+    def accepts(self, url: str) -> bool:
+        low = url.lower()
+        return any(marker in low for marker in self.url_markers)
 
     def resolve(self, req: ResolveRequest, session: requests.Session) -> list[StreamUrl]:
         page = self.page_url(req)
@@ -248,12 +257,31 @@ class BrowserBackend:
         if not out or not out.get("url"):
             return []
         url = str(out["url"])
-        if self.media_host not in url and ".m3u8" not in url:
+        if not self.accepts(url):
             return []
-        referer = str(out.get("referer") or page)
+        referer = self.referer_override or str(out.get("referer") or page)
         if verify_media(session, url, referer):
             return [StreamUrl(req.tmdb_id, req.media_type, self.id, url, referer)]
         return []
+
+
+class CinesrcBackend(BrowserBackend):
+    """cinesrc.st - powers shuttletv; 1080p fMP4/HLS from nebula.bright67.online."""
+
+    id = "cinesrc"
+    page_template = "https://cinesrc.st/embed/{kind}/{id}{tail}"
+    page_query = "?back=close&subtitles=auto&subtitlelang=English"
+    media_host = "nebula.bright67.online"
+
+
+class VidlinkBackend(BrowserBackend):
+    """vidlink.pro - clean HLS via surge.flooderrr.store; needs vidlink's own Referer."""
+
+    id = "vidlink"
+    page_template = "https://vidlink.pro/{kind}/{id}{tail}"
+    page_query = ""
+    referer_override = "https://vidlink.pro/"
+    media_host = "surge.flooderrr.store"
 
 
 def run_browser_resolve(page_url: str, timeout_ms: int = 50000) -> dict | None:
@@ -286,8 +314,13 @@ def run_browser_resolve(page_url: str, timeout_ms: int = 50000) -> dict | None:
         return None
 
 
-# Registry: resolution tries these in order (coverage first, then the fallback).
-BACKENDS: list[Backend] = [VidriftBackend(), VixsrcBackend(), BrowserBackend()]
+# Registry: resolution tries these in order. Browser backends are slowest (5-10 s), so last.
+BACKENDS: list[Backend] = [
+    VidriftBackend(),
+    VixsrcBackend(),
+    CinesrcBackend(),
+    VidlinkBackend(),
+]
 
 
 def resolve_with_all(

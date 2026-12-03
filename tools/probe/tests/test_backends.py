@@ -24,6 +24,8 @@ from backends import (  # noqa: E402
     ResolveRequest,
     StreamUrl,
     BrowserBackend,
+    CinesrcBackend,
+    VidlinkBackend,
     VidriftBackend,
     VixsrcBackend,
     collect_candidates,
@@ -280,7 +282,7 @@ def test_coverage_case_vidrift_misses_but_vixsrc_serves():
 # --------------------------------------------------------- browser backend
 
 def test_browser_backend_page_urls():
-    b = BrowserBackend()
+    b = CinesrcBackend()
     movie = b.page_url(ResolveRequest(157336, "movie"))
     tv = b.page_url(ResolveRequest(1399, "tv", 2, 5))
     assert movie.startswith("https://cinesrc.st/embed/movie/157336")
@@ -301,7 +303,7 @@ def test_browser_backend_returns_verified_stream(monkeypatch):
     monkeypatch.setattr(_b, "run_browser_resolve", fake_run)
     monkeypatch.setattr(_b, "verify_media", lambda session, url, ref: True)
 
-    got = BrowserBackend().resolve(ResolveRequest(157336, "movie"), FakeSession({}))
+    got = CinesrcBackend().resolve(ResolveRequest(157336, "movie"), FakeSession({}))
     assert [s.backend for s in got] == ["cinesrc"]
     assert got[0].url.endswith("master.m3u8")
     assert "cinesrc.st/embed/movie/157336" in captured["page"]
@@ -328,9 +330,44 @@ def test_browser_backend_respects_failed_verification(monkeypatch):
 
 def test_registry_includes_browser_backend_last():
     ids = [b.id for b in BACKENDS]
-    assert ids == ["vidrift", "vixsrc", "cinesrc"], (
+    assert ids[:2] == ["vidrift", "vixsrc"], (
+        "fast HTTP backends must come first"
+    )
+    assert ids[2:] == ["cinesrc", "vidlink"], (
         "browser-based resolution is slowest, so it must be the last resort"
     )
+
+
+def test_vidlink_page_urls_and_referer():
+    b = VidlinkBackend()
+    assert b.page_url(ResolveRequest(603)) == "https://vidlink.pro/movie/603"
+    assert b.page_url(ResolveRequest(1399, "tv", 2, 5)) == "https://vidlink.pro/tv/1399/2/5"
+    # vidlink's CDN 403s unless the Referer is vidlink itself (measured), not the page URL.
+    assert b.referer_override == "https://vidlink.pro/"
+
+
+def test_vidlink_resolve_accepts_hls_only(monkeypatch):
+    def fake_run(page_url, timeout_ms=50000):
+        return {"url": "https://surge.flooderrr.store/proxy/hls/abc/local.m3u8", "referer": page_url}
+
+    monkeypatch.setattr(_b, "run_browser_resolve", fake_run)
+    seen = {}
+
+    def fake_verify(session, url, referer):
+        seen["referer"] = referer
+        return True
+
+    monkeypatch.setattr(_b, "verify_media", fake_verify)
+    got = VidlinkBackend().resolve(ResolveRequest(603), FakeSession({}))
+    assert [s.backend for s in got] == ["vidlink"]
+    assert seen["referer"] == "https://vidlink.pro/"
+
+
+def test_vidlink_rejects_non_media_capture(monkeypatch):
+    monkeypatch.setattr(_b, "run_browser_resolve",
+                        lambda page_url, timeout_ms=50000: {"url": "https://vixsrc.to/embed/1"})
+    monkeypatch.setattr(_b, "verify_media", lambda *a: True)
+    assert VidlinkBackend().resolve(ResolveRequest(603), FakeSession({})) == []
 
 
 # ------------------------------------------------------------ live smoke
