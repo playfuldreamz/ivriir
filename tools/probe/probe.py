@@ -128,15 +128,20 @@ def fetch_rows(base: str) -> list[dict]:
         return []
 
 
-def run_warm(items: list[dict], backend: dict, already: set) -> list[StreamUrl]:
-    """Resolve a slice of the home screen so first taps hit the cache."""
+def run_warm(items: list[dict], backend: dict, already: set, impls=None) -> list[StreamUrl]:
+    """Resolve a slice of the home screen so first taps hit the cache.
+
+    Uses only the FAST backends: browser-driven ones cost ~8 s each and would blow the CI
+    budget when warming dozens of speculative titles. They are reserved for the request queue.
+    """
     streams: list[StreamUrl] = []
     sess = _session("ivriir-engine")
     for item in items:
         key = (item["type"], int(item["tmdbId"]))
         if key in already:
             continue
-        got = resolve_streams_vidrift(backend, {"type": item["type"], "id": int(item["tmdbId"])}, sess)
+        req = ResolveRequest(tmdb_id=int(item["tmdbId"]), media_type=item.get("type", "movie"))
+        got = resolve_with_all(req, (impls or BACKEND_IMPLS)[:2])
         if got:
             streams.extend(got)
             already.add(key)
