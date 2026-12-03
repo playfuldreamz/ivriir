@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -23,6 +24,7 @@ import androidx.compose.foundation.lazy.items
 import coil.compose.AsyncImage
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.text.BasicTextField
@@ -43,6 +45,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.foundation.focusable
 import androidx.compose.ui.focus.focusRequester
 import androidx.media3.common.C
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -1060,6 +1065,10 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit) {
         mutableStateOf(if (attempts.isEmpty()) "not cached yet - queued - fallback player" else "buffering...")
     }
 
+    // Registered BEFORE the player body so the in-player menu's BackHandler (composed later)
+    // wins: the first BACK closes a menu, the next one exits the player.
+    BackHandler { onExit() }
+
     Column(Modifier.fillMaxSize().background(Color.Black)) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
@@ -1108,7 +1117,28 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit) {
             WebPlayer(request.watchUrl ?: request.embedUrl)
         }
     }
-    BackHandler { onExit() }
+}
+
+/** Which in-player menu is open. */
+private sealed interface PlayerMenu {
+    data object Quality : PlayerMenu
+    data object Subtitles : PlayerMenu
+}
+
+/** One quality choice: a rendition height, or null for "Auto" (adaptive, 1080p cap). */
+private data class QualityChoice(val height: Int?, val label: String, val selected: Boolean)
+
+/** One subtitle choice: a text track, indexable back into `Tracks.groups`. */
+private data class SubtitleChoice(val groupIndex: Int, val trackIndex: Int, val label: String, val selected: Boolean)
+
+private fun heightLabel(h: Int): String = when (h) {
+    2160 -> "2160p (4K)"
+    1440 -> "1440p"
+    1080 -> "1080p"
+    720 -> "720p"
+    480 -> "480p"
+    360 -> "360p"
+    else -> "${h}p"
 }
 
 /** Media3/ExoPlayer in-app playback with our own TV controls overlay. */
@@ -1148,6 +1178,22 @@ private fun NativePlayer(
     var showControls by remember { mutableStateOf(true) }
     val focusRequester = remember { FocusRequester() }
 
+    // In-player OSD state. Focus is handled explicitly (not by Compose focus traversal): the
+    // video surface is a full-screen focusable node, so direction keys are interpreted here.
+    // controlsActive = the OSD has the D-pad; menu = an option list is open on top of it.
+    var menu by remember { mutableStateOf<PlayerMenu?>(null) }
+    var controlsActive by remember { mutableStateOf(false) }
+    var controlIndex by remember { mutableStateOf(0) }   // 0 = Subtitles, 1 = Quality
+    var menuIndex by remember { mutableStateOf(0) }
+    var currentQuality by remember { mutableStateOf<Int?>(null) }
+    var qualityChoices by remember { mutableStateOf<List<QualityChoice>>(emptyList()) }
+    var subtitleChoices by remember { mutableStateOf<List<SubtitleChoice>>(emptyList()) }
+    val menuListState = rememberLazyListState()
+
+    // Keep the highlighted option on screen while the D-pad walks a long subtitle list.
+    LaunchedEffect(menu, menuIndex) {
+        if (menu != null) runCatching { menuListState.animateScrollToItem(menuIndex) }
+    }
     DisposableEffect(attemptKey) { onDispose { exoPlayer.release() } }
 
     LaunchedEffect(attemptKey, hlsUrl) {
@@ -1192,10 +1238,10 @@ private fun NativePlayer(
         }
     }
 
-    // Auto-hide the overlay like a normal TV player.
+    // Auto-hide the OSD, but never while the D-pad is inside it or a menu is open.
     var interaction by remember { mutableStateOf(0) }
-    LaunchedEffect(showControls, interaction) {
-        if (showControls) {
+    LaunchedEffect(showControls, interaction, menu, controlsActive) {
+        if (showControls && menu == null && !controlsActive) {
             kotlinx.coroutines.delay(4000)
             showControls = false
         }
@@ -1214,56 +1260,210 @@ private fun NativePlayer(
         bump()
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .focusRequester(focusRequester)
-            .focusable()
-            .onPreviewKeyEvent { event ->
-                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                when (event.key) {
-                    Key.DirectionCenter, Key.Enter -> {
-                        if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                        bump()
-                        true
-                    }
-                    Key.DirectionLeft -> { seekBy(-10_000); true }
-                    Key.DirectionRight -> { seekBy(10_000); true }
-                    Key.MediaPlayPause -> {
-                        if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                        true
-                    }
-                    else -> { bump(); false }
+    fun openQualityMenu() {
+        val heights = sortedSetOf<Int>()
+        for (group in exoPlayer.currentTracks.groups) {
+            if (group.type != C.TRACK_TYPE_VIDEO) continue
+            for (i in 0 until group.length) {
+                val f = group.getTrackFormat(i)
+                if (f.height > 0) heights.add(f.height)
+            }
+        }
+        val auto = QualityChoice(null, "Auto (adaptive, 1080p cap)", currentQuality == null)
+        qualityChoices = listOf(auto) + heights.sortedDescending().map {
+            QualityChoice(it, heightLabel(it), currentQuality == it)
+        }
+        subtitleChoices = emptyList()
+        menuIndex = 0
+        menu = PlayerMenu.Quality
+        bump()
+    }
+
+    fun openSubtitleMenu() {
+        val choices = ArrayList<SubtitleChoice>()
+        val groups = exoPlayer.currentTracks.groups
+        for ((g, group) in groups.withIndex()) {
+            if (group.type != C.TRACK_TYPE_TEXT) continue
+            for (i in 0 until group.length) {
+                val f = group.getTrackFormat(i)
+                val lang = if (f.language.isNullOrEmpty() || f.language == "und") "" else " (${f.language})"
+                val label = (f.label ?: "Track ${i + 1}") + lang
+                choices.add(SubtitleChoice(g, i, label, group.isTrackSelected(i)))
+            }
+        }
+        subtitleChoices = choices
+        qualityChoices = emptyList()
+        menuIndex = 0
+        menu = PlayerMenu.Subtitles
+        bump()
+    }
+
+    /** Selecting an option returns the D-pad to the video (OSD stays up for a few seconds). */
+    fun closeMenus() {
+        menu = null
+        menuIndex = 0
+        controlsActive = false
+        bump()
+    }
+    /**
+     * Pin the video rendition. "Auto" keeps the adaptive selector with the Fire TV safe 1080p
+     * cap; a specific height constrains size AND bitrate to that rendition so the selector cannot
+     * drift back up to a heavier one mid-playback.
+     */
+    fun applyQuality(height: Int?) {
+        val params = exoPlayer.trackSelectionParameters.buildUpon()
+        if (height == null) {
+            params.setMaxVideoSize(1920, 1080).setMaxVideoBitrate(Int.MAX_VALUE)
+        } else {
+            var bestBitrate = 0
+            for (group in exoPlayer.currentTracks.groups) {
+                if (group.type != C.TRACK_TYPE_VIDEO) continue
+                for (i in 0 until group.length) {
+                    val f = group.getTrackFormat(i)
+                    if (f.height == height && f.bitrate > bestBitrate) bestBitrate = f.bitrate
                 }
-            },
-    ) {
-        // Rebind the surface on every attempt: after a failover there is a NEW ExoPlayer and
-        // the old PlayerView would keep the released one (rendering a black frame).
-        key(attemptKey) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        useController = false   // ours is D-pad friendly and always reachable
+            }
+            params.setMaxVideoSize(height * 16 / 9, height)
+            if (bestBitrate > 0) params.setMaxVideoBitrate(bestBitrate)
+        }
+        exoPlayer.trackSelectionParameters = params.build()
+        currentQuality = height
+        closeMenus()
+    }
+
+    fun applySubtitle(choice: SubtitleChoice?) {
+        val params = exoPlayer.trackSelectionParameters.buildUpon()
+        if (choice == null) {
+            params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        } else {
+            params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            val group = exoPlayer.currentTracks.groups[choice.groupIndex]
+            // Media3 1.5 API: one override wins for a track type.
+            params.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            params.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, choice.trackIndex))
+        }
+        exoPlayer.trackSelectionParameters = params.build()
+        closeMenus()
+    }
+
+
+    // Controls sit BELOW the video surface in the layout (not drawn over it): a full-screen
+    // focusable Box swallows direction keys, so DOWN could never reach the buttons. The controls
+    // auto-hide and the video reclaims the space.
+    Column(Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .focusRequester(focusRequester)
+                .focusable()
+                .onPreviewKeyEvent { event ->
+                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                    val open = menu
+                    when (event.key) {
+                        Key.DirectionCenter, Key.Enter -> {
+                            when {
+                                open == PlayerMenu.Quality ->
+                                    qualityChoices.getOrNull(menuIndex)?.let { applyQuality(it.height) }
+                                open == PlayerMenu.Subtitles ->
+                                    if (menuIndex < subtitleChoices.size) {
+                                        applySubtitle(subtitleChoices[menuIndex])
+                                    } else {
+                                        applySubtitle(null)  // "Off" row
+                                    }
+                                controlsActive ->
+                                    if (controlIndex == 0) openSubtitleMenu() else openQualityMenu()
+                                else -> {
+                                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                    bump()
+                                }
+                            }
+                            true
+                        }
+                        Key.DirectionLeft -> {
+                            when {
+                                open != null -> true
+                                controlsActive -> { controlIndex = 0; true }
+                                else -> { seekBy(-10_000); true }
+                            }
+                        }
+                        Key.DirectionRight -> {
+                            when {
+                                open != null -> true
+                                controlsActive -> { controlIndex = 1; true }
+                                else -> { seekBy(10_000); true }
+                            }
+                        }
+                        Key.DirectionDown -> {
+                            when {
+                                open == PlayerMenu.Quality -> {
+                                    menuIndex = (menuIndex + 1).coerceAtMost(qualityChoices.lastIndex.coerceAtLeast(0))
+                                    true
+                                }
+                                open == PlayerMenu.Subtitles -> {
+                                    // Last row is always "Off".
+                                    menuIndex = (menuIndex + 1).coerceAtMost(subtitleChoices.size)
+                                    true
+                                }
+                                controlsActive -> true
+                                else -> {
+                                    // Enter the OSD from the video.
+                                    showControls = true
+                                    interaction++
+                                    controlsActive = true
+                                    controlIndex = 0
+                                    true
+                                }
+                            }
+                        }
+                        Key.DirectionUp -> {
+                            when {
+                                open == PlayerMenu.Quality ->
+                                    menuIndex = (menuIndex - 1).coerceAtLeast(0)
+                                open == PlayerMenu.Subtitles ->
+                                    menuIndex = (menuIndex - 1).coerceAtLeast(0)
+                                controlsActive -> controlsActive = false
+                                else -> Unit
+                            }
+                            bump()
+                            true
+                        }
+                        Key.MediaPlayPause -> {
+                            if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                            true
+                        }
+                        else -> { bump(); false }
                     }
                 },
-                update = { view -> view.player = exoPlayer },
-            )
+        ) {
+            // Rebind the surface on every attempt: after a failover there is a NEW ExoPlayer and
+            // the old PlayerView would keep the released one (rendering a black frame).
+            key(attemptKey) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            useController = false   // ours is D-pad friendly and always reachable
+                        }
+                    },
+                    update = { view -> view.player = exoPlayer },
+                )
+            }
         }
 
         if (showControls) {
             Column(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .background(Color(0xCC000000))
-                    .padding(horizontal = 40.dp, vertical = 20.dp),
+                    .padding(horizontal = 40.dp, vertical = 16.dp),
             ) {
                 Text(
-                    "${if (isPlaying) "PLAYING" else "PAUSED"}  -  subs: ${if (subsOn) "en" else "off"}" +
-                        "  -  audio: $audioLang  -  left/right = 10s  -  OK = play/pause",
+                    "${if (isPlaying) "PLAYING" else "PAUSED"}  -  subs: ${if (subsOn) "on" else "off"}" +
+                        "  -  audio: $audioLang  -  quality: ${currentQuality?.let(::heightLabel) ?: "auto"}" +
+                        "  -  left/right = 10s  -  OK = play/pause  -  down = controls",
                     color = Color(0xFFE8E8F0),
-                    fontSize = 16.sp,
+                    fontSize = 15.sp,
                 )
                 Spacer(Modifier.height(10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1286,7 +1486,111 @@ private fun NativePlayer(
                     Spacer(Modifier.width(12.dp))
                     Text(fmt(duration), color = Color(0xFFB9B9CC), fontSize = 14.sp)
                 }
+
+                // Option list for the open menu (quality or subtitles), above the buttons.
+                menu?.let { open ->
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        if (open == PlayerMenu.Quality) "QUALITY" else "SUBTITLES",
+                        color = Color(0xFF8A8AA0),
+                        fontSize = 13.sp,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    LazyColumn(
+                        state = menuListState,
+                        modifier = Modifier.heightIn(max = 280.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (open == PlayerMenu.Quality) {
+                            itemsIndexed(qualityChoices) { index, choice ->
+                                MenuRow(
+                                    label = choice.label,
+                                    selected = choice.selected,
+                                    highlighted = menuIndex == index,
+                                ) { applyQuality(choice.height) }
+                            }
+                        } else {
+                            itemsIndexed(subtitleChoices) { index, choice ->
+                                MenuRow(
+                                    label = choice.label,
+                                    selected = choice.selected,
+                                    highlighted = menuIndex == index,
+                                ) { applySubtitle(choice) }
+                            }
+                            item {
+                                MenuRow(
+                                    label = "Off",
+                                    selected = !subsOn,
+                                    highlighted = menuIndex == subtitleChoices.size,
+                                ) { applySubtitle(null) }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    PlayerButton(
+                        label = "Subtitles: ${if (subsOn) "on" else "off"}",
+                        highlighted = controlsActive && controlIndex == 0,
+                    ) { openSubtitleMenu() }
+                    Spacer(Modifier.width(12.dp))
+                    PlayerButton(
+                        label = "Quality: ${currentQuality?.let(::heightLabel) ?: "auto"}",
+                        highlighted = controlsActive && controlIndex == 1,
+                    ) { openQualityMenu() }
+                    Spacer(Modifier.width(20.dp))
+                    Text("UP = video   -   BACK = exit", color = Color(0xFF7A7A90), fontSize = 13.sp)
+                }
             }
+        }
+    }
+
+    // BACK closes an open menu, then leaves the OSD, then (via PlayerScreen's handler) exits.
+    BackHandler(enabled = menu != null) { closeMenus() }
+    BackHandler(enabled = menu == null && controlsActive) {
+        controlsActive = false
+        bump()
+    }
+}
+
+/** Small pill button in the player's control bar. */
+@Composable
+private fun PlayerButton(label: String, highlighted: Boolean = false, onClick: () -> Unit) {
+    Card(
+        onClick = onClick,
+        colors = CardDefaults.colors(
+            containerColor = if (highlighted) Color(0xFF3C5A46) else Color(0xFF2A2A36),
+        ),
+    ) {
+        Box(Modifier.padding(horizontal = 18.dp, vertical = 10.dp)) {
+            Text(label, color = Color(0xFFE8E8F0), fontSize = 15.sp)
+        }
+    }
+}
+
+/** One row in a player menu: label plus a marker for the current choice. */
+@Composable
+private fun MenuRow(
+    label: String,
+    selected: Boolean,
+    highlighted: Boolean,
+    onClick: () -> Unit,
+) {
+    Card(
+        onClick = onClick,
+        colors = CardDefaults.colors(
+            containerColor = if (highlighted) Color(0xFF3C5A46) else if (selected) Color(0xFF26402E) else Color(0xFF1A1A24),
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(label, color = if (selected) Color(0xFF7BD88F) else Color(0xFFE8E8F0), fontSize = 15.sp)
+            Spacer(Modifier.weight(1f))
+            if (selected) Text("selected", color = Color(0xFF7BD88F), fontSize = 13.sp)
         }
     }
 }
