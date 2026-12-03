@@ -174,6 +174,42 @@ object EngineApi {
         return out.distinctBy { it.height to it.codecs }.sortedByDescending { it.height }
     }
 
+/**
+     * The variant playlist URL for [height] inside a master playlist (nearest at or below it).
+     * Needed by the segment warmer: warming has to know the segment URIs of the target rendition.
+     */
+    fun renditionUrl(masterUrl: String, referer: String?, height: Int): String? {
+        val body = try {
+            val req = Request.Builder()
+                .url(masterUrl)
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) " +
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                .apply { if (!referer.isNullOrEmpty()) header("Referer", referer) }
+                .build()
+            http.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return null
+                res.body?.string() ?: ""
+            }
+        } catch (_: Exception) {
+            return null
+        }
+        var pending: Int? = null
+        val found = ArrayList<Pair<Int, String>>()
+        for (line in body.lineSequence()) {
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                pending = Regex("RESOLUTION=\\d+x(\\d+)").find(line)?.groupValues?.get(1)?.toIntOrNull()
+            } else if (pending != null && line.isNotBlank() && !line.startsWith("#")) {
+                found.add(pending to line.trim())
+                pending = null
+            }
+        }
+        if (found.isEmpty()) return null
+        val base = masterUrl.substringBeforeLast('/') + "/"
+        val pick = found.filter { it.first <= height }.maxByOrNull { it.first } ?: found.minByOrNull { it.first }!!
+        val uri = pick.second
+        return if (uri.startsWith("http")) uri else base + uri
+    }
+
     /** Full-text search across the engine's provider set. */
     fun search(query: String): List<Item> {
         val json = getJson("/v1/search?q=" + java.net.URLEncoder.encode(query, "UTF-8"))

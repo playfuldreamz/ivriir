@@ -1490,6 +1490,8 @@ private fun NativePlayer(
     // that is not a real stall. Ignore stalls shortly after a switch, otherwise picking 1080p
     // instantly "proves" 1080p is bad and steps itself back down (observed).
     var lastQualityChangeMs by remember(attemptKey) { mutableStateOf(0L) }
+    // Shown in the OSD while the edge cache is being warmed for a 1080p/4K promotion.
+    var warming by remember(attemptKey) { mutableStateOf<String?>(null) }
     // True once the first frame is up and the "start on the lightest rendition" constraint has
     // been released (declared outside the player so a failover attempt resets it).
     var releasedStart by remember(attemptKey) { mutableStateOf(false) }
@@ -1569,6 +1571,28 @@ private fun NativePlayer(
         })
         exoPlayer.setMediaSource(sourceFactory.createMediaSource(buildMediaItem(hlsUrl, subtitles, mimeType)))
         exoPlayer.prepare()
+
+        // A saved 1080p/4K preference starts on that rendition, which on a cold CDN is exactly
+        // the case that used to stall. Warm its segments in the background immediately, so the
+        // buffer fills from the edge instead of from a 1.2-1.9 Mbps origin pull.
+        if ((savedQuality ?: 0) >= 1080) {
+            scope.launch {
+                val variant = withContext(Dispatchers.IO) {
+                    EngineApi.renditionUrl(hlsUrl, referer, savedQuality!!)
+                }
+                if (variant != null) {
+                    withContext(Dispatchers.IO) {
+                        SegmentWarmer.warm(
+                            variantUrl = variant,
+                            referer = referer,
+                            fromSegment = (startPositionMs / 4_000L).toInt(),
+                            shouldStop = { false },
+                        ) { n -> warming = "warming ${heightLabel(savedQuality!!)} $n/${SegmentWarmer.TARGET_AHEAD}" }
+                    }
+                    warming = null
+                }
+            }
+        }
 
         // A saved quality is a PREFERENCE, not a promise: if the user last picked 4K and this
         // stream tops out at 1080p, honouring 2160p kept the ceiling at 3840x2160, enabled the
@@ -1719,7 +1743,36 @@ private fun NativePlayer(
      * cap; a specific height constrains size AND bitrate to that rendition so the selector cannot
      * drift back up to a heavier one mid-playback.
      */
-    fun applyQuality(height: Int?) {
+    /**
+     * Apply a quality. For 1080p+ on a cold stream this first warms the rendition's segments at
+     * the CDN edge (measured: cold origin pull 1.2-1.9 Mbps vs 100-200 Mbps when cached), so the
+     * switch does not immediately stall and fall back. The OSD shows progress meanwhile.
+     */
+    fun applyQuality(height: Int?, warmFirst: Boolean = true) {
+        val needsWarm = warmFirst && height != null && height >= 1080
+        if (needsWarm) {
+            scope.launch {
+                val variant = withContext(Dispatchers.IO) {
+                    EngineApi.renditionUrl(hlsUrl, referer, height!!)
+                }
+                if (variant != null) {
+                    warming = "warming ${heightLabel(height)} 0/${SegmentWarmer.TARGET_AHEAD}"
+                    withContext(Dispatchers.IO) {
+                        SegmentWarmer.warm(
+                            variantUrl = variant,
+                            referer = referer,
+                            fromSegment = (position / 4_000L).toInt(),
+                            shouldStop = { false },
+                        ) { n ->
+                            warming = "warming ${heightLabel(height)} $n/${SegmentWarmer.TARGET_AHEAD}"
+                        }
+                    }
+                    warming = null
+                }
+                applyQuality(height, warmFirst = false)
+            }
+            return
+        }
         val params = exoPlayer.trackSelectionParameters.buildUpon()
         if (height == null) {
             params.setMaxVideoSize(1920, 1080).setMaxVideoBitrate(AUTO_MAX_BITRATE)
@@ -1868,7 +1921,8 @@ private fun NativePlayer(
                     .padding(horizontal = 40.dp, vertical = 16.dp),
             ) {
                 Text(
-                    "${if (isPlaying) "PLAYING" else "PAUSED"}  -  subs: ${if (subsOn) "on" else "off"}" +
+                    (warming ?: "") + (if (warming != null) "  -  " else "") +
+                        "${if (isPlaying) "PLAYING" else "PAUSED"}  -  subs: ${if (subsOn) "on" else "off"}" +
                         "  -  audio: $audioLang  -  quality: ${currentQuality?.let(::heightLabel) ?: "auto"}" +
                         "  -  left/right = 10s  -  OK = play/pause  -  down = controls",
                     color = Color(0xFFE8E8F0),
