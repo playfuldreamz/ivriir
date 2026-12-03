@@ -1,8 +1,20 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+// Release signing material lives outside the repo: the keystore at C:/Users/obose/ivriir-keys and
+// the passphrase in the DPAPI credential vault (utility/credential-vault). local.properties is
+// gitignored, so no secret is ever committed - see INSTALL.md for how to rebuild a release.
+val signingProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+fun signingProp(key: String): String? =
+    (signingProps.getProperty(key) ?: System.getenv(key))?.takeIf { it.isNotBlank() }
 
 android {
     namespace = "com.ivriir.tv"
@@ -17,13 +29,31 @@ android {
         applicationId = "com.ivriir.tv"
         minSdk = 23
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
+    }
+
+    signingConfigs {
+        create("release") {
+            val storePath = signingProp("IVRIIR_KEYSTORE")
+            if (storePath != null) {
+                storeFile = file(storePath)
+                storePassword = signingProp("IVRIIR_KEYSTORE_PASS")
+                keyAlias = signingProp("IVRIIR_KEY_ALIAS") ?: "ivriir"
+                keyPassword = signingProp("IVRIIR_KEYSTORE_PASS")
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            // Sign only when the material is present, so CI without the key still builds.
+            signingConfig = if (signingProp("IVRIIR_KEYSTORE") != null) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
