@@ -178,6 +178,7 @@ def run_warm(
     already: set,
     impls=None,
     browser_budget: int = 24,
+    second_source_budget: int = 10,
     deadline: float | None = None,
 ) -> list[StreamUrl]:
     """Resolve a slice of the home screen so first taps hit the cache.
@@ -190,6 +191,12 @@ def run_warm(
     ~34 s of dead waiting before), so the budget went 8 -> 24. That is ~90 s of CI and is what
     takes coverage past the point where every home-row series is covered; the deadline still
     trims it if the run is slow.
+
+    A title with only ONE source has no failover: if that backend dies mid-playback the client
+    falls back to a WebView. So after a successful fast-path resolve we also try a portable
+    browser backend for a SECOND source, up to `second_source_budget` extra resolutions. The
+    engine hands the client every cached backend (best first), so this is what makes failover
+    real rather than theoretical.
     """
     streams: list[StreamUrl] = []
     all_impls = impls or BACKEND_IMPLS
@@ -198,6 +205,7 @@ def run_warm(
     # Slow path: browser backends that are known to produce CLIENT-PORTABLE URLs.
     slow = [i for i in all_impls if isinstance(i, BrowserBackend) and getattr(i, "portable", True)]
     spent = 0
+    extras = 0
     for item in items:
         is_tv = item.get("type") == "tv"
         season = int(item.get("season") or 1) if is_tv else 0
@@ -216,11 +224,27 @@ def run_warm(
             if deadline is None or time.monotonic() < deadline:
                 spent += 1
                 got = resolve_with_all(req, slow)
-        if got:
-            streams.extend(got)
-            already.add(key)
-    if spent:
-        print(f"  warm: spent {spent} browser resolutions (budget {browser_budget})")
+        if not got:
+            continue
+        streams.extend(got)
+        already.add(key)
+
+        # Second source, whatever answered first: the remaining PORTABLE backends only (the fast
+        # one was already tried above). Failover needs a *different* backend, and the engine
+        # serves every cached backend to the client in order.
+        answered = {s.backend for s in got}
+        others = [i for i in slow if i.id not in answered]
+        if others and extras < second_source_budget:
+            if deadline is None or time.monotonic() < deadline:
+                extras += 1
+                fresh = [s for s in resolve_with_all(req, others) if s.backend not in answered]
+                if fresh:
+                    streams.extend(fresh)
+    if spent or extras:
+        print(
+            f"  warm: {spent} browser resolutions (budget {browser_budget}), "
+            f"{extras} second-source lookups (budget {second_source_budget})"
+        )
     return streams
 
 
@@ -646,6 +670,9 @@ def main(argv: list[str]) -> int:
                 BACKENDS[0],
                 already,
                 browser_budget=24,
+                # Second sources cost a browser resolution each; a handful per run gradually
+                # builds failover coverage across the catalogue without blowing the budget.
+                second_source_budget=10,
                 deadline=started + args.budget_seconds - 45,
             )
             print(f"--- home rows: {len(rows)} titles, warmed {len(warm)} ---")
