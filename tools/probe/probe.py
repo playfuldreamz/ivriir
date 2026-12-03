@@ -136,6 +136,45 @@ def run_queue(queue: list[dict], backend: dict, budget_seconds: int = 240) -> li
     return streams
 
 
+@dataclass
+class Capability:
+    """A backend HAS the title, even though its URL may be uncacheable (IP-bound)."""
+    tmdbId: int
+    type: str
+    backend: str
+    available: bool
+
+
+def probe_device_capabilities(items: list[dict], limit: int = 40) -> list[Capability]:
+    """Ask vixsrc, per title, whether it carries it.
+
+    vixsrc is IP-bound: the URL it mints works only where it was minted, which is why it never
+    enters stream_cache. But the app mints its own token on the TV (VixsrcDirect), so "vixsrc has
+    this title" == "the user can play it". Recording availability (not a URL) is what lets
+    /v1/coverage report real playability instead of under-reporting by ~17 points.
+    """
+    out: list[Capability] = []
+    vix = next((b for b in BACKEND_IMPLS if b.id == "vixsrc"), None)
+    if vix is None:
+        return out
+    sess = _session("vixsrc.to")
+    for item in items[:limit]:
+        tmdb = int(item["tmdbId"])
+        media_type = item.get("type", "movie")
+        season = int(item.get("season") or 1)
+        episode = int(item.get("episode") or 1)
+        try:
+            api = vix.api_path(ResolveRequest(tmdb, media_type, season, episode))
+            r = sess.get(vix.host + api, timeout=15,
+                         headers={"Referer": f"{vix.host}/{media_type}/{tmdb}"})
+            body = r.json() if r.status_code == 200 else {}
+            has = bool((body or {}).get("src"))
+        except Exception:  # noqa: BLE001 - capability is advisory
+            has = False
+        out.append(Capability(tmdb, media_type, "vixsrc", has))
+    return out
+
+
 def fetch_coverage(base: str, detail: bool = False) -> dict | None:
     """Engine-measured native coverage of what the TV home screen currently shows.
 
@@ -624,6 +663,7 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     streams: list[StreamUrl] = []
+    capabilities: list[Capability] = []
     started = time.monotonic()
 
     def remaining() -> float:
@@ -723,6 +763,13 @@ def main(argv: list[str]) -> int:
             missing = coverage.get("missingTitles") or []
             if missing:
                 print("  missing: " + ", ".join(m.get("title", "?") for m in missing[:8]))
+            # Titles the engine could not serve from cache: check whether vixsrc has them, which
+            # means the device can play them (it mints its own token).
+            if missing and phase("capabilities"):
+                capabilities = probe_device_capabilities(missing, limit=40)
+                playable = sum(1 for c in capabilities if c.available)
+                print(f"  capabilities: {playable}/{len(capabilities)} missing titles are "
+                      f"device-playable via vixsrc")
 
     print("--- backends ---")
     for b in backend_results:
@@ -756,8 +803,12 @@ def main(argv: list[str]) -> int:
         # tmdb_id/media_type and the ingest would silently drop every stream.
         # season/episode are mandatory for TV: the cache is keyed per episode.
         "streams": stream_payload(streams),
+        # Availability-only signals (see probe_device_capabilities); the engine needs these to
+        # report what a user can actually play, not just what is cached.
+        "capabilities": [asdict(c) for c in capabilities],
     }
-    if not (payload["results"] or payload["backends"] or payload["streams"]):
+    if not (payload["results"] or payload["backends"] or payload["streams"]
+            or payload["capabilities"]):
         # Every phase was skipped by the budget (a slow run): nothing to say, and the engine
         # rejects empty payloads - report success so the job is not marked failed.
         print("budget spent before any phase produced data - nothing to ingest")

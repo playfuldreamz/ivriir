@@ -410,13 +410,24 @@ export default {
           referer?: string
           portable?: boolean
         }>
+        // Availability only (no URL): a backend HAS the title even though the URL it would mint
+        // is IP-bound and cannot be cached. vixsrc is the case that matters - the app mints its
+        // own token on the device, so "vixsrc has it" means "the user can play it".
+        capabilities?: Array<{
+          tmdbId?: number
+          type?: string
+          backend?: string
+          available?: boolean
+        }>
       } | null
       const incoming = body?.results
       const incomingBackends = body?.backends
       const incomingStreams = body?.streams
+      const incomingCaps = body?.capabilities
       if ((!Array.isArray(incoming) || incoming.length === 0)
         && (!Array.isArray(incomingBackends) || incomingBackends.length === 0)
-        && (!Array.isArray(incomingStreams) || incomingStreams.length === 0)) {
+        && (!Array.isArray(incomingStreams) || incomingStreams.length === 0)
+        && (!Array.isArray(incomingCaps) || incomingCaps.length === 0)) {
         return json({ error: 'results[] or backends[] or streams[] required' }, 400)
       }
 
@@ -430,7 +441,12 @@ export default {
       const validStreams = (Array.isArray(incomingStreams) ? incomingStreams : []).filter(
         (s) => typeof s.url === 'string' && s.url.length > 0 && typeof s.tmdbId === 'number',
       )
-      if (valid.length === 0 && validBackends.length === 0 && validStreams.length === 0) {
+      const validCaps = (Array.isArray(incomingCaps) ? incomingCaps : []).filter(
+        (c) => typeof c.backend === 'string' && (c.backend as string).length > 0
+          && typeof c.tmdbId === 'number',
+      )
+      if (valid.length === 0 && validBackends.length === 0 && validStreams.length === 0
+        && validCaps.length === 0) {
         return json({ error: 'no valid results' }, 400)
       }
 
@@ -458,6 +474,20 @@ export default {
             typeof r.status === 'number' ? r.status : null,
             typeof r.ms === 'number' ? r.ms : null,
             String(r.detail ?? '').slice(0, 200),
+            now,
+          ),
+        ),
+        ...validCaps.map((c) =>
+          env.DB.prepare(
+            `INSERT INTO title_capability (tmdb_id, media_type, backend, available, checked_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(tmdb_id, media_type, backend) DO UPDATE SET
+               available = excluded.available, checked_at = excluded.checked_at`,
+          ).bind(
+            Number(c.tmdbId),
+            String(c.type ?? 'movie').slice(0, 8),
+            String(c.backend).slice(0, 32),
+            c.available === false ? 0 : 1,
             now,
           ),
         ),
@@ -529,6 +559,7 @@ export default {
         passed: valid.filter((r) => r.ok === true).length,
         backends_accepted: validBackends.length,
         backends_passed: validBackends.filter((r) => r.ok === true).length,
+        capabilities_accepted: validCaps.length,
       })
     }
 
@@ -669,12 +700,34 @@ export default {
         byTitle.set(key, backends)
       }
 
+      // Titles a backend HAS but whose URL cannot be cached (IP-bound: vixsrc). The app mints
+      // its own token on the device, so these are playable for the user even though they are
+      // not "covered" by stream_cache.
+      const { results: capRows } = await env.DB.prepare(
+        `SELECT tmdb_id, media_type, backend FROM title_capability
+         WHERE available = 1 AND checked_at >= datetime('now', '-7 days')`,
+      ).all<{ tmdb_id: number; media_type: string; backend: string }>()
+      const capsByTitle = new Map<string, Set<string>>()
+      for (const row of capRows) {
+        const key = `${row.media_type}:${row.tmdb_id}`
+        const set = capsByTitle.get(key) ?? new Set<string>()
+        set.add(row.backend)
+        capsByTitle.set(key, set)
+      }
+
       const covered: Array<CatalogTitle & { backends: string[] }> = []
+      const deviceOnly: Array<CatalogTitle & { backends: string[] }> = []
       const missing: CatalogTitle[] = []
       for (const item of catalog) {
-        const backends = byTitle.get(`${item.type}:${item.tmdbId}`)
+        const key = `${item.type}:${item.tmdbId}`
+        const backends = byTitle.get(key)
         if (backends && backends.size > 0) {
           covered.push({ ...item, backends: [...backends].sort() })
+          continue
+        }
+        const caps = capsByTitle.get(key)
+        if (caps && caps.size > 0) {
+          deviceOnly.push({ ...item, backends: [...caps].sort() })
         } else {
           missing.push(item)
         }
@@ -694,15 +747,23 @@ export default {
           'vidfast URLs are IP-bound (403 for any other IP) and are never counted or served.',
         titles: catalog.length,
         covered: covered.length,
+        // Playable without a cached URL (device mints its own token, e.g. vixsrc).
+        deviceOnly: deviceOnly.length,
+        // Nothing anywhere: genuinely unavailable right now.
         missing: missing.length,
+        // Engine-cache coverage (what the runner can serve straight from D1).
         coveragePct: catalog.length
           ? Math.round((covered.length / catalog.length) * 1000) / 10
+          : 0,
+        // What the user actually experiences: cached OR device-mintable.
+        playablePct: catalog.length
+          ? Math.round(((covered.length + deviceOnly.length) / catalog.length) * 1000) / 10
           : 0,
         // Titles with a second source: this is what makes play-time failover real.
         multiSource: covered.filter((item) => item.backends.length > 1).length,
         perBackend,
         missingTitles: missing,
-        ...(detail ? { coveredTitles: covered } : {}),
+        ...(detail ? { coveredTitles: covered, deviceOnlyTitles: deviceOnly } : {}),
       })
     }
 
