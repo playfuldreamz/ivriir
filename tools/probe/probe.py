@@ -30,6 +30,7 @@ from curl_cffi import requests
 
 from backends import (
     BACKENDS as BACKEND_IMPLS,
+    BrowserBackend,
     ResolveRequest,
     StreamUrl,
     resolve_with_all,
@@ -328,21 +329,32 @@ BACKEND_CANARIES = [
 ]
 
 
-def run_backends(backends: list[dict], canaries: list[dict]) -> tuple[list[BackendResult], list[StreamUrl]]:
+def run_backends(
+    backends: list[dict],
+    canaries: list[dict],
+    deadline: float | None = None,
+) -> tuple[list[BackendResult], list[StreamUrl]]:
     """Probe EVERY backend implementation (not just vidrift) and warm its canaries.
 
     Backend health is the axis the engine scores and the client trusts, so each resolver in
-    backends.BACKENDS gets its own health row here.
+    backends.BACKENDS gets its own health row here. Browser backends cost ~10-30 s per canary,
+    so they get a short canary pool and are skipped outright when the wall-clock deadline is
+    close - a cancelled CI run ingests nothing.
     """
     out: list[BackendResult] = []
     streams: list[StreamUrl] = []
     sess = _session("ivriir-engine")
     pool = BACKEND_CANARIES
     for impl in BACKEND_IMPLS:
+        if deadline is not None and time.monotonic() > deadline:
+            print(f"  backend {impl.id}: SKIPPED (run budget)")
+            continue
+        is_browser = isinstance(impl, BrowserBackend)
+        impl_pool = pool[:2] if is_browser else pool
         started_all = _now()
         resolved = 0
         errors = 0
-        for canary in pool:
+        for canary in impl_pool:
             req = ResolveRequest(
                 tmdb_id=int(canary["id"]),
                 media_type=canary.get("type", "movie"),
@@ -366,7 +378,7 @@ def run_backends(backends: list[dict], canaries: list[dict]) -> tuple[list[Backe
                 healthy,
                 200 if healthy else None,
                 ms,
-                f"resolved {resolved}/{len(pool)} canaries" + (f", {errors} errors" if errors else ""),
+                f"resolved {resolved}/{len(impl_pool)} canaries" + (f", {errors} errors" if errors else ""),
             )
         )
     return out, streams
@@ -462,9 +474,12 @@ def probe_search(provider: dict, sess: requests.Session) -> Result:
         return Result(provider["id"], "L1", False, None, _now() - started, str(exc)[:160])
 
 
-def run(providers: list[dict], canaries: list[dict]) -> list[Result]:
+def run(providers: list[dict], canaries: list[dict], deadline: float | None = None) -> list[Result]:
     results: list[Result] = []
     for provider in providers:
+        if deadline is not None and time.monotonic() > deadline:
+            print("  frontends: stopping (run budget)")
+            break
         sess = _session(provider.get("parent") or provider["domains"][0])
         if provider["id"] == "7movies":
             results.append(probe_search(provider, sess))
@@ -560,11 +575,13 @@ def main(argv: list[str]) -> int:
     # Frontend L0/L2 probes and backend health are how the registry stays honest; both are
     # skipped (not failed) when the budget is already spent.
     if phase("frontends"):
-        results = run(PROVIDERS, CANARIES)
+        results = run(PROVIDERS, CANARIES, deadline=started + args.budget_seconds - 150)
     else:
         results = []
     if phase("backends"):
-        backend_results, backend_streams = run_backends(BACKENDS, CANARIES)
+        backend_results, backend_streams = run_backends(
+            BACKENDS, CANARIES, deadline=started + args.budget_seconds - 90
+        )
         streams.extend(backend_streams)
     else:
         backend_results = []
