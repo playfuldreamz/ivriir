@@ -22,6 +22,16 @@ Workers egress risk retired â€” no Browser Rendering needed for v0.
 | `GET /v1/stream?id=&type=` | Cached HLS URL(s) for a title (12h TTL), or empty. |
 | `GET /v1/backends` | Backend health (the real axis) with the frontends behind each. |
 | `POST /v1/ingest` | Probe results from the free runner (header `x-ingest-token`). Accepts `results[]` and `backends[]`. |
+| `GET /v1/play?id=&type=&season=&episode=` | Ranked play options + cached portable stream, referer, container and failover candidates for the client. |
+| `GET /v1/rows` | Home-screen catalogue rows from TMDB (key stays server-side). |
+| `GET /v1/tv?id=` | Seasons and episode counts for the episode picker. |
+| `GET /v1/coverage?perRow=&detail=` | Automated native-coverage sweep: live catalogue vs portable `stream_cache` (coverage %, multi-source count, per-backend, missing titles). |
+| `GET /v1/diag/fetch?url=&referer=` | Ops: fetch a resolved URL from Cloudflare's egress to test whether a stream is playable from another IP (host allowlist, `x-ingest-token`). |
+| `GET /v1/kick` | Dispatch the runner now (cron/manual recovery). |
+
+Cached streams are keyed per **episode**: `stream_cache(tmdb_id, media_type, season, episode,
+backend)`; movies use the `0/0` sentinel. `stream_cache.portable = 0` rows were minted by an
+IP-bound backend (vixsrc, vidfast) and are never served.
 
 ## Backend layer (schema 2)
 

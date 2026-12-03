@@ -158,3 +158,21 @@ Remaining gaps for coverage: very new movies (not yet on any backend) and TV sho
 does not carry (Rings of Power-style exclusives aside, the missing TV list is now short). Next
 lever is a device-side capture path for vidfast/vixsrc-style IP-bound backends, which would lift
 coverage without touching the cache.
+
+## Status update (2026-12-03, fourth pass) - playback stability
+
+First real user complaint ("it stops for a long time, then continues") was diagnosed from logcat
+on the Fire TV, not by eye:
+
+- The cinesrc CDN's 1080p rendition is **~5.7 Mbps** and the WiFi link sits at that edge, so the
+  adaptive selector flapped 1080p<->720p every ~15 s (each switch re-inits the decoder) and audio
+  underran (`AudioFlinger: BUFFER TIMEOUT`) every 10-20 s.
+- ExoPlayer's 8 s HTTP connect/read defaults turned a slow segment into a failed load + retry,
+  which is what made a dip into a long freeze.
+
+Fixes: 60 s/180 s buffer (2 s to start, 5 s after a rebuffer), 15 s/30 s HTTP timeouts, and an
+`AUTO_MAX_BITRATE` of 4.5 Mbps for the default Auto quality (the heavy rendition stays available
+through the quality menu). After: **3-minute soak with 0 underruns and 0 resolution switches**.
+
+Remaining playback work: a buffered-position indicator in the OSD, and per-device quality
+persistence (a user who picks 1080p should keep it for the next episode).
