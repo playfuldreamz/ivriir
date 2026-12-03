@@ -106,7 +106,11 @@ class MainActivity : ComponentActivity() {
 private sealed interface Screen {
     data object Home : Screen
     data object Search : Screen
-    data class Detail(val item: EngineApi.RowItem) : Screen
+    data class Detail(
+        val item: EngineApi.RowItem,
+        val initialSeason: Int = 1,
+        val initialEpisode: Int = 1,
+    ) : Screen
     data class Player(
         val title: String,
         val embedUrl: String,
@@ -143,26 +147,45 @@ private fun App(qaTmdb: Int = 0, qaType: String = "movie", qaSeason: Int = 1, qa
 
     LaunchedEffect(qaTmdb) {
         if (qaTmdb > 0) {
-            try {
-                val pb = withContext(Dispatchers.IO) {
-                    EngineApi.playback(qaTmdb, qaType, qaSeason, qaEpisode)
-                }
-                val best = pb.options.firstOrNull { it.playable } ?: pb.options.firstOrNull()
-                if (best != null) {
-                    screen = Screen.Player(
+            if (qaType == "tv") {
+                // QA for a series goes through the real path: Detail (with the requested
+                // season/episode preselected) -> the picker -> PLAY.
+                screen = Screen.Detail(
+                    item = EngineApi.RowItem(
+                        tmdbId = qaTmdb,
                         title = "tmdb:$qaTmdb",
-                        embedUrl = best.embedUrl,
-                        watchUrl = pb.watchUrl,
-                        hlsUrl = pb.hlsUrl ?: best.hlsUrl,
-                        hlsReferer = pb.hlsReferer,
-                        hlsMimeType = pb.hlsMimeType,
-                        candidates = pb.candidates,
-                        subtitles = pb.subtitles,
-                        provider = best.provider,
-                    )
+                        year = null,
+                        type = "tv",
+                        rating = null,
+                        poster = null,
+                        backdrop = null,
+                        description = null,
+                    ),
+                    initialSeason = qaSeason,
+                    initialEpisode = qaEpisode,
+                )
+            } else {
+                try {
+                    val pb = withContext(Dispatchers.IO) {
+                        EngineApi.playback(qaTmdb, qaType, qaSeason, qaEpisode)
+                    }
+                    val best = pb.options.firstOrNull { it.playable } ?: pb.options.firstOrNull()
+                    if (best != null) {
+                        screen = Screen.Player(
+                            title = "tmdb:$qaTmdb",
+                            embedUrl = best.embedUrl,
+                            watchUrl = pb.watchUrl,
+                            hlsUrl = pb.hlsUrl ?: best.hlsUrl,
+                            hlsReferer = pb.hlsReferer,
+                            hlsMimeType = pb.hlsMimeType,
+                            candidates = pb.candidates,
+                            subtitles = pb.subtitles,
+                            provider = best.provider,
+                        )
+                    }
+                } catch (_: Exception) {
+                    // stay on home
                 }
-            } catch (_: Exception) {
-                // stay on home
             }
         }
     }
@@ -179,9 +202,14 @@ private fun App(qaTmdb: Int = 0, qaType: String = "movie", qaSeason: Int = 1, qa
             },
             onOpenDetail = { screen = Screen.Detail(it) },
         )
-        is Screen.Detail -> DetailScreen(s.item, onPlay = { title, embed, watch, hls, referer, mime, cands, subs, provider ->
-            screen = Screen.Player(title, embed, watch, hls, referer, mime, cands, subs, provider)
-        })
+        is Screen.Detail -> DetailScreen(
+            item = s.item,
+            initialSeason = s.initialSeason,
+            initialEpisode = s.initialEpisode,
+            onPlay = { title, embed, watch, hls, referer, mime, cands, subs, provider ->
+                screen = Screen.Player(title, embed, watch, hls, referer, mime, cands, subs, provider)
+            },
+        )
         is Screen.Player -> PlayerScreen(s.title, s.embedUrl, s.watchUrl, s.hlsUrl, s.hlsReferer, s.hlsMimeType, s.candidates, s.subtitles, s.provider) {
             screen = Screen.Home
         }
@@ -299,6 +327,8 @@ private fun PosterCard(
 @Composable
 private fun DetailScreen(
     item: EngineApi.RowItem,
+    initialSeason: Int = 1,
+    initialEpisode: Int = 1,
     onPlay: (String, String, String?, String?, String?, String?, List<EngineApi.Candidate>, List<EngineApi.Subtitle>, String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -319,7 +349,16 @@ private fun DetailScreen(
     LaunchedEffect(item.tmdbId) {
         if (isTv) {
             runCatching { withContext(Dispatchers.IO) { EngineApi.tvInfo(item.tmdbId) } }
-                .onSuccess { tvInfo = it }
+                .onSuccess { info ->
+                    tvInfo = info
+                    // Honour a deep-linked season/episode (QA hook) and keep the picker consistent
+                    // with what PLAY will send.
+                    val index = info.seasons.indexOfFirst { it.number == initialSeason }
+                    if (index >= 0) {
+                        seasonIdx = index
+                        episode = initialEpisode.coerceIn(1, maxOf(info.seasons[index].episodes, 1))
+                    }
+                }
                 .onFailure { tvError = it.message }
         }
     }
@@ -345,12 +384,14 @@ private fun DetailScreen(
                     var native = pb.hlsUrl ?: best.hlsUrl
                     if (native == null) {
                         // First time this title/episode is played: ask the engine to resolve it and
-                        // wait briefly, so it plays natively instead of falling back.
+                        // wait briefly, so it plays natively instead of falling back. The runner
+                        // needs ~30-90 s, so do not stall the user that long: after ~20 s play the
+                        // fallback and let the cache fill for the next attempt.
                         withContext(Dispatchers.IO) {
                             EngineApi.requestTitle(item.tmdbId, item.type, item.title, seasonNumber, episodeNumber)
                         }
                         queued = "preparing this title (first time only)..."
-                        repeat(18) { attempt ->
+                        repeat(4) { attempt ->
                             kotlinx.coroutines.delay(5000)
                             pb = withContext(Dispatchers.IO) {
                                 EngineApi.playback(item.tmdbId, item.type, seasonNumber, episodeNumber)
@@ -360,11 +401,16 @@ private fun DetailScreen(
                                 queued = "ready"
                                 return@repeat
                             }
-                            if (attempt >= 17) queued = "still preparing - using fallback player"
+                            if (attempt >= 3) {
+                                queued = "still preparing - playing the fallback now"
+                            }
                         }
                         best = pb.options.firstOrNull { it.playable } ?: best
                     }
-                    onPlay(label, best.embedUrl, pb.watchUrl, native, pb.hlsReferer, pb.hlsMimeType, pb.candidates, pb.subtitles, best.provider)
+                    // For a series the fallback must be the embed (it carries the episode in its
+                    // query string); the provider's bare watch page would show S1E1 instead.
+                    val fallbackWatch = if (isTv) null else pb.watchUrl
+                    onPlay(label, best.embedUrl, fallbackWatch, native, pb.hlsReferer, pb.hlsMimeType, pb.candidates, pb.subtitles, best.provider)
                 }
             } catch (e: Exception) {
                 error = e.message

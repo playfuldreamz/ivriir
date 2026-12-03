@@ -476,6 +476,39 @@ def run(providers: list[dict], canaries: list[dict]) -> list[Result]:
     return results
 
 
+def stream_payload(streams: list[StreamUrl]) -> list[dict]:
+    """Ingest shape for resolved streams (camelCase; the engine keys TV by episode)."""
+    return [
+        {
+            "tmdbId": s.tmdb_id,
+            "type": s.media_type,
+            "season": s.season or 0,
+            "episode": s.episode or 0,
+            "backend": s.backend,
+            "url": s.url,
+            "referer": s.referer,
+        }
+        for s in streams
+    ]
+
+
+def post_ingest(url: str, token: str, payload: dict) -> bool:
+    """POST one payload to the engine. Returns True when the engine accepted it."""
+    try:
+        resp = requests.post(
+            url,
+            json=payload,
+            headers={"x-ingest-token": token},
+            timeout=30,
+            impersonate="chrome",
+        )
+    except Exception as exc:  # noqa: BLE001 - a failed ingest is reported, not fatal
+        print(f"ingest error: {str(exc)[:120]}")
+        return False
+    print(f"ingest: {resp.status_code} {resp.text[:220]}")
+    return resp.status_code == 200
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Ivriir probe runner")
     parser.add_argument("--ingest-url", default=os.environ.get("IVRIIR_INGEST_URL"))
@@ -483,17 +516,29 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
-    results = run(PROVIDERS, CANARIES)
-    backend_results, streams = run_backends(BACKENDS, CANARIES)
+    streams: list[StreamUrl] = []
 
-    # Drain titles users asked for that were not in the cache. Capped: the queue is a user
-    # waiting for playback, so a few episodes per run beat a run that times out and serves none.
+    # Queue FIRST and publish immediately: these are episodes/titles a real user is waiting on.
+    # The full payload is only posted at the end of the run, so anything resolved late would sit
+    # in the cache for minutes while the client polls.
     if args.ingest_url and args.token:
         pending = fetch_queue(args.ingest_url, args.token, limit=10)
         if pending:
             print(f"--- queue ({len(pending)}) ---")
-            streams.extend(run_queue(pending, BACKENDS[0], budget_seconds=240))
+            queued_streams = run_queue(pending, BACKENDS[0], budget_seconds=240)
+            streams.extend(queued_streams)
+            if queued_streams and not args.dry_run:
+                post_ingest(
+                    args.ingest_url,
+                    args.token,
+                    {"runner": "github-actions", "streams": stream_payload(queued_streams)},
+                )
 
+    results = run(PROVIDERS, CANARIES)
+    backend_results, backend_streams = run_backends(BACKENDS, CANARIES)
+    streams.extend(backend_streams)
+
+    if args.ingest_url and args.token:
         # Warm what the TV home screen shows, so the first tap on a poster plays natively.
         base = args.ingest_url.rsplit("/v1/", 1)[0]
         rows = fetch_rows(base)
@@ -537,30 +582,11 @@ def main(argv: list[str]) -> int:
         # NOTE: the engine expects camelCase (tmdbId/type); asdict() would emit
         # tmdb_id/media_type and the ingest would silently drop every stream.
         # season/episode are mandatory for TV: the cache is keyed per episode.
-        "streams": [
-            {
-                "tmdbId": s.tmdb_id,
-                "type": s.media_type,
-                "season": s.season or 0,
-                "episode": s.episode or 0,
-                "backend": s.backend,
-                "url": s.url,
-                "referer": s.referer,
-            }
-            for s in streams
-        ],
+        "streams": stream_payload(streams),
     }
-    resp = requests.post(
-        args.ingest_url,
-        json=payload,
-        headers={"x-ingest-token": args.token},
-        timeout=30,
-        impersonate="chrome",
-    )
-    print(f"ingest: {resp.status_code} {resp.text[:220]}")
     # The run is only a failure if the engine did not accept the data. Individual probe
     # misses (one backend canary, a provider with no sources) are expected and advisory.
-    if resp.status_code != 200:
+    if not post_ingest(args.ingest_url, args.token, payload):
         return 1
     if not (stream_ok and backends_ok):
         print("note: some probes missed, data still ingested")
