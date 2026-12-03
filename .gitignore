@@ -24,3 +24,7 @@ screenshots/
 # Kotlin/Gradle caches inside the synced tree
 .kotlin/
 app/.kotlin/
+
+# Python bytecode
+__pycache__/
+*.pyc

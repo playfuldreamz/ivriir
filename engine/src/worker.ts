@@ -352,6 +352,8 @@ export default {
         streams?: Array<{
           tmdbId?: number
           type?: string
+          season?: number
+          episode?: number
           backend?: string
           url?: string
           referer?: string
@@ -407,32 +409,43 @@ export default {
             now,
           ),
         ),
-        ...validStreams.map((s) =>
-          env.DB.prepare(
-            `INSERT INTO stream_cache (tmdb_id, media_type, backend, url, checked_at, referer)
-             VALUES (?, ?, ?, ?, ?, ?)
-             ON CONFLICT(tmdb_id, media_type, backend) DO UPDATE SET
+        ...validStreams.map((s) => {
+          // Movies use the 0/0 sentinel: SQLite treats NULLs as distinct in a PRIMARY KEY, so a
+          // nullable episode key would let the same movie/backend be inserted over and over.
+          const stype = String(s.type ?? 'movie').slice(0, 8)
+          const sseason = stype === 'tv' ? Number(s.season ?? 0) || 0 : 0
+          const sepisode = stype === 'tv' ? Number(s.episode ?? 0) || 0 : 0
+          return env.DB.prepare(
+            `INSERT INTO stream_cache (tmdb_id, media_type, season, episode, backend, url, checked_at, referer)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(tmdb_id, media_type, season, episode, backend) DO UPDATE SET
                url = excluded.url, checked_at = excluded.checked_at, referer = excluded.referer`,
           ).bind(
             Number(s.tmdbId),
-            String(s.type ?? 'movie').slice(0, 8),
+            stype,
+            sseason,
+            sepisode,
             String(s.backend ?? 'unknown').slice(0, 32),
             String(s.url).slice(0, 500),
             now,
             String(s.referer ?? '').slice(0, 300) || null,
-          ),
-        ),
+          )
+        }),
       ]
       await env.DB.batch(statements)
-      // A resolved stream answers any outstanding request for that title.
+      // A resolved stream answers any outstanding request for that exact title *and* episode.
       if (validStreams.length > 0) {
         await env.DB.batch(
-          validStreams.map((s) =>
-            env.DB.prepare(
+          validStreams.map((s) => {
+            const stype = String(s.type ?? 'movie').slice(0, 8)
+            const sseason = stype === 'tv' ? Number(s.season ?? 0) || 0 : 0
+            const sepisode = stype === 'tv' ? Number(s.episode ?? 0) || 0 : 0
+            return env.DB.prepare(
               `UPDATE stream_requests SET resolved_at = datetime('now')
-               WHERE tmdb_id = ? AND media_type = ? AND resolved_at IS NULL`,
-            ).bind(Number(s.tmdbId), String(s.type ?? 'movie').slice(0, 8)),
-          ),
+               WHERE tmdb_id = ? AND media_type = ? AND season = ? AND episode = ?
+                 AND resolved_at IS NULL`,
+            ).bind(Number(s.tmdbId), stype, sseason, sepisode)
+          }),
         )
       }
       await recomputeStates(env)
@@ -556,6 +569,32 @@ export default {
       return json({ rows: rows.filter((r) => r.items.length > 0) })
     }
 
+    // TV shape for the episode picker: which seasons exist and how many episodes each has.
+    if (pathname === '/v1/tv') {
+      const key = env.TMDB_API_KEY
+      if (!key) return json({ error: 'TMDB_API_KEY not configured' }, 500)
+      const id = Number(new URL(request.url).searchParams.get('id'))
+      if (!Number.isFinite(id) || id <= 0) return json({ error: 'id required' }, 400)
+      try {
+        const res = await fetch(
+          `https://api.themoviedb.org/3/tv/${id}?api_key=${key}&language=en-US`,
+          { signal: AbortSignal.timeout(8000) },
+        )
+        if (!res.ok) return json({ error: `tmdb ${res.status}` }, 502)
+        const body = (await res.json()) as {
+          name?: string
+          number_of_seasons?: number
+          seasons?: Array<{ season_number?: number; episode_count?: number; name?: string }>
+        }
+        const seasons = (body.seasons ?? [])
+          .filter((x) => typeof x.season_number === 'number' && (x.season_number ?? 0) > 0)
+          .map((x) => ({ n: x.season_number as number, episodes: x.episode_count ?? 0, name: x.name ?? '' }))
+        return json({ tmdbId: id, name: body.name ?? '', seasons })
+      } catch (err) {
+        return json({ error: String(err).slice(0, 120) }, 502)
+      }
+    }
+
     // Search: proxy the provider search that works from Workers (7movies).
     if (pathname === '/v1/search') {
       const q = new URL(request.url).searchParams.get('q')?.trim() ?? ''
@@ -639,12 +678,17 @@ export default {
         .sort((a, b) => (a.state === 'green' ? -1 : 1) - (b.state === 'green' ? -1 : 1))
 
       // Prefer a cached HLS URL: it lets the client play natively with Media3 (no WebView).
+      // The cache is keyed per episode for TV (a show's S1E1 URL does not serve S2E3), and
+      // movies use the 0/0 sentinel.
+      const cacheSeason = type === 'tv' ? season : 0
+      const cacheEpisode = type === 'tv' ? episode : 0
       const { results: cached } = await env.DB.prepare(
         `SELECT backend, url, referer FROM stream_cache
-         WHERE tmdb_id = ? AND media_type = ? AND checked_at >= datetime('now', '-12 hours')
+         WHERE tmdb_id = ? AND media_type = ? AND season = ? AND episode = ?
+           AND checked_at >= datetime('now', '-12 hours')
          ORDER BY checked_at DESC LIMIT 5`,
       )
-        .bind(id, type)
+        .bind(id, type, cacheSeason, cacheEpisode)
         .all<{ backend: string; url: string; referer: string | null }>()
       const hls = cached[0] ?? null
 
@@ -715,31 +759,42 @@ export default {
       const body = (await request.json().catch(() => null)) as {
         tmdbId?: number
         type?: string
+        season?: number
+        episode?: number
         title?: string
       } | null
       const tmdbId = Number(body?.tmdbId)
       const type = body?.type === 'tv' ? 'tv' : 'movie'
       if (!Number.isFinite(tmdbId) || tmdbId <= 0) return json({ error: 'tmdbId required' }, 400)
+      // A TV request is for ONE episode: S2E3 must never be answered by S1E1's stream.
+      const season = type === 'tv' ? Math.max(0, Number(body?.season ?? 1) || 1) : 0
+      const episode = type === 'tv' ? Math.max(0, Number(body?.episode ?? 1) || 1) : 0
       await env.DB.prepare(
-        `INSERT INTO stream_requests (tmdb_id, media_type, title, requested_at)
-         VALUES (?, ?, ?, datetime('now'))
-         ON CONFLICT(tmdb_id, media_type) DO UPDATE SET
+        `INSERT INTO stream_requests (tmdb_id, media_type, season, episode, title, requested_at)
+         VALUES (?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(tmdb_id, media_type, season, episode) DO UPDATE SET
            requested_at = CASE WHEN resolved_at IS NULL THEN datetime('now') ELSE requested_at END,
            -- A real user asking again means "retry": attempts may have been burned against
            -- a backend that has since been joined by others.
            attempts = CASE WHEN resolved_at IS NULL THEN 0 ELSE attempts END,
            title = COALESCE(excluded.title, title)`,
       )
-        .bind(tmdbId, type, String(body?.title ?? '').slice(0, 160) || null)
+        .bind(tmdbId, type, season, episode, String(body?.title ?? '').slice(0, 160) || null)
         .run()
       const row = await env.DB.prepare(
-        'SELECT resolved_at FROM stream_requests WHERE tmdb_id = ? AND media_type = ?',
+        'SELECT resolved_at FROM stream_requests WHERE tmdb_id = ? AND media_type = ? AND season = ? AND episode = ?',
       )
-        .bind(tmdbId, type)
+        .bind(tmdbId, type, season, episode)
         .first<{ resolved_at: string | null }>()
       // A real user is waiting: dispatch the resolver now instead of waiting for the cron.
       ctx.waitUntil(kickRunner(env))
-      return json({ queued: true, dispatched: true, alreadyResolved: row?.resolved_at !== null && row?.resolved_at !== undefined })
+      return json({
+        queued: true,
+        dispatched: true,
+        season,
+        episode,
+        alreadyResolved: row?.resolved_at !== null && row?.resolved_at !== undefined,
+      })
     }
 
     // Runner pulls work. Same shared secret as ingest.
@@ -748,25 +803,38 @@ export default {
       if (!env.INGEST_TOKEN || token !== env.INGEST_TOKEN) return json({ error: 'unauthorized' }, 401)
       const limit = Math.min(Number(new URL(request.url).searchParams.get('limit') ?? '20') || 20, 50)
       const { results } = await env.DB.prepare(
-        `SELECT tmdb_id, media_type, title, attempts FROM stream_requests
+        `SELECT tmdb_id, media_type, season, episode, title, attempts FROM stream_requests
          WHERE resolved_at IS NULL AND attempts < 6
          ORDER BY requested_at ASC LIMIT ?`,
       )
         .bind(limit)
-        .all<{ tmdb_id: number; media_type: string; title: string | null; attempts: number }>()
+        .all<{
+          tmdb_id: number
+          media_type: string
+          season: number
+          episode: number
+          title: string | null
+          attempts: number
+        }>()
       if (results.length > 0) {
         await env.DB.batch(
           results.map((r) =>
             env.DB.prepare(
               `UPDATE stream_requests SET attempts = attempts + 1, last_attempt_at = datetime('now')
-               WHERE tmdb_id = ? AND media_type = ?`,
-            ).bind(r.tmdb_id, r.media_type),
+               WHERE tmdb_id = ? AND media_type = ? AND season = ? AND episode = ?`,
+            ).bind(r.tmdb_id, r.media_type, r.season, r.episode),
           ),
         )
       }
       return json({
         count: results.length,
-        requests: results.map((r) => ({ tmdbId: r.tmdb_id, type: r.media_type, title: r.title })),
+        requests: results.map((r) => ({
+          tmdbId: r.tmdb_id,
+          type: r.media_type,
+          season: r.season,
+          episode: r.episode,
+          title: r.title,
+        })),
       })
     }
 
@@ -776,16 +844,21 @@ export default {
       const tmdbId = Number(params.get('id'))
       const type = params.get('type') === 'tv' ? 'tv' : 'movie'
       if (!Number.isFinite(tmdbId) || tmdbId <= 0) return json({ error: 'id (tmdb) required' }, 400)
+      const season = type === 'tv' ? Number(params.get('season') ?? '1') || 1 : 0
+      const episode = type === 'tv' ? Number(params.get('episode') ?? '1') || 1 : 0
       const { results } = await env.DB.prepare(
         `SELECT backend, url, checked_at FROM stream_cache
-         WHERE tmdb_id = ? AND media_type = ? AND checked_at >= datetime('now', '-12 hours')
+         WHERE tmdb_id = ? AND media_type = ? AND season = ? AND episode = ?
+           AND checked_at >= datetime('now', '-12 hours')
          ORDER BY checked_at DESC LIMIT 5`,
       )
-        .bind(tmdbId, type)
+        .bind(tmdbId, type, season, episode)
         .all<{ backend: string; url: string; checked_at: string }>()
       return json({
         tmdbId,
         type,
+        season,
+        episode,
         count: results.length,
         streams: results,
         // A null/empty list means "the runner has not resolved this title yet" - the client

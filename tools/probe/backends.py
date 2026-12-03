@@ -16,7 +16,7 @@ why the runner exists.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 from urllib.parse import urljoin
 
@@ -48,6 +48,10 @@ class StreamUrl:
     backend: str
     url: str
     referer: str = ""
+    # Which episode this URL serves. None for movies; for TV it must be filled in, because a
+    # resolved HLS URL serves exactly one episode and the engine caches per episode.
+    season: int | None = None
+    episode: int | None = None
 
 
 class Backend(Protocol):
@@ -323,6 +327,17 @@ BACKENDS: list[Backend] = [
 ]
 
 
+def stamp_streams(streams: list[StreamUrl], req: ResolveRequest) -> list[StreamUrl]:
+    """Tag resolved URLs with the episode they were resolved FOR.
+
+    A single HLS playlist serves one episode, so the engine's cache is keyed per episode; a
+    URL that arrives without its (season, episode) would be filed under the wrong key.
+    """
+    if req.media_type != "tv":
+        return list(streams)
+    return [replace(s, season=req.season, episode=req.episode) for s in streams]
+
+
 def resolve_with_all(
     req: ResolveRequest, backends: list[Backend] | None = None
 ) -> list[StreamUrl]:
@@ -331,5 +346,5 @@ def resolve_with_all(
     for backend in backends if backends is not None else BACKENDS:
         got = backend.resolve(req, session)
         if got:
-            return got
+            return stamp_streams(got, req)
     return []

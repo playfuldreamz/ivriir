@@ -28,7 +28,13 @@ from urllib.parse import urljoin
 
 from curl_cffi import requests
 
-from backends import BACKENDS as BACKEND_IMPLS, ResolveRequest, StreamUrl, resolve_with_all
+from backends import (
+    BACKENDS as BACKEND_IMPLS,
+    ResolveRequest,
+    StreamUrl,
+    resolve_with_all,
+    stamp_streams,
+)
 
 # Canaries: stable, well-known titles with fixed TMDB ids.
 CANARIES = [
@@ -97,16 +103,24 @@ def fetch_queue(ingest_url: str, token: str, limit: int = 20) -> list[dict]:
 
 
 def run_queue(queue: list[dict], backend: dict) -> list[StreamUrl]:
-    """Resolve every requested title the cache was missing."""
+    """Resolve every requested title/episode the cache was missing."""
     streams: list[StreamUrl] = []
     if not queue:
         return streams
     sess = _session("ivriir-engine")
     for item in queue:
-        canary = {"type": item.get("type", "movie"), "id": int(item["tmdbId"])}
+        # The queue row is a single episode for TV, so the canary must carry it or we would
+        # resolve (and cache) the wrong episode.
+        canary = {
+            "type": item.get("type", "movie"),
+            "id": int(item["tmdbId"]),
+            "season": int(item.get("season") or 1),
+            "episode": int(item.get("episode") or 1),
+        }
         got = resolve_streams_vidrift(backend, canary, sess)
         streams.extend(got)
-        print(f"  queue {canary['type']}/{canary['id']}: "
+        label = f"S{canary['season']}E{canary['episode']}" if canary["type"] == "tv" else ""
+        print(f"  queue {canary['type']}/{canary['id']} {label}: "
               f"{'resolved' if got else 'no stream'}")
     return streams
 
@@ -137,10 +151,18 @@ def run_warm(items: list[dict], backend: dict, already: set, impls=None) -> list
     streams: list[StreamUrl] = []
     sess = _session("ivriir-engine")
     for item in items:
-        key = (item["type"], int(item["tmdbId"]))
+        is_tv = item.get("type") == "tv"
+        season = int(item.get("season") or 1) if is_tv else 0
+        episode = int(item.get("episode") or 1) if is_tv else 0
+        key = (item["type"], int(item["tmdbId"]), season, episode)
         if key in already:
             continue
-        req = ResolveRequest(tmdb_id=int(item["tmdbId"]), media_type=item.get("type", "movie"))
+        req = ResolveRequest(
+            tmdb_id=int(item["tmdbId"]),
+            media_type=item.get("type", "movie"),
+            season=season or 1,
+            episode=episode or 1,
+        )
         got = resolve_with_all(req, (impls or BACKEND_IMPLS)[:2])
         if got:
             streams.extend(got)
@@ -324,7 +346,7 @@ def run_backends(backends: list[dict], canaries: list[dict]) -> tuple[list[Backe
                 errors += 1
             if got:
                 resolved += 1
-                streams.extend(got)
+                streams.extend(stamp_streams(got, req))
         ms = _now() - started_all
         healthy = resolved > 0 or errors == 0
         out.append(
@@ -465,7 +487,10 @@ def main(argv: list[str]) -> int:
         base = args.ingest_url.rsplit("/v1/", 1)[0]
         rows = fetch_rows(base)
         if rows:
-            already = {(s.media_type, int(s.tmdb_id)) for s in streams}
+            already = {
+                (s.media_type, int(s.tmdb_id), s.season or 0, s.episode or 0)
+                for s in streams
+            }
             warm = run_warm(rows, BACKENDS[0], already)
             print(f"--- home rows: {len(rows)} titles, warmed {len(warm)} ---")
             streams.extend(warm)
@@ -500,8 +525,17 @@ def main(argv: list[str]) -> int:
         "backends": [asdict(b) for b in backend_results],
         # NOTE: the engine expects camelCase (tmdbId/type); asdict() would emit
         # tmdb_id/media_type and the ingest would silently drop every stream.
+        # season/episode are mandatory for TV: the cache is keyed per episode.
         "streams": [
-            {"tmdbId": s.tmdb_id, "type": s.media_type, "backend": s.backend, "url": s.url, "referer": s.referer}
+            {
+                "tmdbId": s.tmdb_id,
+                "type": s.media_type,
+                "season": s.season or 0,
+                "episode": s.episode or 0,
+                "backend": s.backend,
+                "url": s.url,
+                "referer": s.referer,
+            }
             for s in streams
         ],
     }

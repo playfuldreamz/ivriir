@@ -60,13 +60,20 @@ object EngineApi {
         throw last ?: IOException("no engine reachable")
     }
 
-    /** Ask the engine to resolve this title in the background (runner drains the queue). */
-    fun requestTitle(tmdbId: Int, type: String, title: String) {
+    /**
+     * Ask the engine to resolve this title in the background (runner drains the queue).
+     *
+     * For TV the (season, episode) pair is part of the request: the engine caches one stream
+     * per episode, so asking for S2E3 must not be answered by the cached S1E1 URL.
+     */
+    fun requestTitle(tmdbId: Int, type: String, title: String, season: Int = 1, episode: Int = 1) {
         try {
             val body = JSONObject()
                 .put("tmdbId", tmdbId)
                 .put("type", type)
                 .put("title", title)
+                .put("season", season)
+                .put("episode", episode)
                 .toString()
                 .toRequestBody("application/json".toMediaType())
             for (base in bases) {
@@ -169,6 +176,28 @@ object EngineApi {
         val mimeType: String,
         val url: String,
     )
+
+    /** One season of a series: TMDB's number, how many episodes it has, its name. */
+    data class Season(val number: Int, val episodes: Int, val name: String)
+
+    data class TvInfo(val name: String, val seasons: List<Season>)
+
+    /**
+     * Season/episode shape for the picker. TMDB metadata (not provider data), so it works even
+     * when no provider has been probed for this show yet.
+     */
+    fun tvInfo(tmdbId: Int): TvInfo {
+        val json = getJson("/v1/tv?id=$tmdbId")
+        val arr = json.optJSONArray("seasons") ?: return TvInfo(json.optString("name"), emptyList())
+        val out = ArrayList<Season>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val n = o.optInt("n", 0)
+            if (n <= 0) continue
+            out.add(Season(number = n, episodes = o.optInt("episodes", 0), name = o.optString("name")))
+        }
+        return TvInfo(json.optString("name"), out)
+    }
 
     /** Ranked play options for a title; the first playable one is what we auto-play. */
     fun playback(tmdbId: Int, type: String, season: Int = 1, episode: Int = 1): Playback {

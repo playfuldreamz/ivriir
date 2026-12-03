@@ -207,6 +207,29 @@ def test_resolve_with_all_returns_empty_when_all_fail():
     assert got == []
 
 
+def test_resolved_tv_stream_carries_its_episode():
+    """Regression: the cache is keyed per episode, so the runner must tag the episode.
+
+    Without this, the first resolved episode was filed under the show and every later
+    episode played that same URL (wrong episode).
+    """
+    req = ResolveRequest(1399, "tv", 3, 7)
+    got = resolve_with_all(req, [StubBackend("live", ["https://x/master.m3u8"])])
+    assert len(got) == 1
+    assert got[0].season == 3 and got[0].episode == 7
+
+
+def test_resolved_movie_stream_has_no_episode():
+    got = resolve_with_all(ResolveRequest(603), [StubBackend("live", ["https://x/a.m3u8"])])
+    assert len(got) == 1
+    assert got[0].season is None and got[0].episode is None
+
+
+def test_stream_url_defaults_are_movie_shaped():
+    s = StreamUrl(603, "movie", "vidrift", "https://x/a.m3u8")
+    assert (s.season, s.episode) == (None, None)
+
+
 # ------------------------------------------------------------------ vixsrc
 
 EMBED_HTML = """

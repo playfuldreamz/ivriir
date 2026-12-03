@@ -46,27 +46,33 @@ CREATE TABLE IF NOT EXISTS backend_state (
 
 -- Stream cache: resolved HLS URLs from the free runner (the Worker cannot fetch these itself;
 -- vidrift's origin rejects its TLS fingerprint). Clients play these directly with Media3.
+-- Keyed per EPISODE for TV: a live HLS URL serves exactly one episode. Movies use the 0/0
+-- sentinel because SQLite treats NULLs as distinct inside a PRIMARY KEY.
 CREATE TABLE IF NOT EXISTS stream_cache (
   tmdb_id INTEGER NOT NULL,
   media_type TEXT NOT NULL,
+  season INTEGER NOT NULL DEFAULT 0,
+  episode INTEGER NOT NULL DEFAULT 0,
   backend TEXT NOT NULL,
   url TEXT NOT NULL,
   checked_at TEXT NOT NULL DEFAULT (datetime('now')),
-  PRIMARY KEY (tmdb_id, media_type, backend)
+  referer TEXT,
+  PRIMARY KEY (tmdb_id, media_type, season, episode, backend)
 );
-CREATE INDEX IF NOT EXISTS idx_stream_cache_lookup ON stream_cache(tmdb_id, media_type, checked_at DESC);
--- Titles users asked for that we had no cached stream for. The runner drains this queue.
+CREATE INDEX IF NOT EXISTS idx_stream_cache_lookup
+  ON stream_cache(tmdb_id, media_type, season, episode, checked_at DESC);
+-- Titles (and, for TV, exact episodes) users asked for that we had no cached stream for.
 CREATE TABLE IF NOT EXISTS stream_requests (
   tmdb_id INTEGER NOT NULL,
   media_type TEXT NOT NULL,
+  season INTEGER NOT NULL DEFAULT 0,
+  episode INTEGER NOT NULL DEFAULT 0,
   title TEXT,
   requested_at TEXT NOT NULL DEFAULT (datetime('now')),
   attempts INTEGER NOT NULL DEFAULT 0,
   last_attempt_at TEXT,
   resolved_at TEXT,
-  PRIMARY KEY (tmdb_id, media_type)
+  PRIMARY KEY (tmdb_id, media_type, season, episode)
 );
 CREATE INDEX IF NOT EXISTS idx_stream_requests_pending
   ON stream_requests(resolved_at, requested_at);
--- Exact Referer that made this stream work (backends differ; some need the embed URL).
-ALTER TABLE stream_cache ADD COLUMN referer TEXT;

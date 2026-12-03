@@ -93,9 +93,11 @@ class MainActivity : ComponentActivity() {
         // fighting D-pad focus through the list.
         val qaTmdb = intent?.getIntExtra("tmdb", 0) ?: 0
         val qaType = intent?.getStringExtra("type") ?: "movie"
+        val qaSeason = intent?.getIntExtra("season", 1) ?: 1
+        val qaEpisode = intent?.getIntExtra("episode", 1) ?: 1
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                App(qaTmdb, qaType)
+                App(qaTmdb, qaType, qaSeason, qaEpisode)
             }
         }
     }
@@ -129,7 +131,7 @@ private class SearchState {
 }
 
 @Composable
-private fun App(qaTmdb: Int = 0, qaType: String = "movie") {
+private fun App(qaTmdb: Int = 0, qaType: String = "movie", qaSeason: Int = 1, qaEpisode: Int = 1) {
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
     val search = remember { SearchState() }
     BackHandler(enabled = screen !is Screen.Home) {
@@ -142,7 +144,9 @@ private fun App(qaTmdb: Int = 0, qaType: String = "movie") {
     LaunchedEffect(qaTmdb) {
         if (qaTmdb > 0) {
             try {
-                val pb = withContext(Dispatchers.IO) { EngineApi.playback(qaTmdb, qaType) }
+                val pb = withContext(Dispatchers.IO) {
+                    EngineApi.playback(qaTmdb, qaType, qaSeason, qaEpisode)
+                }
                 val best = pb.options.firstOrNull { it.playable } ?: pb.options.firstOrNull()
                 if (best != null) {
                     screen = Screen.Player(
@@ -168,9 +172,13 @@ private fun App(qaTmdb: Int = 0, qaType: String = "movie") {
             onOpen = { screen = Screen.Detail(it) },
             onSearch = { screen = Screen.Search },
         )
-        Screen.Search -> SearchScreen(search, onPlay = { title, embed, watch, hls, referer, mime, cands, subs, provider ->
-            screen = Screen.Player(title, embed, watch, hls, referer, mime, cands, subs, provider)
-        })
+        Screen.Search -> SearchScreen(
+            state = search,
+            onPlay = { title, embed, watch, hls, referer, mime, cands, subs, provider ->
+                screen = Screen.Player(title, embed, watch, hls, referer, mime, cands, subs, provider)
+            },
+            onOpenDetail = { screen = Screen.Detail(it) },
+        )
         is Screen.Detail -> DetailScreen(s.item, onPlay = { title, embed, watch, hls, referer, mime, cands, subs, provider ->
             screen = Screen.Player(title, embed, watch, hls, referer, mime, cands, subs, provider)
         })
@@ -298,28 +306,55 @@ private fun DetailScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var queued by remember { mutableStateOf<String?>(null) }
     val playFocus = remember { FocusRequester() }
+    val isTv = item.type == "tv"
+
+    // Episode picker. The season list is TMDB metadata, so it exists even when no provider has
+    // been probed for this show yet. Selections are read inside start() so a click always uses
+    // the latest values instead of whatever the composition captured.
+    var tvInfo by remember(item.tmdbId) { mutableStateOf<EngineApi.TvInfo?>(null) }
+    var tvError by remember(item.tmdbId) { mutableStateOf<String?>(null) }
+    var seasonIdx by remember(item.tmdbId) { mutableStateOf(0) }
+    var episode by remember(item.tmdbId) { mutableStateOf(1) }
+
+    LaunchedEffect(item.tmdbId) {
+        if (isTv) {
+            runCatching { withContext(Dispatchers.IO) { EngineApi.tvInfo(item.tmdbId) } }
+                .onSuccess { tvInfo = it }
+                .onFailure { tvError = it.message }
+        }
+    }
 
     LaunchedEffect(Unit) { runCatching { playFocus.requestFocus() } }
 
     fun start() {
+        val seasonNumber = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
+        val episodeNumber = if (isTv) episode else 1
+        val label = if (isTv) "${item.title}  S$seasonNumber E$episodeNumber" else item.title
         scope.launch {
             loading = true
             error = null
+            queued = null
             try {
-                var pb = withContext(Dispatchers.IO) { EngineApi.playback(item.tmdbId, item.type) }
+                var pb = withContext(Dispatchers.IO) {
+                    EngineApi.playback(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                }
                 var best = pb.options.firstOrNull { it.playable } ?: pb.options.firstOrNull()
                 if (best == null) {
                     error = "no playable source"
                 } else {
                     var native = pb.hlsUrl ?: best.hlsUrl
                     if (native == null) {
-                        // First time this title is played: ask the engine to resolve it and
+                        // First time this title/episode is played: ask the engine to resolve it and
                         // wait briefly, so it plays natively instead of falling back.
-                        withContext(Dispatchers.IO) { EngineApi.requestTitle(item.tmdbId, item.type, item.title) }
+                        withContext(Dispatchers.IO) {
+                            EngineApi.requestTitle(item.tmdbId, item.type, item.title, seasonNumber, episodeNumber)
+                        }
                         queued = "preparing this title (first time only)..."
                         repeat(18) { attempt ->
                             kotlinx.coroutines.delay(5000)
-                            pb = withContext(Dispatchers.IO) { EngineApi.playback(item.tmdbId, item.type) }
+                            pb = withContext(Dispatchers.IO) {
+                                EngineApi.playback(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                            }
                             native = pb.hlsUrl
                             if (native != null) {
                                 queued = "ready"
@@ -329,7 +364,7 @@ private fun DetailScreen(
                         }
                         best = pb.options.firstOrNull { it.playable } ?: best
                     }
-                    onPlay(item.title, best.embedUrl, pb.watchUrl, native, pb.hlsReferer, pb.hlsMimeType, pb.candidates, pb.subtitles, best.provider)
+                    onPlay(label, best.embedUrl, pb.watchUrl, native, pb.hlsReferer, pb.hlsMimeType, pb.candidates, pb.subtitles, best.provider)
                 }
             } catch (e: Exception) {
                 error = e.message
@@ -363,6 +398,51 @@ private fun DetailScreen(
                     modifier = Modifier.fillMaxWidth(0.75f))
                 Spacer(Modifier.height(20.dp))
             }
+            if (isTv) {
+                val seasons = tvInfo?.seasons ?: emptyList()
+                val season = seasons.getOrNull(seasonIdx)
+                when {
+                    tvInfo == null && tvError == null -> {
+                        Text("loading episodes...", color = Color(0xFF8A8AA0), fontSize = 15.sp)
+                    }
+                    season == null -> {
+                        Text(
+                            "no episode list for this show" + (tvError?.let { " ($it)" } ?: ""),
+                            color = Color(0xFFFF8A80),
+                            fontSize = 15.sp,
+                        )
+                    }
+                    else -> {
+                        val s = season
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Stepper(
+                                label = "SEASON",
+                                value = "S${s.number}",
+                                canPrev = seasonIdx > 0,
+                                canNext = seasonIdx + 1 < seasons.size,
+                                onPrev = { seasonIdx -= 1; episode = 1 },
+                                onNext = { seasonIdx += 1; episode = 1 },
+                            )
+                            Spacer(Modifier.width(24.dp))
+                            Stepper(
+                                label = "EPISODE",
+                                value = "E$episode",
+                                canPrev = episode > 1,
+                                canNext = episode < s.episodes,
+                                onPrev = { episode -= 1 },
+                                onNext = { episode += 1 },
+                            )
+                            Spacer(Modifier.width(20.dp))
+                            Text(
+                                if (s.episodes > 0) "${s.episodes} episodes in season ${s.number}" else "",
+                                color = Color(0xFF8A8AA0),
+                                fontSize = 15.sp,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(22.dp))
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Card(
                     onClick = { start() },
@@ -374,7 +454,11 @@ private fun DetailScreen(
                     }
                 }
                 Spacer(Modifier.width(16.dp))
-                Text("BACK = home", color = Color(0xFF7A7A90), fontSize = 15.sp)
+                Text(
+                    if (isTv) "UP = episodes   -   BACK = home" else "BACK = home",
+                    color = Color(0xFF7A7A90),
+                    fontSize = 15.sp,
+                )
             }
             error?.let {
                 Spacer(Modifier.height(12.dp))
@@ -388,8 +472,57 @@ private fun DetailScreen(
     }
 }
 
+/** A labelled -/<value>/- stepper that is fully reachable with the D-pad. */
 @Composable
-private fun SearchScreen(state: SearchState, onPlay: (String, String, String?, String?, String?, String?, List<EngineApi.Candidate>, List<EngineApi.Subtitle>, String) -> Unit) {
+private fun Stepper(
+    label: String,
+    value: String,
+    canPrev: Boolean,
+    canNext: Boolean,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+) {
+    Column {
+        Text(label, color = Color(0xFF7A7A90), fontSize = 12.sp)
+        Spacer(Modifier.height(6.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            StepButton("<", enabled = canPrev, onClick = onPrev)
+            Box(Modifier.width(76.dp), contentAlignment = Alignment.Center) {
+                Text(value, color = Color(0xFFF2F2F8), fontSize = 21.sp)
+            }
+            StepButton(">", enabled = canNext, onClick = onNext)
+        }
+    }
+}
+
+/**
+ * Step arrow. Disabled arrows are plain (non-focusable) text so the D-pad cannot land on a
+ * button that would do nothing.
+ */
+@Composable
+private fun StepButton(glyph: String, enabled: Boolean, onClick: () -> Unit) {
+    if (enabled) {
+        Card(
+            onClick = onClick,
+            colors = CardDefaults.colors(containerColor = Color(0xFF1E1E2A)),
+        ) {
+            Box(Modifier.padding(horizontal = 18.dp, vertical = 10.dp)) {
+                Text(glyph, color = Color(0xFFE8E8F0), fontSize = 19.sp)
+            }
+        }
+    } else {
+        Box(Modifier.padding(horizontal = 18.dp, vertical = 10.dp)) {
+            Text(glyph, color = Color(0xFF45454F), fontSize = 19.sp)
+        }
+    }
+}
+
+@Composable
+private fun SearchScreen(
+    state: SearchState,
+    onPlay: (String, String, String?, String?, String?, String?, List<EngineApi.Candidate>, List<EngineApi.Subtitle>, String) -> Unit,
+    onOpenDetail: (EngineApi.RowItem) -> Unit,
+) {
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     var query by remember { mutableStateOf(state.query) }
@@ -532,7 +665,10 @@ private fun SearchScreen(state: SearchState, onPlay: (String, String, String?, S
 
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(results) { item ->
-                ResultRow(item) { play(item) }
+                ResultRow(item) {
+                    // A series needs a season/episode choice first; a movie still plays instantly.
+                    if (item.type == "tv") onOpenDetail(item.asRowItem()) else play(item)
+                }
             }
         }
     }
@@ -578,10 +714,22 @@ private fun ResultRow(item: EngineApi.Item, onClick: () -> Unit) {
                     fontSize = 15.sp,
                 )
             }
-            Text("PLAY", color = Color(0xFF7BD88F), fontSize = 16.sp)
+            Text(if (item.type == "tv") "EPISODES" else "PLAY", color = Color(0xFF7BD88F), fontSize = 16.sp)
         }
     }
 }
+
+/** Search results carry no backdrop; the detail screen treats that as "no art". */
+private fun EngineApi.Item.asRowItem(): EngineApi.RowItem = EngineApi.RowItem(
+    tmdbId = tmdbId,
+    title = title,
+    year = year,
+    type = type,
+    rating = rating,
+    poster = poster,
+    backdrop = null,
+    description = description,
+)
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
