@@ -124,3 +124,30 @@ rebuffers and 3 aborted pulls). Read timeout is 25 s, buffer 60/90 s with an 80 
 Net: `720p` is the correct default for cinesrc; `1080p` plays and then auto-drops on a real
 stall. Getting true 1080p needs a source whose 1080p is edge-warm or light enough to fit the
 origin pull rate.
+
+## 11. Deliverable: warm the edge, then promote (2026-12-03)
+
+Replaying an already-watched episode at 1080p measured **32 loads, 0 slow calls, 0 rebuffers**, which
+proved the stall is only about COLD objects (Cloudflare caches per object, not per playlist). The app now:
+
+- plays the reliable rendition (720p) first,
+- runs `SegmentWarmer.warmLoop()` - sequential, follows the playhead, keeps ~45 segments ahead,
+  re-anchors after a seek, backs off after 5 consecutive failures, and warms the `#EXT-X-MAP` init
+  segment first,
+- promotes only when there are **12 segments of real warm lead**; promoting right after the first batch
+  measured **11 rebuffers**, gating measured **1**, then **0 across 5 minutes** at 1998x1080.
+
+Four bugs that only a classic-film, real-UI test exposed:
+
+1. A stale cached stream fell through to the **WebView** player; the player now mints a device vixsrc
+   stream as a last native resort.
+2. `setForceLowestBitrate(true)` started playback at **480p**; now starts at the ceiling.
+3. The quality clamp was **persisted**, turning one 1080p preference into a permanent 480p cap; now per-playback.
+4. Candidates were ordered by **recency**; `rankCandidates()` orders by highest rendition then leanest bitrate.
+
+Threading rule: ExoPlayer is main-thread only, so the background warmer reads `AtomicLong`/`AtomicBoolean`
+snapshots (first version crashed with "Player is accessed on the wrong thread").
+
+Open issue: at 4.69 Mbps playback against a ~1.9 Mbps cold origin the warmer cannot stay ahead on a
+fully cold title (OSD shows `warm -3/12`); the 60/90 s buffer absorbs it (0 rebuffers observed), but a
+cold 1080p start can still cost one stall. Mitigations listed in the handoff.
