@@ -1,4 +1,9 @@
-# VeriStream — Roadmap
+# Ivriir (formerly VeriStream) — Roadmap
+
+> **Historical plan.** The phase checkboxes below stop being updated after 2026-12-03.
+> Current verified state and next actions live in
+> [`../../memory/Ivriir/current-state.md`](../../memory/Ivriir/current-state.md); playback detail is in
+> [`04-playback-quality.md`](04-playback-quality.md) and [`05-4k.md`](05-4k.md).
 
 **Version:** 0.1 (2026-12-02)
 **Depends on:** [02-master-plan.md](02-master-plan.md)

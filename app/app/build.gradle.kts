@@ -20,9 +20,10 @@ android {
     namespace = "com.ivriir.tv"
     compileSdk = 35
 
-    // This project lives in OneDrive, whose sync process locks files mid-build and corrupts
-    // incremental state ("Accessing unreadable inputs or outputs"). Build outside the synced
-    // folder to keep Gradle happy.
+    // Incremental state is kept out of the repo. The workspace used to live in OneDrive, whose
+    // sync locked files mid-build and corrupted Gradle state ("Accessing unreadable inputs or
+    // outputs"); the redirect stays because a clean out-of-tree build dir is still the safest
+    // layout.
     layout.buildDirectory.set(file("C:/Users/obose/ivriir-build/app"))
 
     defaultConfig {

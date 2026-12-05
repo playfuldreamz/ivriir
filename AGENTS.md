@@ -1,0 +1,159 @@
+---
+repo: Ivriir
+status: active
+stack: kotlin, compose-tv, media3, cloudflare-worker, d1, python
+memory: ../memory/Ivriir/
+updated: 2026-12-04
+card-version: 1
+---
+
+# Ivriir — repo contract
+
+Android TV / Fire TV streaming app backed by a server-side provider health engine.
+Mission: **one search → it plays**. Users never see provider lists, dead links or source pickers;
+the engine only surfaces backends that currently work and fails over silently.
+
+## Read first
+
+1. [`../memory/Ivriir/current-state.md`](../memory/Ivriir/current-state.md) — canonical state, live
+   URLs, open items, do-not-re-derive list.
+2. The **last** `## Handoff` in
+   [`../memory/Ivriir/session-2026-12-02-0048.md`](../memory/Ivriir/session-2026-12-02-0048.md)
+   (active rolling log; current handoff 2026-12-04 ~00:10 UTC).
+3. [`../memory/Ivriir/backends-research.md`](../memory/Ivriir/backends-research.md) — in full,
+   before touching any provider/backend/stream.
+4. **`.agentbus/` — live claim check, mandatory before working a goal.** This repo is its own git
+   repo, so a harness opened here loads *this* card and never walks up to `../agents.md`. The bus
+   rule therefore has to live here too: run
+   `powershell -NoProfile -ExecutionPolicy Bypass -File ../utility/agent-bus/status.ps1 -All`,
+   then `... -Goal <g> -Print -Session <your-id>`. Claim before work, `log.ps1` at checkpoints
+   (it renews the heartbeat), release at the end. A goal held by another session is read-only
+   work. Details: [`../utility/agent-bus/README.md`](../utility/agent-bus/README.md).
+
+Workspace contract: `../agents.md` · machine toolchain: `../workspace/toolchain.md` ·
+install: [`INSTALL.md`](INSTALL.md) · client: [`app/README.md`](app/README.md) ·
+engine: [`engine/README.md`](engine/README.md).
+
+**Memory:** write the session to `../memory/Ivriir/session-YYYY-MM-DD-HHMM.md` (template:
+`../memory/README.md`), overwrite `../memory/Ivriir/current-state.md` at session end, and put
+backend findings in `../memory/Ivriir/backends-research.md`.
+
+## Architecture
+
+Thin client → engine → cache; the runner resolves what the Worker cannot.
+
+- `app/` — Kotlin + Compose for TV + Media3 1.5.1, package `com.ivriir.tv`, version 0.2.0.
+- `engine/` — Cloudflare Worker + D1: registry, health state, `stream_cache`, request queue,
+  coverage. Cannot resolve alone (vidrift gates on TLS fingerprint; browser backends need Chrome).
+- `tools/probe/` — resolver (`curl_cffi` + `puppeteer-core`) run by GitHub Actions; drains the
+  request queue, then probes/warms.
+- `registry/` — git-tracked provider/backend JSON (source of truth) → generated
+  `engine/src/registry.json`.
+- `plans/01–05` (04 playback quality, 05 4K); `qa/` + `screenshots/` hold device evidence.
+- **Backends are the health axis; sites are frontends.** One backend answers identically for every
+  registry domain, so one outage can take out many "providers".
+
+## Commands (paths verified 2026-12-04)
+
+### Client build
+
+```powershell
+$env:JAVA_HOME = "C:\Program Files\Eclipse Adoptium\jdk-17.0.21.10002-hotspot"
+$env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
+$env:ANDROID_HOME = "$env:LOCALAPPDATA%\Android\Sdk"
+Set-Location "C:\Users\obose\Documents\Projects\Ivriir\app"
+C:\Users\obose\gradle\gradle-8.11.1\bin\gradle.bat assembleDebug --no-daemon
+# -> C:\Users\obose\ivriir-build\app\outputs\apk\debug\app-debug.apk
+```
+
+`assembleRelease` → `...\ivriir-build\app\outputs\apk\release\app-release.apk`. Signing comes from
+`app/local.properties` (gitignored); without it the release falls back to the debug key. The build
+directory is outside the repo — never move it back into one.
+
+### Engine
+
+```powershell
+$nodeDir = "C:\Users\obose\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin"
+$env:PATH = "$nodeDir;$env:PATH"   # required: pnpm scripts invoke `node`
+$node = "$nodeDir\node.exe"
+$pnpm = "C:\Users\obose\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\pnpm\bin\pnpm.mjs"
+Set-Location "C:\Users\obose\Documents\Projects\Ivriir\engine"
+& $node $pnpm run dev        # wrangler dev
+& $node $pnpm run typecheck  # tsc --noEmit; clean 2026-12-04
+```
+
+Deploy: pipe the vault token `cloudflare-api-token` into `$env:CLOUDFLARE_API_TOKEN`, then
+`& $node $pnpm run db:schema` (idempotent) and `& $node $pnpm run deploy`. Never write the token
+to a file.
+
+### Tests
+
+```powershell
+Set-Location "C:\Users\obose\Documents\Projects\Ivriir"
+C:\Users\obose\ivriir-build\venv\Scripts\python.exe -m pytest tools/probe/tests -q
+# 35 passed, 1 skipped (2026-12-04)
+```
+
+CI `.github/workflows/probe.yml` installs `curl_cffi` + `pytest` + `puppeteer-core`, runs the tests,
+then `tools/probe/probe.py` (420 s budget, 10-min limit). The Worker cron `*/30` dispatches it;
+GitHub's native `schedule` never fires.
+
+### Device verification
+
+```powershell
+$adb = "C:\Users\obose\AppData\Local\Android\Sdk\platform-tools\adb.exe"
+& $adb connect <fire-tv-ip>:5555
+& $adb install -r "C:\Users\obose\ivriir-build\app\outputs\apk\release\app-release.apk"
+& $adb shell am start -n com.ivriir.tv/.MainActivity
+# QA deep links
+& $adb shell am start -n com.ivriir.tv/.MainActivity --ei tmdb 157336
+& $adb shell am start -n com.ivriir.tv/.MainActivity --ei tmdb 1399 --es type tv --ei season 2 --ei episode 3 --ei startAt 1295000
+& $adb logcat -s IvriirDiag
+```
+
+Release builds are **not debuggable** (`run-as` fails) — use logcat or `uiautomator dump`. Switching
+debug ↔ release signatures needs `adb uninstall` (wipes Continue Watching and saved quality). Wake
+the TV (`KEYCODE_WAKEUP`) before screenshots; a real 4K UI frame is > 1 MB.
+
+### Registry
+
+`registry/providers/*.json` and `registry/backends/*.json` are the source of truth;
+`engine/src/registry.json` is generated. Regeneration snippet: `engine/README.md`.
+
+## Backends and portability
+
+In use: **vidrift** (primary HTTP, TLS-gated), **vixsrc** (coverage, IP-bound → `VixsrcDirect`
+on-device), **cinesrc** (headless Chrome, portable, dash-separated TV URLs), **vidlink** (headless
+Chrome, portable). **vidfast** is implemented but excluded: IP-bound, 2160p AVC ~16 Mbps.
+
+A URL is only cacheable if it plays from a **different IP** than the one that minted it. Test with
+`GET /v1/diag/fetch?url=&referer=` (ingest token) or on the TV. Measured: vidrift, cinesrc, vidlink
+portable; **vixsrc and vidfast IP-bound** (403 everywhere else). Cross-IP test every new backend
+**before** it enters the cache. Cache is keyed per **episode** (`season`, `episode`; movies 0/0);
+only `stream_cache.portable` rows are served.
+
+## Playback / quality verification
+
+- Test through the **app's own UI** (Home rows / Search), not only a `--ei tmdb` deep link, with
+  **catalog titles** (Shawshank, Age of Ultron) — recent releases often only have low-bitrate or
+  upscaled renditions, so a "1080p" test against them proves nothing.
+- Read `IvriirDiag`: `rend=` (actual rendition), `cf=` (edge HIT/MISS), `httpSlow`,
+  `rebufferStart`, `warm`.
+- Acceptance: 3-min soak, advance ratio ≥ 0.98, 0 rebuffers, 0 audio underruns, ≤ 2 switches.
+  Quality is only "solved" when `rend=` shows the expected resolution for minutes **and** rebuffers
+  are 0.
+- 1080p works via `SegmentWarmer` (warm the edge, promote after ~12 segments of lead); 720p is the
+  reliable default. 4K is blocked on sources (`plans/05-4k.md`) — do not promise it.
+- `GET /v1/coverage`: `coveragePct` = portable cached only; `playablePct` adds `deviceOnly`
+  (vixsrc) titles and is the honest number. 2026-12-04: ~67% cached, ~85% playable.
+
+## Repo rules
+
+- **Signing:** `C:\Users\obose\ivriir-keys\ivriir-release.jks`, alias `ivriir`, passphrase in the
+  vault as `ivriir-keystore-pass`. **Never regenerate** — a new key cannot install over an existing
+  install.
+- **Git:** public repo, branch `master`. Commit only verified changes with a message saying what was
+  verified; push only when asked or when the goal includes shipping. Never commit secrets,
+  `local.properties`, keystores or build outputs.
+- **Release:** GitHub prerelease v0.2.0; sideload steps in `INSTALL.md`. Known limits: no fast
+  portable 4K source; a fully cold 1080p title may cost one stall while the warmer catches up.

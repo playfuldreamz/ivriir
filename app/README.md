@@ -3,7 +3,11 @@
 Kotlin + Jetpack Compose for TV. Thin client: no scraping, no provider lists — it asks the
 engine what is playable and hands the result to the player.
 
-**Package:** `com.ivriir.tv` · minSdk 23 · compile/targetSdk 34
+**Package:** `com.ivriir.tv` · version 0.2.0 (code 2) · minSdk 23 · compile/targetSdk 35
+
+> Current verified state: [`../../memory/Ivriir/current-state.md`](../../memory/Ivriir/current-state.md). The
+> hardware notes below are from the original 2026-12-02 bring-up; later work (episode cache,
+> Continue Watching, quality warming, 4K findings) is in the memory logs and plans 04–05.
 
 ## Build
 
@@ -15,7 +19,7 @@ $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 Set-Location <repo>\app
 C:\Users\obose\gradle\gradle-8.11.1\bin\gradle.bat assembleDebug --no-daemon
-# -> app\build\outputs\apk\debug\app-debug.apk
+# -> C:\Users\obose\ivriir-build\app\outputs\apk\debug\app-debug.apk (build dir is redirected)
 ```
 
 `local.properties` (gitignored) must contain `sdk.dir=...`.
@@ -26,7 +30,7 @@ Enable network ADB on the device, then:
 
 ```powershell
 adb connect <device-ip>:5555
-adb install -r app\build\outputs\apk\debug\app-debug.apk
+adb install -r C:\Users\obose\ivriir-build\app\outputs\apk\debug\app-debug.apk
 adb shell am start -n com.ivriir.tv/.MainActivity
 ```
 
@@ -61,6 +65,6 @@ Fire TV Stick 4K Max (AFTMM, Fire OS 7.1.2):
 
 ### Build note
 
-This project sits in OneDrive, whose sync locks files mid-build and corrupts Gradle's
-incremental state. `layout.buildDirectory` is redirected to `C:/Users/obose/ivriir-build/app`;
-the APK lands there, not under `app/build`.
+This project used to sit in OneDrive, whose sync locked files mid-build and corrupted Gradle's
+incremental state. The workspace moved out on 2026-12-04, but `layout.buildDirectory` stays
+redirected to `C:/Users/obose/ivriir-build/app`; the APK lands there, not under `app/build`.
