@@ -112,6 +112,14 @@ class MainActivity : ComponentActivity() {
         // (e.g. does this box really decode 2160p AVC without dropping frames?).
         val qaHls = intent?.getStringExtra("hls")
         val qaRef = intent?.getStringExtra("ref")
+        // --ei setQuality <height>: set the device quality preference (0 = Auto) before any UI is
+        // built. The installed build is release-signed, so `run-as` cannot edit shared_prefs from
+        // the host; this is how a test drives Auto vs 2160p without a debuggable APK.
+        val qaSetQuality = intent?.getIntExtra("setQuality", -1) ?: -1
+        if (qaSetQuality >= 0) {
+            PlayerPrefs.setQuality(this, if (qaSetQuality > 0) qaSetQuality else null)
+            android.util.Log.i("IvriirDiag", "qa: quality preference set to $qaSetQuality")
+        }
         // --ei vidfastProbe <tmdb>: run the vidfast WebView mint and report to IvriirDiag, then
         // exit. Exists so the `_protection/v3` question can be answered on the real device without
         // building UI around a path that may not work at all.
@@ -764,6 +772,29 @@ private fun DetailScreen(
     }
 
     LaunchedEffect(Unit) { runCatching { playFocus.requestFocus() } }
+
+    // Scoped WebView pre-warm: ONLY when the user's saved quality is 4K. The first WebView in a
+    // process costs ~20 s on this box (provider load), which is what made a cold 4K mint take
+    // 22-27 s instead of ~12 s. Warming here rather than at app launch keeps the renderer alive
+    // across the gap that matters (Detail -> PLAY); Android reaps an idle empty webview_service,
+    // so a launch-time warm-up could be gone by the time anyone presses PLAY.
+    // An Auto/1080p user never reaches this branch and never initialises a WebView at all.
+    val ctx = LocalContext.current
+    LaunchedEffect(Unit) {
+        val activity = ctx.findActivity()
+        val hasPrefs = ctx.getSharedPreferences("ivriir_player", android.content.Context.MODE_PRIVATE)
+            .getInt("quality_height", 0)
+        android.util.Log.i(
+            "IvriirDiag",
+            "prewarm-gate: quality=${hasPrefs} wants4k=${WebViewPrewarm.wants4k(ctx)}",
+        )
+        if (WebViewPrewarm.wants4k(ctx)) {
+            when (val a = activity) {
+                null -> android.util.Log.w("IvriirDiag", "prewarm-gate: no Activity, cannot warm")
+                else -> WebViewPrewarm.warm(a)
+            }
+        }
+    }
 
     fun start() {
         val seasonNumber = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
@@ -1692,6 +1723,16 @@ private fun heightLabel(h: Int): String = when (h) {
     480 -> "480p"
     360 -> "360p"
     else -> "${h}p"
+}
+
+/** Walk a ContextWrapper chain to the hosting Activity (Compose gives a themed wrapper). */
+private fun android.content.Context.findActivity(): android.app.Activity? {
+    var c: android.content.Context? = this
+    while (c is android.content.ContextWrapper) {
+        if (c is android.app.Activity) return c
+        c = c.baseContext
+    }
+    return null
 }
 
 /**
