@@ -257,6 +257,11 @@ object EngineApi {
         val url: String,
         val referer: String?,
         val mimeType: String?,
+        /**
+         * Extra headers the source requires, verbatim from the WebView that minted the URL
+         * (vidfast). Empty for engine-cached candidates, whose only need is [referer].
+         */
+        val headers: Map<String, String> = emptyMap(),
     )
 
     data class Playback(

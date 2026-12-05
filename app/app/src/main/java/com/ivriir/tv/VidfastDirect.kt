@@ -1,0 +1,336 @@
+package com.ivriir.tv
+
+import android.os.Handler
+import android.os.Looper
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import org.json.JSONObject
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import okhttp3.OkHttpClient
+import okhttp3.Request
+
+/**
+ * vidfast resolution from the device itself, via the player's own JavaScript.
+ *
+ * Why this exists (measured 2026-12-05): vidfast's 2160p is the only 4K in this pipeline, and its
+ * stream token is bound to the IP that minted it. Unlike vixsrc there is NO plain-HTTP path - a
+ * full network trace of the site shows the master only appears after `_protection/v3/manifest.vfm`,
+ * ~8 `section-*.vfs` fetches and a signed POST. The page HTML carries no m3u8, no media host and no
+ * token. So the only way to mint on the device is to run the page's protection JS and catch the
+ * request it makes.
+ *
+ * Three hops, of which only the last is observable:
+ *   GET  /{movie|tv}/{id}[/{s}/{e}]   the player page
+ *   (page runs _protection/v3)        opaque; this is the part that may not work on a TV WebView
+ *   GET  <cdn>/vd/<tok>/master.m3u8   captured here via shouldInterceptRequest
+ *
+ * The captured request's headers matter: the CDN 403s without the page as Referer. Those headers
+ * are handed to ExoPlayer verbatim rather than reconstructed, because impersonating the WebView
+ * exactly is the only thing measured to work.
+ *
+ * THREADING: WebView is main-thread only. Everything here marshals onto the main thread itself and
+ * blocks the CALLING (background) thread, so callers never need to know - and the main thread is
+ * never blocked.
+ */
+object VidfastDirect {
+    private const val HOST = "https://vidfast.vc"
+    private const val TAG = "IvriirDiag"
+
+    /** A desktop-ish UA: the site serves the same player, but this avoids any mobile branch. */
+    private const val UA =
+        "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+    /** How long the protection JS gets. Desktop clears it in ~1.5 s; this box takes ~6x that. */
+    const val TIMEOUT_MS = 25_000L
+
+    /** A playlist this device may play, plus everything its CDN requires. */
+    data class Stream(
+        val url: String,
+        val referer: String,
+        val headers: Map<String, String>,
+        val elapsedMs: Long,
+    )
+
+    /** What happened, so a failure says WHY rather than just "null". */
+    data class Attempt(
+        val stream: Stream?,
+        val elapsedMs: Long,
+        val stage: String,
+        val detail: String = "",
+    ) {
+        val ok: Boolean get() = stream != null
+    }
+
+    fun pageUrl(tmdbId: Int, type: String, season: Int = 1, episode: Int = 1): String =
+        if (type == "tv") "$HOST/tv/$tmdbId/$season/$episode" else "$HOST/movie/$tmdbId"
+
+    /**
+     * Does the captured playlist parse as HLS, and what heights does it offer?
+     * Proves the URL is actually usable rather than merely captured.
+     */
+    fun probe(url: String, headers: Map<String, String>, timeoutMs: Long = TIMEOUT_MS): JSONObject {
+        val client = OkHttpClient.Builder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .build()
+        val builder = Request.Builder().url(url)
+        headers.forEach { (k, v) ->
+            // Host/Content-Length belong to the transport; forwarding them breaks the request.
+            if (!k.equals("Host", true) && !k.equals("Content-Length", true)) builder.header(k, v)
+        }
+        val out = JSONObject()
+        try {
+            client.newCall(builder.build()).execute().use { res ->
+                val body = res.body?.string() ?: ""
+                out.put("status", res.code)
+                out.put("isPlaylist", body.trimStart().startsWith("#EXTM3U"))
+                val heights = Regex("RESOLUTION=\\d+x(\\d+)").findAll(body)
+                    .mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull() }
+                    .distinct().sorted()
+                out.put("heights", heights.joinToString(","))
+                out.put("has2160", heights.any { it >= 2160 })
+                out.put("bytes", body.length)
+            }
+        } catch (e: Exception) {
+            out.put("error", e.javaClass.simpleName + ": " + (e.message ?: ""))
+        }
+        return out
+    }
+
+    /**
+     * Convenience for callers that only want a URL: null when nothing was captured.
+     * Runs off the main thread internally, so it is safe to call from a coroutine on IO.
+     */
+    fun resolve(
+        context: android.content.Context,
+        tmdbId: Int,
+        type: String,
+        season: Int = 1,
+        episode: Int = 1,
+        timeoutMs: Long = TIMEOUT_MS,
+        onStage: (String) -> Unit = {},
+    ): Stream? = resolveAttempt(context, tmdbId, type, season, episode, timeoutMs, onStage).stream
+
+    /**
+     * Drive a real WebView to mint, capturing the first media playlist it requests.
+     *
+     * Safe to call from any thread: the WebView work is posted to the main thread and this blocks
+     * the caller until it finishes. Returns an [Attempt] that always explains itself.
+     */
+    fun resolveAttempt(
+        context: android.content.Context,
+        tmdbId: Int,
+        type: String,
+        season: Int = 1,
+        episode: Int = 1,
+        timeoutMs: Long = TIMEOUT_MS,
+        onStage: (String) -> Unit = {},
+    ): Attempt {
+        val page = pageUrl(tmdbId, type, season, episode)
+        val started = System.currentTimeMillis()
+        // The budget below covers the MINT, not the WebView's cold start. Measured 2026-12-05:
+        // constructing the first WebView takes ~20 s on a box whose WebView renderer had been
+        // reaped ("Killing com.amazon.webview.chromium:webview_service ... empty"), which consumed
+        // the whole 20 s timeout and the page never got to run its protection JS. The clock now
+        // starts when the page begins loading.
+        val budgetFrom = AtomicLong(0L)
+        val latch = CountDownLatch(1)
+        val found = AtomicReference<Stream?>(null)
+        val lastUrl = AtomicReference("")
+        val sawProtection = AtomicBoolean(false)
+        val sawPage = AtomicBoolean(false)
+        val stage = AtomicReference("init")
+        val appContext = context.applicationContext
+        val main = Handler(Looper.getMainLooper())
+        val webRef = AtomicReference<WebView?>(null)
+
+        fun elapsed() = System.currentTimeMillis() - started
+        fun note(s: String) { stage.set(s); onStage(s) }
+        // Remaining budget: the full timeout until the page starts loading, then the real budget.
+        fun remaining(): Long {
+            val mark: Long = budgetFrom.get()
+            if (mark == 0L) return timeoutMs
+            val spent: Long = System.currentTimeMillis() - mark
+            return (timeoutMs - spent).coerceAtLeast(0L)
+        }
+
+        // Create and drive the WebView on the main thread.
+        main.post {
+            try {
+                val wv = WebView(appContext)
+                // MUST be attached to a window. Measured 2026-12-05: an unattached WebView loads
+                // the page and runs _protection/v3, then ActivityManager reaps its isolated
+                // renderer ("isolated not needed") mid-mint and the master never arrives. Memory
+                // was never the problem - 644 MB free, 3 MB Java heap at the time. Park it 1x1
+                // and invisible rather than showing it: the user must not see a player page.
+                wv.layoutParams = android.view.ViewGroup.LayoutParams(1, 1)
+                try {
+                    val root = (context as? android.app.Activity)?.window?.decorView
+                        ?.findViewById<android.view.ViewGroup>(android.R.id.content)
+                    root?.addView(wv)
+                    wv.visibility = android.view.View.INVISIBLE
+                } catch (_: Exception) { }
+                webRef.set(wv)
+                wv.settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    mediaPlaybackRequiresUserGesture = false
+                    userAgentString = UA
+                    loadsImagesAutomatically = true
+                    // The protection bundle is ordinary JS + fetch. Keep third-party cookies on:
+                    // some players key their token on one.
+                    blockNetworkImage = false
+                }
+
+                // Surface the page's own console: if the protection bundle throws, the master can
+                // never arrive and the reason must be visible rather than guessed at.
+                wv.webChromeClient = object : android.webkit.WebChromeClient() {
+                    override fun onConsoleMessage(msg: android.webkit.ConsoleMessage): Boolean {
+                        android.util.Log.i(TAG, "vidfast-console: ${msg.messageLevel()} ${msg.message()}")
+                        return true
+                    }
+                }
+
+                wv.webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(
+                        view: WebView,
+                        request: WebResourceRequest,
+                    ): WebResourceResponse? {
+                        try {
+                            val url = request.url.toString()
+                            val short = url.substringBefore('?')
+                            if (short.length < 160) android.util.Log.i(TAG, "vidfast-req: $short")
+                            if (url.contains("/_protection/")) sawProtection.set(true)
+                            if (isMediaPlaylist(url)) {
+                                lastUrl.set(url)
+                                // Copy the EXACT headers the WebView sent. Reconstructing them is
+                                // what produces 403s: the CDN checks Referer and Origin together.
+                                val headers = LinkedHashMap<String, String>()
+                                request.requestHeaders.forEach { (k, v) -> headers[k] = v }
+                                val referer = headers.entries
+                                    .firstOrNull { it.key.equals("Referer", true) }
+                                    ?.value ?: page
+                                found.compareAndSet(null, Stream(url, referer, headers, elapsed()))
+                                latch.countDown()
+                            }
+                        } catch (_: Exception) { }
+                        // Never substitute the body: the player must see the real response or its
+                        // protection layer fails and the master never arrives.
+                        return null
+                    }
+
+                    override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                        sawPage.set(true)
+                        note("page")
+                    }
+
+                    override fun onPageFinished(view: WebView, url: String) {
+                        note("loaded")
+                        // Many of these players wait for a gesture before requesting media.
+                        view.evaluateJavascript(
+                            """
+                            (function(){
+                              try {
+                                var v = document.querySelector('video');
+                                if (v) { v.muted = true; v.autoplay = true; try { v.play(); } catch(e){} }
+                                var sels = ['button','[class*=play]','[id*=play]','.vjs-big-play-button','video'];
+                                for (var i=0;i<sels.length;i++){
+                                  var el = document.querySelector(sels[i]);
+                                  if (el) { try { el.click(); } catch(e){} }
+                                }
+                              } catch(e){}
+                            })();
+                            """.trimIndent(),
+                            null,
+                        )
+                    }
+
+                    override fun onReceivedError(
+                        view: WebView,
+                        request: WebResourceRequest,
+                        error: android.webkit.WebResourceError,
+                    ) {
+                        if (request.isForMainFrame) {
+                            note("page-error: ${error.errorCode} ${error.description}")
+                        }
+                    }
+                }
+
+                note("loading")
+                budgetFrom.set(System.currentTimeMillis())
+                wv.loadUrl(page)
+            } catch (e: Exception) {
+                note("webview-error: ${e.javaClass.simpleName}: ${e.message}")
+                latch.countDown()
+            }
+        }
+
+        // Block the CALLER (never the main thread) until captured or timed out. The WebView's own
+        // construction can take ~20 s on a cold renderer; that wait must not eat the mint budget,
+        // so keep re-checking `remaining()` rather than awaiting one fixed deadline.
+        var captured = false
+        try {
+            while (true) {
+                val left = remaining()
+                if (left <= 0L) break
+                // Poll in 250 ms slices: `remaining()` only starts moving once the page loads.
+                if (latch.await(minOf(left, 250L), TimeUnit.MILLISECONDS)) { captured = true; break }
+                if (budgetFrom.get() == 0L) continue
+            }
+        } catch (_: InterruptedException) {
+            captured = false
+        }
+
+        // Tear down on the main thread, regardless of outcome.
+        main.post {
+            try {
+                val wv = webRef.get()
+                if (wv != null) {
+                    // Detach before destroying, or the parked 1x1 view leaks in the content root.
+                    try { (wv.parent as? android.view.ViewGroup)?.removeView(wv) } catch (_: Exception) { }
+                    wv.stopLoading()
+                    wv.destroy()
+                }
+            } catch (_: Exception) { }
+        }
+
+        if (!captured || found.get() == null) {
+            val why = when {
+                !sawPage.get() -> "page never started (network or WebView blocked)"
+                !sawProtection.get() -> "page loaded but never fetched _protection/v3 (JS blocked or site changed)"
+                lastUrl.get().isNotEmpty() -> "saw media but not a playlist: ${lastUrl.get()}"
+                else -> "no media request within ${timeoutMs}ms (stage=${stage.get()})"
+            }
+            return Attempt(null, elapsed(), stage.get(), why)
+        }
+        return Attempt(found.get(), elapsed(), "captured")
+    }
+
+    /**
+     * The tallest video rendition in a master playlist, or 0 when it cannot be read.
+     * Used by QA to pin the top rendition (the app's Auto path deliberately caps lower).
+     */
+    fun topHeight(url: String, headers: Map<String, String>): Int {
+        val probe = probe(url, headers)
+        val heights = probe.optString("heights", "")
+        return heights.split(',').mapNotNull { it.trim().toIntOrNull() }.maxOrNull() ?: 0
+    }
+
+    /**
+     * A master or variant playlist. Deliberately excludes the `.vfm`/`.vfs` protection blobs and
+     * anything under `/_protection/`: those are the player's internals, not playable media.
+     */
+    private fun isMediaPlaylist(url: String): Boolean {
+        if (url.contains("_protection", true)) return false
+        val path = url.substringBefore('?').lowercase()
+        if (path.endsWith(".vfm") || path.endsWith(".vfs")) return false
+        return path.endsWith(".m3u8") || path.endsWith(".mpd")
+    }
+}

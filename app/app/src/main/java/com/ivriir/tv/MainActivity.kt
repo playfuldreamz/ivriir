@@ -112,6 +112,22 @@ class MainActivity : ComponentActivity() {
         // (e.g. does this box really decode 2160p AVC without dropping frames?).
         val qaHls = intent?.getStringExtra("hls")
         val qaRef = intent?.getStringExtra("ref")
+        // --ei vidfastProbe <tmdb>: run the vidfast WebView mint and report to IvriirDiag, then
+        // exit. Exists so the `_protection/v3` question can be answered on the real device without
+        // building UI around a path that may not work at all.
+        val qaVidfastProbe = intent?.getIntExtra("vidfastProbe", 0) ?: 0
+        if (qaVidfastProbe > 0) {
+            runVidfastProbe(qaVidfastProbe, qaType, qaSeason, qaEpisode)
+            return
+        }
+        // --ei vidfastPlay <tmdb>: mint through VidfastDirect and PLAY the result through the real
+        // player with its captured headers. The probe only proves the URL fetches; this proves the
+        // segments decode, which is the thing that actually has to work.
+        val qaVidfastPlay = intent?.getIntExtra("vidfastPlay", 0) ?: 0
+        if (qaVidfastPlay > 0) {
+            runVidfastPlay(qaVidfastPlay, qaType, qaSeason, qaEpisode)
+            return
+        }
         // Once per process: what this box can really decode (4K is codec-dependent here).
         DeviceCapabilities.log()
         setContent {
@@ -119,6 +135,137 @@ class MainActivity : ComponentActivity() {
                 App(qaTmdb, qaType, qaSeason, qaEpisode, qaStartMs, qaHls, qaRef)
             }
         }
+    }
+
+    /**
+     * QA: mint with `VidfastDirect` and play the result through the real player, headers and all.
+     * The probe proves the URL is fetchable; this proves the segments decode from `rapidbrook.top`
+     * with the forwarded headers, which is the only thing that matters for playback.
+     */
+    private fun runVidfastPlay(tmdbId: Int, type: String, season: Int, episode: Int) {
+        Thread {
+            try {
+                val attempt = VidfastDirect.resolveAttempt(
+                    context = this,
+                    tmdbId = tmdbId,
+                    type = type,
+                    season = season,
+                    episode = episode,
+                    timeoutMs = 20_000L,
+                    onStage = { android.util.Log.i("IvriirDiag", "vidfastplay: stage=$it") },
+                )
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "vidfastplay: mint stage=${attempt.stage} elapsed=${attempt.elapsedMs}ms ok=${attempt.ok}" +
+                        (if (attempt.detail.isNotEmpty()) " detail=${attempt.detail}" else ""),
+                )
+                val s = attempt.stream
+                if (s == null) {
+                    android.util.Log.w("IvriirDiag", "vidfastplay: NO STREAM - cannot test playback")
+                    runOnUiThread { finish() }
+                    return@Thread
+                }
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "vidfastplay: playing with ${s.headers.size} captured headers " +
+                        s.headers.keys.sorted().joinToString(","),
+                )
+                // Real playback through PlayerScreen: same code path a user takes. The QA hook
+                // has no saved quality preference, so tell the player to pin the stream's top
+                // rendition - otherwise Auto caps at 1080p and the 4K path is never exercised.
+                val topHeight = VidfastDirect.topHeight(s.url, s.headers)
+                android.util.Log.i("IvriirDiag", "vidfastplay: top rendition = ${topHeight}p")
+                runOnUiThread {
+                    setContent {
+                        MaterialTheme(colorScheme = darkColorScheme()) {
+                            var exit by remember { mutableStateOf(false) }
+                            if (!exit) {
+                                PlayerScreen(
+                                    request = PlayRequest(
+                                        tmdbId = tmdbId,
+                                        type = type,
+                                        title = "vidfast 4K",
+                                        baseTitle = "vidfast 4K",
+                                        season = season,
+                                        episode = episode,
+                                        poster = null,
+                                        backdrop = null,
+                                        embedUrl = s.referer,
+                                        watchUrl = null,
+                                        hlsUrl = s.url,
+                                        hlsReferer = s.referer,
+                                        hlsMimeType = "application/x-mpegURL",
+                                        candidates = listOf(
+                                            EngineApi.Candidate(
+                                                "vidfast-direct", s.url, s.referer,
+                                                "application/x-mpegURL", s.headers,
+                                            ),
+                                        ),
+                                        subtitles = emptyList(),
+                                        provider = "vidfast-direct",
+                                        // QA: pin the top rendition so the 4K decode path is the
+                                        // one under test. Normal playback leaves this 0 (Auto).
+                                        qaPinHeight = topHeight,
+                                    ),
+                                    onExit = { exit = true; finish() },
+                                    onNext = { },
+                                )
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("IvriirDiag", "vidfastplay: CRASH ${e.javaClass.simpleName}: ${e.message}")
+                runOnUiThread { finish() }
+            }
+        }.start()
+    }
+
+    /**
+     * QA: answer "does this box's WebView clear vidfast's _protection/v3, and how fast?".
+     *
+     * Runs the mint, then fetches the captured master with the WebView's own headers to prove the
+     * URL is actually usable (a captured URL that 403s is worse than no URL). Reports one line per
+     * fact to `IvriirDiag` so `adb logcat` is the whole interface - no UI, no user interaction.
+     * Finishes the activity when done so the result is unambiguous in the log.
+     */
+    private fun runVidfastProbe(tmdbId: Int, type: String, season: Int, episode: Int) {
+        Thread {
+            try {
+                val attempt = VidfastDirect.resolveAttempt(
+                    context = this,
+                    tmdbId = tmdbId,
+                    type = type,
+                    season = season,
+                    episode = episode,
+                    onStage = { android.util.Log.i("IvriirDiag", "vidfast: stage=$it") },
+                )
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "vidfast: mint result stage=${attempt.stage} elapsed=${attempt.elapsedMs}ms ok=${attempt.ok}" +
+                        (if (attempt.detail.isNotEmpty()) " detail=${attempt.detail}" else ""),
+                )
+                val s = attempt.stream
+                if (s == null) {
+                    android.util.Log.w("IvriirDiag", "vidfast: PROBE FAIL - no playlist captured")
+                } else {
+                    val safe = s.url.replace(Regex("[?&]s=[^&]*"), "?s=<redacted>")
+                    android.util.Log.i("IvriirDiag", "vidfast: captured $safe")
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "vidfast: headers sent = ${s.headers.keys.sorted().joinToString(",")}",
+                    )
+                    // Fetch it with those exact headers: a captured URL that 403s is worse than none.
+                    val probe = VidfastDirect.probe(s.url, s.headers)
+                    android.util.Log.i("IvriirDiag", "vidfast: probe $probe")
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("IvriirDiag", "vidfast: PROBE CRASH ${e.javaClass.simpleName}: ${e.message}")
+            } finally {
+                android.util.Log.i("IvriirDiag", "vidfast: PROBE DONE")
+                runOnUiThread { finish() }
+            }
+        }.start()
     }
 }
 
@@ -148,6 +295,12 @@ private data class PlayRequest(
     val candidates: List<EngineApi.Candidate>,
     val subtitles: List<EngineApi.Subtitle>,
     val provider: String,
+    /**
+     * QA only: pin this rendition height on load, bypassing the saved preference. 0 = normal
+     * behaviour. Exists so a hardware test can exercise 2160p without a writable prefs file
+     * (the installed build is release, so `run-as` is unavailable).
+     */
+    val qaPinHeight: Int = 0,
     /** Resume point; 0 = start from the beginning. */
     val startPositionMs: Long = 0L,
     /** Next episode to offer when this one ends (null = series finale or a movie). */
@@ -1162,12 +1315,15 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     DisposableEffect(Unit) { onDispose { saveProgress() } }
 
     // Play-time failover: try each cached backend natively, best first, before ever showing
-    // the WebView player.
+    // the WebView player. A PlayAttempt carries the extra headers a device-minted source needs
+    // (vidfast: its CDN wants the WebView's own Referer/Origin/UA), not just the referer.
     val attempts = remember(request.candidates, request.hlsUrl, request.hlsReferer, request.hlsMimeType) {
         if (request.candidates.isNotEmpty()) {
-            request.candidates.map { Triple(it.url, it.referer ?: "https://embed.vidrift.net/", it.mimeType) }
+            request.candidates.map {
+                PlayAttempt(it.url, it.referer ?: "https://embed.vidrift.net/", it.mimeType, it.headers)
+            }
         } else if (request.hlsUrl != null) {
-            listOf(Triple(request.hlsUrl, request.hlsReferer ?: "https://embed.vidrift.net/", request.hlsMimeType))
+            listOf(PlayAttempt(request.hlsUrl, request.hlsReferer ?: "https://embed.vidrift.net/", request.hlsMimeType))
         } else {
             emptyList()
         }
@@ -1176,9 +1332,39 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     var fallbackToWeb by remember { mutableStateOf(attempts.isEmpty()) }
     // Device-minted fallback (see onError): 0 = not tried, 1 = tried.
     var deviceTry by remember { mutableStateOf(0) }
+    // vidfast is tried at most once per playback, and only when 4K is actually wanted: its mint
+    // costs ~11-13 s (measured), so Auto must never pay it.
+    var vidfastTry by remember { mutableStateOf(0) }
+    // Position to resume at after a source switch, so asking for 4K from the Quality Menu does not
+    // restart the title (the player is recreated with a new attempt key).
+    var resumeAfterSwitchMs by remember { mutableStateOf(0L) }
+    // One place to mint, so the proactive path, the onError path and the Quality Menu all agree.
+    // ALWAYS hops to Dispatchers.IO: resolveAttempt blocks its caller until the WebView finishes,
+    // and it needs the MAIN thread to construct that WebView. Calling it from a main-dispatcher
+    // coroutine deadlocks - measured 2026-12-05: the gate fired, the main thread sat in the latch,
+    // no WebView was ever created and not one vidfast request appeared.
+    val mintVidfast: suspend (Int, String, Int, Int) -> VidfastDirect.Attempt = { tmdb, t, se, ep ->
+        withContext(Dispatchers.IO) {
+            VidfastDirect.resolveAttempt(
+                context = context,
+                tmdbId = tmdb,
+                type = t,
+                season = se,
+                episode = ep,
+                timeoutMs = 20_000L, // generous: measured 11-13 s on this box
+            )
+        }
+    }
+    // 4K is "wanted" when the user explicitly picked 2160p, or the engine says this stream has a
+    // 2160p rendition. Recomputed once the rendition list is known (see the clamp block below).
+    var wants4k by remember { mutableStateOf((PlayerPrefs.quality(context) ?: 0) >= 2160) }
     var extraCandidate by remember { mutableStateOf<EngineApi.Candidate?>(null) }
     val allAttempts = remember(attempts, extraCandidate) {
-        attempts + listOfNotNull(extraCandidate?.let { Triple(it.url, it.referer ?: "https://vixsrc.to/", it.mimeType) })
+        attempts + listOfNotNull(
+            extraCandidate?.let {
+                PlayAttempt(it.url, it.referer ?: "https://vixsrc.to/", it.mimeType, it.headers)
+            },
+        )
     }
     var status by remember {
         mutableStateOf(if (attempts.isEmpty()) "not cached yet - queued - fallback player" else "buffering...")
@@ -1225,7 +1411,12 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
             Text(status, color = Color(0xFF8A8AA0), fontSize = 14.sp)
             Spacer(Modifier.width(16.dp))
             Text(
-                "via ${request.provider}" + (attempts.getOrNull(attempt)?.first?.let { u ->
+                // The provider shown must be the one ACTUALLY playing: after a Quality-Menu
+                // switch to the 4K source, request.provider still says the original backend
+                // (measured: said "vixsrc (device)" while limesail.top served 3840x2160).
+                "via " + (allAttempts.getOrNull(attempt)?.let { a ->
+                    if (a.headers.isNotEmpty() || extraCandidate?.url == a.url) "vidfast-direct" else request.provider
+                } ?: request.provider) + (allAttempts.getOrNull(attempt)?.url?.let { u ->
                     runCatching { android.net.Uri.parse(u).host }.getOrNull()?.let { " / $it" }
                 } ?: ""),
                 color = Color(0xFF6F6F85),
@@ -1238,13 +1429,84 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         // The player fills the rest of the screen; the up-next card sits on top of it.
         Box(Modifier.weight(1f).fillMaxWidth()) {
         if (!fallbackToWeb && attempt < allAttempts.size) {
-            val (url, ref, mime) = allAttempts[attempt]
+            val current = allAttempts[attempt]
             NativePlayer(
-                hlsUrl = url,
-                referer = ref,
-                mimeType = mime,
+                hlsUrl = current.url,
+                referer = current.referer,
+                mimeType = current.mimeType,
+                extraHeaders = current.headers,
+                onStreamMax = { max ->
+                    // 4K is worth the vidfast mint when the user asked for it and the cached
+                    // source cannot deliver it. Two ways to act on that:
+                    //  - onError (below) when the cached source actually fails;
+                    //  - PROACTIVELY here, because a 1080p stream plays "fine" and never errors,
+                    //    which used to mean a 2160p preference silently played 1080p forever.
+                    if (max in 1..1439 && (PlayerPrefs.quality(context) ?: 0) >= 2160) {
+                        wants4k = true
+                        if (vidfastTry == 0) {
+                            vidfastTry = 1
+                            resumeAfterSwitchMs = latestPos
+                            status = "Resolving 4K (~12s)..."
+                            scope.launch {
+                                val got = mintVidfast(
+                                    request.tmdbId, request.type, request.season, request.episode,
+                                )
+                                val s = got.stream
+                                if (s != null) {
+                                    extraCandidate = EngineApi.Candidate(
+                                        "vidfast-direct", s.url, s.referer,
+                                        "application/x-mpegURL", s.headers,
+                                    )
+                                    attempt += 1
+                                    status = "4K source found (${got.elapsedMs / 1000}s) - playing..."
+                                } else {
+                                    // Not fatal: the 1080p stream is already playing. Say so and
+                                    // leave the user on it rather than falling back to the WebView.
+                                    status = "4K unavailable (${got.detail.take(50)}) - staying on 1080p"
+                                }
+                            }
+                        }
+                    }
+                },
+                alreadyVidfast = allAttempts.getOrNull(attempt)?.let { it.url.contains("goldenkite.top") || it.url.contains("rapidbrook.top") } ?: false,
+                // A vidfast source IS the 4K source: start it pinned at 2160p so it does not climb
+                // 480p -> 1080p -> 2160p over ~50 s first. Auto on other sources is untouched.
+                pinHeight = if (request.qaPinHeight > 0) request.qaPinHeight
+                            else if (allAttempts.getOrNull(attempt)?.url?.let { u -> u.contains("goldenkite.top") || u.contains("rapidbrook.top") } == true) 2160
+                            else 0,
+                onRequestVidfast = {
+                    // Quality Menu asked to switch this title to the 4K source. Remember where the
+                    // user was, mint, then resume at that position rather than restarting.
+                    if (vidfastTry == 0) {
+                        vidfastTry = 2 // 2 = requested by the user; do not auto-retry
+                        resumeAfterSwitchMs = latestPos
+                        // Persist the choice like every other quality pick. Without this the
+                        // proactive trigger could never fire: the user's 4K intent would live only
+                        // in this playback and the next title would silently start at 720p
+                        // (measured: reopening the same title never minted).
+                        PlayerPrefs.setQuality(context, 2160)
+                        status = "Resolving 4K (~12s)..."
+                        scope.launch {
+                            val got = withContext(Dispatchers.IO) {
+                                mintVidfast(request.tmdbId, request.type, request.season, request.episode)
+                            }
+                            val s = got.stream
+                            if (s != null) {
+                                extraCandidate = EngineApi.Candidate(
+                                    "vidfast-direct", s.url, s.referer,
+                                    "application/x-mpegURL", s.headers,
+                                )
+                                attempt += 1
+                                status = "4K source found (${got.elapsedMs / 1000}s) - playing..."
+                            } else {
+                                status = "4K unavailable (${got.detail.take(50)})"
+                            }
+                        }
+                    }
+                },
                 subtitles = request.subtitles,
-                startPositionMs = request.startPositionMs,
+                // A source switch (Quality Menu -> 4K) resumes where the user was; 0 = start.
+                startPositionMs = if (resumeAfterSwitchMs > 0) resumeAfterSwitchMs else request.startPositionMs,
                 onReady = { status = "playing" },
                 onProgress = { pos, dur ->
                     latestPos = pos
@@ -1260,6 +1522,36 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     if (attempt + 1 < allAttempts.size) {
                         attempt += 1
                         status = "source failed - trying next backend..."
+                    } else if (vidfastTry == 0 && wants4k) {
+                        // 4K was asked for and every cached source failed. vidfast is the only 4K
+                        // origin in this pipeline; minting it takes ~11-13 s on this box (measured),
+                        // so the OSD says so rather than looking hung.
+                        vidfastTry = 1
+                        status = "Resolving 4K (~12s)..."
+                        scope.launch {
+                            val got = withContext(Dispatchers.IO) {
+                                VidfastDirect.resolveAttempt(
+                                    context = context,
+                                    tmdbId = request.tmdbId,
+                                    type = request.type,
+                                    season = request.season,
+                                    episode = request.episode,
+                                    timeoutMs = 20_000L, // generous: measured 11-13 s on this box
+                                )
+                            }
+                            val s = got.stream
+                            if (s != null) {
+                                extraCandidate = EngineApi.Candidate(
+                                    "vidfast-direct", s.url, s.referer,
+                                    "application/x-mpegURL", s.headers,
+                                )
+                                attempt += 1
+                                status = "4K source found (${got.elapsedMs / 1000}s) - playing..."
+                            } else {
+                                status = "4K unavailable (${got.detail.take(60)}) - fallback player"
+                                fallbackToWeb = true
+                            }
+                        }
                     } else if (deviceTry == 0) {
                         // Last native resort: mint a vixsrc stream from THIS device. Cached
                         // streams go stale (measured: a cached vidrift URL 403s now) and a
@@ -1280,6 +1572,33 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                 )
                                 attempt += 1
                                 status = "device source found - retrying natively..."
+                            } else if (vidfastTry == 0) {
+                                // No vixsrc either: vidfast is the remaining native option, and it
+                                // is the only one that can reach 2160p.
+                                vidfastTry = 1
+                                status = "Resolving 4K (~12s)..."
+                                val got = withContext(Dispatchers.IO) {
+                                    VidfastDirect.resolveAttempt(
+                                        context = context,
+                                        tmdbId = request.tmdbId,
+                                        type = request.type,
+                                        season = request.season,
+                                        episode = request.episode,
+                                        timeoutMs = 20_000L,
+                                    )
+                                }
+                                val s = got.stream
+                                if (s != null) {
+                                    extraCandidate = EngineApi.Candidate(
+                                        "vidfast-direct", s.url, s.referer,
+                                        "application/x-mpegURL", s.headers,
+                                    )
+                                    attempt += 1
+                                    status = "device source found - retrying natively..."
+                                } else {
+                                    status = "native failed ($msg) - fallback player"
+                                    fallbackToWeb = true
+                                }
                             } else {
                                 status = "native failed ($msg) - fallback player"
                                 fallbackToWeb = true
@@ -1351,7 +1670,16 @@ private sealed interface PlayerMenu {
 }
 
 /** One quality choice: a rendition height, or null for "Auto" (adaptive, 1080p cap). */
-private data class QualityChoice(val height: Int?, val label: String, val selected: Boolean)
+private data class QualityChoice(
+    val height: Int?,
+    val label: String,
+    val selected: Boolean,
+    /**
+     * This entry is not a rendition of the current stream: it means "switch this title to
+     * VidfastDirect and pin 2160p". Offered only when the current stream tops out below 2160p.
+     */
+    val vidfast: Boolean = false,
+)
 
 /** One subtitle choice: a text track, indexable back into `Tracks.groups`. */
 private data class SubtitleChoice(val groupIndex: Int, val trackIndex: Int, val label: String, val selected: Boolean)
@@ -1366,12 +1694,33 @@ private fun heightLabel(h: Int): String = when (h) {
     else -> "${h}p"
 }
 
+/**
+ * One playable source attempt. Carries extra headers because a device-minted source (vidfast) needs
+ * the WebView's own Referer/Origin/User-Agent on every request, not just a referer.
+ */
+private data class PlayAttempt(
+    val url: String,
+    val referer: String,
+    val mimeType: String?,
+    val headers: Map<String, String> = emptyMap(),
+)
+
 /** Media3/ExoPlayer in-app playback with our own TV controls overlay. */
 @Composable
 private fun NativePlayer(
     hlsUrl: String,
     referer: String,
     mimeType: String?,
+    /** Extra request headers a device-minted source needs, verbatim (vidfast). */
+    extraHeaders: Map<String, String> = emptyMap(),
+    /** The stream's real max rendition height, reported once known (0 when unknown). */
+    onStreamMax: (Int) -> Unit = {},
+    /** QA only: pin this rendition height for this playback, bypassing the saved preference. */
+    pinHeight: Int = 0,
+    /** True when this playback is already running a VidfastDirect source. */
+    alreadyVidfast: Boolean = false,
+    /** Ask the parent to switch this title to VidfastDirect (Quality Menu entry, ~12 s). */
+    onRequestVidfast: () -> Unit = {},
     subtitles: List<EngineApi.Subtitle>,
     startPositionMs: Long,
     onReady: () -> Unit,
@@ -1384,7 +1733,8 @@ private fun NativePlayer(
     // Used to fetch/parse the master playlist when the quality menu opens.
     val scope = rememberCoroutineScope()
     // Read once per player instance; changes go through applyQuality().
-    val savedQuality = remember(attemptKey) { PlayerPrefs.quality(context) }
+    // A QA pin wins for this playback only and is never persisted.
+    val savedQuality = remember(attemptKey) { if (pinHeight > 0) pinHeight else PlayerPrefs.quality(context) }
     // 2160p-class playback needs different buffer/decoder treatment than 720p.
     val wantsUhd = (savedQuality ?: 0) >= 1440
     val exoPlayer = remember(attemptKey) {
@@ -1603,8 +1953,19 @@ private fun NativePlayer(
         // OkHttp (not DefaultHttpDataSource/HttpURLConnection): connection-pool keep-alive,
         // 3 s connect timeout, HTTP/2 pings, and per-call phase timing are all required to tell
         // a stale pooled socket apart from a slow CDN. Timeouts live on HttpEngine.client.
+        // Headers: the referer always, plus anything the source captured from its WebView
+        // (vidfast's CDN checks Referer, Origin and User-Agent together). Host and
+        // Content-Length are dropped - they belong to the transport and break the request.
+        val requestHeaders = LinkedHashMap<String, String>()
+        requestHeaders["Referer"] = referer
+        for ((k, v) in extraHeaders) {
+            if (k.equals("Host", true) || k.equals("Content-Length", true)) continue
+            // Referer already set above; do not let a captured one silently differ.
+            if (k.equals("Referer", true)) continue
+            requestHeaders[k] = v
+        }
         val httpFactory = OkHttpDataSource.Factory(HttpEngine.client)
-            .setDefaultRequestProperties(mapOf("Referer" to referer))
+            .setDefaultRequestProperties(requestHeaders)
             .setUserAgent(
                 "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) AppleWebKit/537.36 " +
                     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -1672,9 +2033,13 @@ private fun NativePlayer(
             // NOTE: must be off the main thread - a blocking fetch here throws
             // NetworkOnMainThreadException, which the helper swallows into an empty list, and
             // the clamp silently did nothing (measured: still flapping at 2160p bounds).
-            val streamMax = withContext(Dispatchers.IO) {
-                EngineApi.renditions(hlsUrl, referer).maxOfOrNull { it.height } ?: 0
+            val rendered = withContext(Dispatchers.IO) {
+                EngineApi.renditions(hlsUrl, referer)
             }
+            val streamMax = rendered.maxOfOrNull { it.height } ?: 0
+            // Report the stream's real ceiling upward: PlayerScreen decides whether vidfast is
+            // worth its ~11-13 s mint (only when 4K is wanted AND this stream cannot supply it).
+            onStreamMax(streamMax)
             if (streamMax > 0) {
                 when {
                     // A UHD preference on a source that tops out below UHD means "4K isn't
@@ -1772,15 +2137,32 @@ private fun NativePlayer(
                 EngineApi.renditions(hlsUrl, referer)
             }
             if (parsed.isNotEmpty()) {
-                qualityChoices = listOf(auto) + parsed.map { r ->
+                val maxHeight = parsed.maxOf { it.height }
+                val entries = parsed.map { r ->
                     val tag = when {
                         r.codecs.contains("hvc1", true) || r.codecs.contains("hev1", true) -> " HEVC"
                         r.codecs.contains("av01", true) -> " AV1"
+                        // A 2160p AVC rendition is the marginal path on this SoC: it decodes (measured
+                        // 180 s, 0 rebuffers, 0 dropped frames) but it is the heaviest ladder entry
+                        // and there is no HEVC 4K in this pipeline, so say so rather than imply 4K
+                        // is free. Auto stays at 720p regardless.
+                        r.height >= 2160 -> " - experimental"
                         else -> ""
                     }
                     QualityChoice(r.height, "${heightLabel(r.height)}$tag (${r.bitrateKbps} kbps)",
                         currentQuality == r.height)
+                }.toMutableList()
+                // This stream cannot do 4K. Offer the only way to get it: switch the title to
+                // VidfastDirect. Explicit, never automatic - it costs ~12 s and is AVC-only.
+                if (maxHeight in 1..1439 && !alreadyVidfast) {
+                    entries += QualityChoice(
+                        2160,
+                        "2160p - experimental (switch source, ~12s)",
+                        currentQuality == 2160,
+                        vidfast = true,
+                    )
                 }
+                qualityChoices = listOf(auto) + entries
             }
         }
     }
@@ -1897,7 +2279,12 @@ private fun NativePlayer(
                         Key.DirectionCenter, Key.Enter -> {
                             when {
                                 open == PlayerMenu.Quality ->
-                                    qualityChoices.getOrNull(menuIndex)?.let { applyQuality(it.height) }
+                                    qualityChoices.getOrNull(menuIndex)?.let { choice ->
+                                        // The vidfast entry is not a rendition of this stream: it
+                                        // asks the parent to switch the title's source and pin 4K.
+                                        if (choice.vidfast) onRequestVidfast()
+                                        else applyQuality(choice.height)
+                                    }
                                 open == PlayerMenu.Subtitles ->
                                     if (menuIndex < subtitleChoices.size) {
                                         applySubtitle(subtitleChoices[menuIndex])
@@ -2049,7 +2436,7 @@ private fun NativePlayer(
                                     label = choice.label,
                                     selected = choice.selected,
                                     highlighted = menuIndex == index,
-                                ) { applyQuality(choice.height) }
+                                ) { if (choice.vidfast) onRequestVidfast() else applyQuality(choice.height) }
                             }
                         } else {
                             itemsIndexed(subtitleChoices) { index, choice ->
