@@ -212,6 +212,47 @@ def fetch_rows(base: str) -> list[dict]:
         return []
 
 
+def interleave_tv_movie(rows: list[dict]) -> list[dict]:
+    """Alternate TV and movie rows so one type cannot monopolise the browser budget.
+
+    WHY: the primary budget used to be consumed TV-first (`rows.sort` put series ahead), and
+    there are 24 series against a `browser_budget` of 24, so movies were reached only by
+    leftover second-source budget. Measured 2026-12-05: fresh portable rows split tv 20 /
+    movie 10 while 44 movie titles sat on the home rows. That ordering was harmless while
+    vidrift still fed the fast path for movies; once vidrift died, the fast path returned
+    nothing and series silently ate the entire primary budget.
+
+    Interleaving guarantees each run spends roughly half the primary budget per type, so movies
+    fill in across runs instead of never being reached.
+    """
+    tv = [r for r in rows if r.get("type") == "tv"]
+    mv = [r for r in rows if r.get("type") != "tv"]
+    out: list[dict] = []
+    for i in range(max(len(tv), len(mv))):
+        if i < len(tv):
+            out.append(tv[i])
+        if i < len(mv):
+            out.append(mv[i])
+    return out
+
+
+def prioritise_rows(rows: list[dict], covered_keys: set) -> list[dict]:
+    """Order rows so UNCOVERED titles are resolved before already-covered ones.
+
+    The primary browser budget is the scarce resource (24 resolutions against ~68 home-row
+    titles). Spending it re-resolving a title that already has a cached source adds nothing to
+    `covered`; it only ever chased a second source, and with vidlink at 12% yield that is a poor
+    trade. Uncovered titles go first, interleaved by type. Covered titles are left to the
+    second-source pass, which spends only leftover budget.
+    """
+    def is_covered(r: dict) -> bool:
+        return (r.get("type", "movie"), int(r.get("tmdbId") or 0)) in covered_keys
+
+    uncovered = [r for r in rows if not is_covered(r)]
+    covered = [r for r in rows if is_covered(r)]
+    return interleave_tv_movie(uncovered) + interleave_tv_movie(covered)
+
+
 def run_warm(
     items: list[dict],
     backend: dict,
@@ -222,6 +263,7 @@ def run_warm(
     skip: set | None = None,
     want_second: set | None = None,
     deadline: float | None = None,
+    skip_primary: set | None = None,
 ) -> list[StreamUrl]:
     """Resolve a slice of the home screen so first taps hit the cache.
 
@@ -253,6 +295,10 @@ def run_warm(
     spent = 0
     extras = 0
     skipped = 0
+    # Ordering lives HERE, not in the caller: the guarantee "uncovered first, interleaved by
+    # type" is what makes the budget do useful work, so it must hold for every caller and be
+    # testable through run_warm itself.
+    items = prioritise_rows(list(items), skip_primary or set())
     for item in items:
         is_tv = item.get("type") == "tv"
         season = int(item.get("season") or 1) if is_tv else 0
@@ -270,26 +316,34 @@ def run_warm(
             season=season or 1,
             episode=episode or 1,
         )
-        # Per-backend wall clock. Measured 2026-12-05: one vidlink lookup took 34.9 s against
-        # ~5 s for its others, and three such hangs would consume the whole warm window. Capping
-        # each backend means a hang costs at most this long instead of starving every later title.
-        got = resolve_with_all(req, fast, per_backend_timeout_s=BACKEND_TIMEOUT_S)
-        if not got and slow and spent < browser_budget:
-            if deadline is None or time.monotonic() < deadline:
-                spent += 1
-                got = resolve_with_all(req, slow, per_backend_timeout_s=BACKEND_TIMEOUT_S)
-        if not got:
-            continue
-        streams.extend(got)
-        already.add(key)
+        # B: a title that already has a portable cached source does NOT get primary budget. It is
+        # re-resolved every run otherwise, which adds nothing to `covered` and is what burned the
+        # budget on second-source hunts that vidlink misses 88% of the time. It still gets the
+        # opportunistic second-source pass below, funded by leftover budget only.
+        has_source = bool(skip_primary and title_key in skip_primary)
+        got: list[StreamUrl] = []
+        if not has_source:
+            # Per-backend wall clock. Measured 2026-12-05: one vidlink lookup took 34.9 s against
+            # ~5 s for its others, and three such hangs consume the whole warm window. Capping
+            # each backend means a hang costs at most this long instead of starving later titles.
+            got = resolve_with_all(req, fast, per_backend_timeout_s=BACKEND_TIMEOUT_S)
+            if not got and slow and spent < browser_budget:
+                if deadline is None or time.monotonic() < deadline:
+                    spent += 1
+                    got = resolve_with_all(req, slow, per_backend_timeout_s=BACKEND_TIMEOUT_S)
+            if not got:
+                continue
+            streams.extend(got)
+            already.add(key)
 
-        # Second source, whatever answered first. Failover needs a *different* backend, so try
-        # every other PORTABLE backend regardless of family: the browser ones from `slow` AND the
-        # fast HTTP ones from `fast`. Restricting this to `slow` was a real bug - vidrift lives in
-        # `fast`, so a title cinesrc resolved could only ever be backed up by vidlink or vidfast,
-        # and vidfast is non-portable. That left exactly one usable backup, which is why 15
-        # second-source lookups added nothing. Non-portable backends are excluded: caching their
-        # URL would hand the client a 403.
+        # Second source. Failover needs a *different* backend, so try every other PORTABLE backend
+        # regardless of family: browser ones from `slow` AND fast HTTP ones from `fast`. Restricting
+        # this to `slow` was a real bug - vidrift lives in `fast`, so a title cinesrc resolved could
+        # only ever be backed up by vidlink or vidfast, and vidfast is non-portable. Non-portable
+        # backends stay excluded: caching their URL would hand the client a 403.
+        #
+        # Only LEFTOVER budget: a second source is a nice-to-have, whereas an uncovered title is
+        # the thing this run exists to fix.
         answered = {s.backend for s in got}
         others = [
             i for i in all_impls
@@ -762,9 +816,13 @@ def main(argv: list[str]) -> int:
         coverage = fetch_coverage(base, detail=True)
         skip: set = set()
         want_second: set = set()
+        covered_keys: set = set()
         if coverage:
             for c in coverage.get("coveredTitles") or []:
                 key = (c.get("type", "movie"), int(c.get("tmdbId") or 0))
+                # Every covered title is tracked so the scheduler can order it AFTER uncovered
+                # ones and deny it primary budget (it only needs a second source, if any).
+                covered_keys.add(key)
                 if len(c.get("backends") or []) >= 2:
                     skip.add(key)
                 else:
@@ -773,9 +831,7 @@ def main(argv: list[str]) -> int:
                   f"({coverage.get('covered')}/{coverage.get('titles')}), "
                   f"{len(skip)} titles already have 2+ sources ---")
         if rows:
-            # Series first: the movies are already served by the fast backends, whereas most
-            # series only resolve through a browser backend - and the browser budget is small.
-            rows.sort(key=lambda r: 0 if r.get("type") == "tv" else 1)
+            # Ordering is applied inside run_warm (prioritise_rows), so every caller gets it.
             already = {
                 (s.media_type, int(s.tmdb_id), s.season or 0, s.episode or 0)
                 for s in streams
@@ -790,6 +846,9 @@ def main(argv: list[str]) -> int:
                 second_source_budget=26,
                 skip=skip,
                 want_second=want_second,
+                # Titles already in the cache get no PRIMARY budget (B); they are still eligible
+                # for the opportunistic second-source pass, which spends leftover budget only.
+                skip_primary=covered_keys,
                 deadline=started + args.budget_seconds - 45,
             )
             print(f"--- home rows: {len(rows)} titles, warmed {len(warm)} ---")

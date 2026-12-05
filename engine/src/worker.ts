@@ -333,6 +333,10 @@ interface CatalogTitle {
   tmdbId: number
   type: string
   title: string
+  /** Release (movie) or first-air (TV) date. Empty when TMDB did not provide one. */
+  releaseDate?: string
+  /** True when the date is in the future: the title cannot exist on any backend yet. */
+  unreleased?: boolean
 }
 
 // TMDB rows barely change between two coverage calls; cache them per isolate for a few minutes
@@ -360,7 +364,19 @@ async function fetchCatalog(env: Env, perRow = 20): Promise<CatalogTitle[]> {
           const id = Number(r.id)
           if (!Number.isFinite(id) || id <= 0 || seen.has(id)) continue
           const type = (r.media_type as string) ?? (spec.path.includes('/tv/') ? 'tv' : 'movie')
-          seen.set(id, { tmdbId: id, type, title: String(r.title ?? r.name ?? '') })
+          // A future release date means no backend can have it yet. Counting those as "missing"
+          // makes coverage look like a resolver failure when the title simply does not exist:
+          // measured 2026-12-05, Dune: Part Three (2026-12-15) was one of 5 "missing" titles.
+          const releaseDate = String(r.release_date ?? r.first_air_date ?? '').slice(0, 10)
+          const releaseMs = releaseDate ? Date.parse(releaseDate) : NaN
+          const unreleased = Number.isFinite(releaseMs) ? releaseMs > Date.now() : false
+          seen.set(id, {
+            tmdbId: id,
+            type,
+            title: String(r.title ?? r.name ?? ''),
+            releaseDate: releaseDate || undefined,
+            unreleased,
+          })
         }
       } catch {
         // one dead TMDB row must not fail the catalogue
@@ -732,8 +748,15 @@ export default {
       const covered: Array<CatalogTitle & { backends: string[] }> = []
       const deviceOnly: Array<CatalogTitle & { backends: string[] }> = []
       const missing: CatalogTitle[] = []
+      const unreleased: CatalogTitle[] = []
       for (const item of catalog) {
         const key = `${item.type}:${item.tmdbId}`
+        // A title that has not been released cannot be covered by anyone, so it is neither a
+        // resolver failure nor a gap. Checked first so it never lands in `missing`.
+        if (item.unreleased && !byTitle.has(key)) {
+          unreleased.push(item)
+          continue
+        }
         const backends = byTitle.get(key)
         if (backends && backends.size > 0) {
           covered.push({ ...item, backends: [...backends].sort() })
@@ -747,10 +770,24 @@ export default {
         }
       }
 
+      // Redundancy measured over the WHOLE portable cache, not just the home rows. The home-row
+      // number can read 0 while the cache holds genuine multi-source titles, because the rows
+      // rotate and the backend canaries are not on them: 2026-12-05, tmdb 603 had two portable
+      // backends in D1 while /v1/coverage reported multiSource 0. Reporting both makes the
+      // difference visible instead of looking like no redundancy exists anywhere.
+      const cacheWideTitles = byTitle.size
+      // Distinct BACKENDS per title, not row count: TV has one row per episode, so counting rows
+      // would call a single-backend series "multi-source" just for having several episodes.
+      const cacheWideMulti = [...byTitle.values()].filter((set) => set.size > 1).length
+
       const perBackend: Record<string, number> = {}
       for (const item of covered) {
         for (const backend of item.backends) perBackend[backend] = (perBackend[backend] ?? 0) + 1
       }
+
+      // Denominators that exclude titles which cannot exist yet, so a scheduled release does not
+      // read as a resolver miss.
+      const resolvable = catalog.length - unreleased.length
 
       return json({
         generatedAt: new Date().toISOString(),
@@ -763,20 +800,32 @@ export default {
         covered: covered.length,
         // Playable without a cached URL (device mints its own token, e.g. vixsrc).
         deviceOnly: deviceOnly.length,
-        // Nothing anywhere: genuinely unavailable right now.
+        // Nothing anywhere AND released: genuinely unavailable right now.
         missing: missing.length,
-        // Engine-cache coverage (what the runner can serve straight from D1).
-        coveragePct: catalog.length
-          ? Math.round((covered.length / catalog.length) * 1000) / 10
+        // Not out yet (release_date / first_air_date in the future). Cannot be covered by anyone,
+        // so it is reported separately instead of inflating `missing`.
+        unreleased: unreleased.length,
+        // Denominators excluding titles that cannot exist yet.
+        resolvableTitles: resolvable,
+        // Engine-cache coverage over released titles only.
+        coveragePct: resolvable
+          ? Math.round((covered.length / resolvable) * 1000) / 10
           : 0,
-        // What the user actually experiences: cached OR device-mintable.
-        playablePct: catalog.length
-          ? Math.round(((covered.length + deviceOnly.length) / catalog.length) * 1000) / 10
+        // Same, including titles the device can mint itself.
+        playablePct: resolvable
+          ? Math.round(((covered.length + deviceOnly.length) / resolvable) * 1000) / 10
           : 0,
-        // Titles with a second source: this is what makes play-time failover real.
+        // Titles with a second source ON THE HOME ROWS: what makes failover real for what the
+        // user is looking at right now.
         multiSource: covered.filter((item) => item.backends.length > 1).length,
+        // Redundancy over the WHOLE 12h portable cache. Differs from `multiSource` because the
+        // home rows rotate and the backend canaries are not on them, so a canary-resolved
+        // two-source title is invisible to the home-row number.
+        multiSourceCacheWide: cacheWideMulti,
+        cacheWideTitles,
         perBackend,
         missingTitles: missing,
+        unreleasedTitles: unreleased,
         ...(detail ? { coveredTitles: covered, deviceOnlyTitles: deviceOnly } : {}),
       })
     }

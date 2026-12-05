@@ -569,6 +569,116 @@ def test_timeout_does_not_change_fast_path_behaviour(monkeypatch):
     assert [s.backend for s in got] == ["quick"]
 
 
+# ------------------------------------------------ warm scheduling (Stage A+B fixes)
+
+def _rows():
+    return [{"tmdbId": i, "type": "tv"} for i in range(1, 25)] + \
+           [{"tmdbId": 100 + i, "type": "movie"} for i in range(1, 45)]
+
+
+def test_interleave_does_not_let_tv_monopolise_the_budget():
+    """The bug: TV-first ordering + 24 series + browser_budget 24 meant movies were never
+    reached by the primary pass. Fresh rows measured tv 20 / movie 10 with 44 movies on the
+    home rows.
+    """
+    import probe as _p
+    ordered = _p.interleave_tv_movie(_rows())
+    first_24 = ordered[:24]
+    kinds = [r["type"] for r in first_24]
+    assert kinds.count("tv") == 12, f"tv took {kinds.count('tv')}/24 of the primary budget"
+    assert kinds.count("movie") == 12, f"movie took {kinds.count('movie')}/24"
+    # And every row survives the reorder - nothing is dropped.
+    assert len(ordered) == 68
+
+
+def test_interleave_handles_uneven_counts():
+    import probe as _p
+    rows = [{"tmdbId": 1, "type": "tv"}, {"tmdbId": 2, "type": "movie"}, {"tmdbId": 3, "type": "movie"}]
+    out = _p.interleave_tv_movie(rows)
+    assert [r["tmdbId"] for r in out] == [1, 2, 3]
+    out2 = _p.interleave_tv_movie([{"tmdbId": 9, "type": "movie"}])
+    assert [r["tmdbId"] for r in out2] == [9]
+
+
+def test_uncovered_titles_are_prioritised_over_covered():
+    """B: spending primary budget re-resolving an already-covered title adds nothing to
+    `covered`; it only chased a second source. Uncovered must come first.
+    """
+    import probe as _p
+    rows = _rows()
+    # Cover every TV title and two movies.
+    covered = {("tv", i) for i in range(1, 25)} | {("movie", 101), ("movie", 102)}
+    ordered = _p.prioritise_rows(rows, covered)
+    first_24 = ordered[:24]
+    # All 24 primary slots must go to uncovered titles (the 42 uncovered movies).
+    assert all(r["tmdbId"] >= 100 for r in first_24), "a covered title consumed primary budget"
+    # Covered titles are still present, just later.
+    assert len(ordered) == 68
+
+
+def test_uncovered_ordering_still_interleaves():
+    import probe as _p
+    rows = [{"tmdbId": 1, "type": "tv"}, {"tmdbId": 101, "type": "movie"},
+            {"tmdbId": 2, "type": "tv"}, {"tmdbId": 102, "type": "movie"}]
+    ordered = _p.prioritise_rows(rows, set())
+    assert [r["type"] for r in ordered] == ["tv", "movie", "tv", "movie"]
+
+
+def test_run_warm_actually_applies_the_prioritised_order(monkeypatch):
+    """The wiring test. Unit-testing prioritise_rows alone proves nothing if run_warm still
+    sorts TV-first - the functions would pass while the bug lived on. This asserts the CALLER
+    resolves uncovered titles first, by recording the order resolve was asked for.
+    """
+    import probe as _p
+
+    order: list = []
+
+    class Bk:
+        id = "cinesrc"
+        portable = True
+        def resolve(self, req, sess):
+            order.append((req.media_type, req.tmdb_id))
+            return []          # resolve nothing: we only care which titles were attempted
+
+    # Realistic home-row shape: 24 series against 44 movies. Input deliberately TV-first, as the
+    # old sort produced. With only 4 movies a 12/12 split is arithmetically impossible, so the
+    # distribution has to match reality for this assertion to mean anything.
+    items = [{"tmdbId": i, "type": "tv"} for i in range(1, 25)] + \
+            [{"tmdbId": 100 + i, "type": "movie"} for i in range(1, 45)]
+    monkeypatch.setattr(_p, "BACKEND_TIMEOUT_S", None)
+    _p.run_warm(items, Bk(), already=set(), impls=[Bk()],
+                browser_budget=24, second_source_budget=0,
+                skip_primary=set(), deadline=None)
+
+    first_24 = order[:24]
+    tv = sum(1 for t in first_24 if t[0] == "tv")
+    mv = sum(1 for t in first_24 if t[0] == "movie")
+    assert tv == 12 and mv == 12, f"run_warm did not interleave: tv={tv} movie={mv} in first 24"
+
+
+def test_covered_title_gets_no_primary_resolve_but_is_still_reachable(monkeypatch):
+    """The run_warm level assertion: a covered title must not spend primary budget."""
+    import probe as _p
+
+    calls = []
+
+    class Bk:
+        id = "cinesrc"
+        portable = True
+        def resolve(self, req, sess):
+            calls.append(req.tmdb_id)
+            return [StreamUrl(req.tmdb_id, req.media_type, "cinesrc", f"https://x/{req.tmdb_id}.m3u8")]
+
+    monkeypatch.setattr(_p, "BACKEND_TIMEOUT_S", None)
+    items = [{"tmdbId": 111, "type": "movie"}, {"tmdbId": 222, "type": "movie"}]
+    # 111 is already covered -> no primary budget; 222 is not.
+    got = _p.run_warm(items, Bk(), already=set(), impls=[Bk()],
+                      browser_budget=24, second_source_budget=0,
+                      skip_primary={("movie", 111)}, deadline=None)
+    assert 222 in calls, "uncovered title was not resolved"
+    assert 111 not in calls, "covered title wrongly consumed primary budget"
+
+
 # ------------------------------------------------------------ live smoke
 
 @pytest.mark.skipif(os.environ.get("IVRIIR_LIVE") != "1", reason="set IVRIIR_LIVE=1 to run")
