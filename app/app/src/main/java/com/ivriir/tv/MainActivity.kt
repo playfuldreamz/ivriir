@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,6 +26,7 @@ import coil.compose.AsyncImage
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.text.BasicTextField
@@ -518,6 +520,8 @@ private fun HomeScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     val firstCard = remember { FocusRequester() }
+    // Owned here so a row can scroll itself fully into view when it takes focus.
+    val listState = rememberLazyListState()
 
     // Menu key on a Continue Watching card forgets that entry (finished/abandoned). Reloading
     // from disk keeps the row honest without a second source of truth.
@@ -562,49 +566,102 @@ private fun HomeScreen(
             Spacer(Modifier.weight(1f))
             TvButton("Search") { onSearch() }
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(10.dp))
         error?.let {
             Text("Engine: $it", color = Color(0xFFFF8A80), fontSize = 15.sp, modifier = Modifier.padding(horizontal = 48.dp))
             Spacer(Modifier.height(8.dp))
         }
 
-        if (resume.isNotEmpty()) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 48.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("Continue watching", color = Color(0xFFB9B9CC), fontSize = 19.sp)
-                Spacer(Modifier.width(16.dp))
-                Text("MENU = remove", color = Color(0xFF6F6F85), fontSize = 13.sp)
-            }
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                contentPadding = PaddingValues(horizontal = 48.dp),
-            ) {
-                itemsIndexed(resume) { index, entry ->
-                    ResumeCard(
-                        entry = entry,
-                        focusRequester = if (index == 0) firstCard else null,
-                        onClick = { onResume(entry) },
-                        onRemove = { forget(entry) },
-                    )
+        // ONE scrolling list for the whole page.
+        //
+        // WHY: this used to be a fixed header + a non-scrolling Column holding Continue watching,
+        // with only the catalogue rows inside a LazyColumn. Measured on the TV (960x540 dp at
+        // density 2): header 92 + Continue watching 242 + one catalogue row 362 = 714 dp against
+        // 540 dp of screen, so 174 dp of every poster card was cut off and its title was never
+        // fully visible. Making the page a single LazyColumn lets everything scroll, which is what
+        // a TV grid needs: nothing may be permanently pinned if the content does not fit.
+        LazyColumn(
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+            // Bottom padding must leave room for a WHOLE row beneath the last one.
+            //
+            // Without it the list runs out of scrollable content at the final row, so
+            // animateScrollToItem is clamped there and that row's label stays tucked under the
+            // fixed header - measured: "Popular series" clipped while every earlier row was fine.
+            // 300 dp is about one poster card, which is exactly the room the last row needs to
+            // scroll clear of the header.
+            contentPadding = PaddingValues(bottom = 300.dp),
+            state = listState,
+        ) {
+            if (resume.isNotEmpty()) {
+                item(key = "resume-label") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 48.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Continue watching", color = Color(0xFFB9B9CC), fontSize = 19.sp)
+                        Spacer(Modifier.width(16.dp))
+                        Text("MENU = remove", color = Color(0xFF6F6F85), fontSize = 13.sp)
+                    }
+                }
+                item(key = "resume-row") {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        contentPadding = PaddingValues(horizontal = 48.dp),
+                    ) {
+                        itemsIndexed(resume) { index, entry ->
+                            ResumeCard(
+                                entry = entry,
+                                focusRequester = if (index == 0) firstCard else null,
+                                onClick = { onResume(entry) },
+                                onRemove = { forget(entry) },
+                            )
+                        }
+                    }
                 }
             }
-            Spacer(Modifier.height(18.dp))
-        }
 
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(22.dp)) {
             itemsIndexed(rows) { rowIndex, row ->
-                Column {
+                // Scroll the whole row into view when focus enters it.
+                //
+                // WHY: a LazyColumn only keeps the FOCUSED ITEM visible, and the focused item here
+                // is a card inside a LazyRow - so a row could hold focus while its poster bottom and
+                // its own label sat off-screen (measured: the "Popular series" label clipped and
+                // Breaking Bad's title cut off at the bottom edge). animateScrollToItem is used
+                // rather than bring-into-view because it addresses the ROW (label included) by
+                // index, which is exactly the unit that must fit.
+                var rowFocused by remember { mutableStateOf(false) }
+                LaunchedEffect(rowFocused) {
+                    if (rowFocused) {
+                        // -1 accounts for the optional Continue-watching entries above the rows, so
+                        // the index matches what the LazyColumn actually holds.
+                        val offset = if (resume.isNotEmpty()) 2 else 0
+                        // scrollOffset must leave room for the fixed header (title + Search), or
+                        // aligning to the top tucks the row's own label underneath it. Measured:
+                        // "Popular series" was clipped at the top with offset 0. 96 px is the
+                        // header block plus a small breathing gap.
+                        runCatching { listState.animateScrollToItem(rowIndex + offset, scrollOffset = -96) }
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { rowFocused = it.hasFocus },
+                ) {
                     Text(
                         row.title,
                         color = Color(0xFFB9B9CC),
                         fontSize = 19.sp,
-                        modifier = Modifier.padding(horizontal = 48.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 48.dp, vertical = 4.dp),
                     )
                     LazyRow(
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        contentPadding = PaddingValues(horizontal = 48.dp),
+                        // Vertical inset so a focused card's scale-up does not paint over the row
+                        // label. tv-material3 scales a focused Card by 1.1, so the card grows ~5%
+                        // beyond its layout bounds on every side: on a ~341 dp card that is ~17 dp.
+                        // Measured before this: "Popular series" was fully on screen (uiautomator
+                        // y=278..322) yet looked clipped, because the focused poster was drawn on
+                        // top of it. This padding gives the scale somewhere to go.
+                        contentPadding = PaddingValues(horizontal = 48.dp, vertical = 20.dp),
                     ) {
                         itemsIndexed(row.items) { itemIndex, item ->
                             PosterCard(
@@ -655,7 +712,10 @@ private fun ResumeCard(
                     model = entry.backdrop ?: entry.poster,
                     contentDescription = entry.title,
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxWidth().height(146.dp),
+                    // 16:9 backdrop at the fixed card width, instead of a hard-coded 146 dp that
+                    // made the Continue watching block 242 dp tall and ate half the screen before
+                    // the first catalogue row.
+                    modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
                 )
                 // Progress bar pinned to the bottom of the artwork.
                 Box(
@@ -710,11 +770,19 @@ private fun PosterCard(
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
     ) {
         Column {
+            // Poster artwork at a true 2:3 ratio (190 x 285) rather than a fixed 270 dp height.
+            //
+            // The old 270 dp image + 2-line title + padding came to ~326 dp per card. With the
+            // header and Continue watching above it that overflowed the 540 dp screen by 174 dp,
+            // so the bottom of every card - including its title - was permanently cut off.
+            // aspectRatio keeps the poster correct at any card width instead of hard-coding one.
             AsyncImage(
                 model = item.poster,
                 contentDescription = item.title,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxWidth().height(270.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(2f / 3f),
             )
             Text(
                 item.title,
