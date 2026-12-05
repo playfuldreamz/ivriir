@@ -442,6 +442,93 @@ def test_vidlink_rejects_non_media_capture(monkeypatch):
     assert VidlinkBackend().resolve(ResolveRequest(603), FakeSession({})) == []
 
 
+# ------------------------------------------------------- health scoring + warm backup
+
+def _health(monkeypatch, impl, resolve_returns):
+    """Run run_backends() for one fake backend and return its BackendResult."""
+    import probe as _p
+
+    class Fake:
+        id = impl.id
+        portable = getattr(impl, "portable", True)
+        def resolve(self, req, session):
+            return resolve_returns(req, session)
+
+    monkeypatch.setattr(_p, "BACKEND_IMPLS", [Fake()])
+    monkeypatch.setattr(_p, "_session", lambda parent: object())
+    out, _streams = _p.run_backends([], _p.BACKEND_CANARIES)
+    return out[0]
+
+
+def test_backend_resolving_nothing_is_not_healthy(monkeypatch):
+    """The bug: resolve() returns [] without raising, so `errors == 0` marked it GREEN.
+
+    A backend that reaches the site and finds no playable stream must not report healthy,
+    or a dead resolver keeps a fresh last_success_at and looks identical to a working one.
+    """
+    r = _health(monkeypatch, VidriftBackend(), lambda req, sess: [])
+    assert r.ok is False, "empty resolve must not be reported as healthy"
+    assert "DEGRADED" in r.detail
+    assert r.status is None
+
+
+def test_backend_resolving_a_stream_is_healthy(monkeypatch):
+    def one(req, sess):
+        return [StreamUrl(req.tmdb_id, req.media_type, "vidrift", "https://x/y.m3u8")]
+    r = _health(monkeypatch, VidriftBackend(), one)
+    assert r.ok is True
+    assert "DEGRADED" not in r.detail
+
+
+def test_backend_that_raises_is_not_healthy(monkeypatch):
+    def boom(req, sess):
+        raise RuntimeError("network down")
+    r = _health(monkeypatch, VidriftBackend(), boom)
+    assert r.ok is False
+    assert "errors" in r.detail
+
+
+def test_second_source_considers_fast_portable_backends(monkeypatch):
+    """The bug: the backup pass iterated only BrowserBackends, so a fast-HTTP backend
+    (vidrift) could never be a second source and non-portable ones were the only others left.
+    """
+    import probe as _p
+
+    calls = []
+
+    class Fast:                      # e.g. vidrift: plain HTTP, portable
+        id = "fast"
+        portable = True
+        def resolve(self, req, sess):
+            calls.append("fast")
+            return [StreamUrl(req.tmdb_id, req.media_type, "fast", "https://f/x.m3u8")]
+
+    class Browser:                   # e.g. cinesrc: answers first
+        id = "browser"
+        portable = True
+        def resolve(self, req, sess):
+            calls.append("browser")
+            return [StreamUrl(req.tmdb_id, req.media_type, "browser", "https://b/x.m3u8")]
+
+    class NonPortable:               # e.g. vixsrc: must never be a cached backup
+        id = "np"
+        portable = False
+        def resolve(self, req, sess):
+            calls.append("np")
+            return [StreamUrl(req.tmdb_id, req.media_type, "np", "https://n/x.m3u8")]
+
+    monkeypatch.setattr(_p, "BACKEND_IMPLS", [Browser(), Fast(), NonPortable()])
+    monkeypatch.setattr(_p, "_p_session_hack", None, raising=False)
+
+    items = [{"tmdbId": 603, "type": "movie"}]
+    got = _p.run_warm(items, Browser(), already=set(), browser_budget=0,
+                      second_source_budget=5, deadline=None)
+    backends = [s.backend for s in got]
+    assert "browser" in backends
+    assert "fast" in backends, "a fast portable backend must be usable as a second source"
+    assert "np" not in backends, "non-portable backends must never be cached as a backup"
+
+
 # ------------------------------------------------------------ live smoke
 
 @pytest.mark.skipif(os.environ.get("IVRIIR_LIVE") != "1", reason="set IVRIIR_LIVE=1 to run")

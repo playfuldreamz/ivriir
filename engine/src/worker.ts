@@ -560,6 +560,20 @@ export default {
         backends_accepted: validBackends.length,
         backends_passed: validBackends.filter((r) => r.ok === true).length,
         capabilities_accepted: validCaps.length,
+        // Streams were being ingested invisibly: the response reported provider/backend counts
+        // only, so a run that resolved nothing for home rows looked identical to one that did.
+        // Report all three numbers the runner needs to tell those apart:
+        //   streams_accepted      - rows written to stream_cache
+        //   streams_portable      - of those, ones a client can actually play (portable = 1)
+        //   streams_mark_resolved - requests this run was able to answer
+        streams_accepted: validStreams.length,
+        streams_portable: validStreams.filter(
+          (s) =>
+            s.portable !== false &&
+            String(s.backend ?? '') !== 'vixsrc' &&
+            String(s.backend ?? '') !== 'vidfast',
+        ).length,
+        streams_mark_resolved: servableStreams.length,
       })
     }
 

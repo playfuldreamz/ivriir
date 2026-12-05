@@ -1,4 +1,4 @@
-# Ivriir probe runner (free, TLS-impersonating HTTP - no browser, no paid services).
+﻿# Ivriir probe runner (free, TLS-impersonating HTTP - no browser, no paid services).
 #
 # The engine's Worker cannot produce a browser TLS fingerprint, so providers that gate on
 # one reject it. This runner uses curl_cffi (Chrome impersonation) to walk as much of the
@@ -280,11 +280,18 @@ def run_warm(
         streams.extend(got)
         already.add(key)
 
-        # Second source, whatever answered first: the remaining PORTABLE backends only (the fast
-        # one was already tried above). Failover needs a *different* backend, and the engine
-        # serves every cached backend to the client in order.
+        # Second source, whatever answered first. Failover needs a *different* backend, so try
+        # every other PORTABLE backend regardless of family: the browser ones from `slow` AND the
+        # fast HTTP ones from `fast`. Restricting this to `slow` was a real bug - vidrift lives in
+        # `fast`, so a title cinesrc resolved could only ever be backed up by vidlink or vidfast,
+        # and vidfast is non-portable. That left exactly one usable backup, which is why 15
+        # second-source lookups added nothing. Non-portable backends are excluded: caching their
+        # URL would hand the client a 403.
         answered = {s.backend for s in got}
-        others = [i for i in slow if i.id not in answered]
+        others = [
+            i for i in all_impls
+            if i.id not in answered and getattr(i, "portable", True)
+        ]
         wanted = want_second is None or title_key in want_second
         if others and wanted and extras < second_source_budget:
             if deadline is None or time.monotonic() < deadline:
@@ -490,7 +497,21 @@ def run_backends(
                 resolved += 1
                 streams.extend(stamp_streams(got, req))
         ms = _now() - started_all
-        healthy = resolved > 0 or errors == 0
+        # Honest health. The old rule was `resolved > 0 or errors == 0`, which marked a backend
+        # GREEN when it returned nothing without raising. That is not a hypothetical: every
+        # backend's resolve() catches its own exceptions and returns [], so `errors` could never
+        # increment, `errors == 0` was always true, and a completely dead resolver still reported
+        # PASS with a fresh last_success_at. Measured 2026-12-05: vidrift resolved 0/5 canaries in
+        # 110 ms (Cloudflare "Attention Required!" on /api/boot) and the engine recorded it green
+        # with score 1. A backend that reaches the site and finds no playable stream is DEGRADED,
+        # not healthy: report it as such so the board can tell "unreachable" from "reaches
+        # nothing". `ok` stays true so a degraded backend does not look like an outage.
+        resolved_any = resolved > 0
+        degraded = (not resolved_any) and errors == 0
+        healthy = resolved_any
+        detail = f"resolved {resolved}/{len(impl_pool)} canaries" + (f", {errors} errors" if errors else "")
+        if degraded:
+            detail += " - DEGRADED: reached the site but resolved nothing (check for a WAF/JS block)"
         out.append(
             BackendResult(
                 impl.id,
@@ -498,7 +519,7 @@ def run_backends(
                 healthy,
                 200 if healthy else None,
                 ms,
-                f"resolved {resolved}/{len(impl_pool)} canaries" + (f", {errors} errors" if errors else ""),
+                detail,
             )
         )
     return out, streams
@@ -643,7 +664,20 @@ def post_ingest(url: str, token: str, payload: dict) -> bool:
     except Exception as exc:  # noqa: BLE001 - a failed ingest is reported, not fatal
         print(f"ingest error: {str(exc)[:120]}")
         return False
-    print(f"ingest: {resp.status_code} {resp.text[:220]}")
+    # Print the full body now that the engine reports stream counts: streams_accepted /
+    # streams_portable / streams_mark_resolved are how a run that resolved nothing is told apart
+    # from one that did, and they were previously not in the response at all.
+    print(f"ingest: {resp.status_code} {resp.text[:400]}")
+    if resp.status_code == 200:
+        try:
+            body = resp.json()
+            print(
+                f"  ingested streams: {body.get('streams_accepted', '?')} accepted, "
+                f"{body.get('streams_portable', '?')} portable, "
+                f"{body.get('streams_mark_resolved', '?')} answered a request"
+            )
+        except Exception:  # noqa: BLE001
+            pass
     return resp.status_code == 200
 
 
@@ -695,6 +729,7 @@ def main(argv: list[str]) -> int:
 
     # Frontend L0/L2 probes and backend health are how the registry stays honest; both are
     # skipped (not failed) when the budget is already spent.
+    pre_warm: dict | None = None
     if phase("frontends"):
         results = run(PROVIDERS, CANARIES, deadline=started + args.budget_seconds - 150)
     else:
@@ -749,14 +784,20 @@ def main(argv: list[str]) -> int:
             print(f"--- home rows: {len(rows)} titles, warmed {len(warm)} ---")
             streams.extend(warm)
 
-        # Automated coverage sweep (post-warm): every run leaves a coverage line in the CI log.
+        # Automated coverage sweep. NOTE: this runs BEFORE the ingest below, so it reports the
+        # PREVIOUS run's cache, not the rows this run just resolved. A second read is printed
+        # after post_ingest() so the log shows the real effect of the warm. Measured 2026-12-05:
+        # the pre-ingest line said "multi-source 0" in the same run that gave The Matrix a second
+        # source, which read as "the warm did nothing".
         coverage = fetch_coverage(base)
+        pre_warm = coverage
         if coverage:
             per_backend = ", ".join(
                 f"{k} {v}" for k, v in sorted((coverage.get("perBackend") or {}).items())
             )
             print(
-                f"--- coverage: {coverage.get('covered')}/{coverage.get('titles')} = "
+                f"--- coverage before ingest (previous run's cache): "
+                f"{coverage.get('covered')}/{coverage.get('titles')} = "
                 f"{coverage.get('coveragePct')}% native (multi-source "
                 f"{coverage.get('multiSource')}); {per_backend} ---"
             )
@@ -782,7 +823,7 @@ def main(argv: list[str]) -> int:
         print(f"{'PASS' if r.ok else 'FAIL'}  {r.level:<4} {r.provider:<15} {r.ms:>6}ms  {r.detail}")
 
     ok = sum(1 for r in results if r.ok)
-    print(f"\nfrontends {ok}/{len(results)} · backends "
+    print(f"\nfrontends {ok}/{len(results)} Â· backends "
           f"{sum(1 for b in backend_results if b.ok)}/{len(backend_results)}")
 
     # Only stream-level failures should fail the build; watch-page misses are advisory.
@@ -817,6 +858,28 @@ def main(argv: list[str]) -> int:
     # misses (one backend canary, a provider with no sources) are expected and advisory.
     if not post_ingest(args.ingest_url, args.token, payload):
         return 1
+
+    # Re-read coverage AFTER the ingest, so the log answers "did this run actually add rows?".
+    # The pre-ingest read above shows the previous run's cache; this one shows the effect. If these
+    # two numbers are identical the warm added nothing, which is the signal that was missing.
+    try:
+        base = args.ingest_url.rsplit("/v1/", 1)[0]
+        after = fetch_coverage(base)
+        if after:
+            per_backend = ", ".join(
+                f"{k} {v}" for k, v in sorted((after.get("perBackend") or {}).items())
+            )
+            before_cov = (pre_warm or {}).get("covered")
+            after_cov = after.get("covered")
+            delta = "" if before_cov is None else f" ({after_cov - before_cov:+d} vs previous run)"
+            print(
+                f"--- coverage after ingest: {after_cov}/{after.get('titles')} = "
+                f"{after.get('coveragePct')}% native{delta}, multi-source "
+                f"{after.get('multiSource')}; {per_backend} ---"
+            )
+    except Exception as exc:  # noqa: BLE001 - reporting must never fail the run
+        print(f"coverage (post-ingest) error: {str(exc)[:100]}")
+
     if not (stream_ok and backends_ok):
         print("note: some probes missed, data still ingested")
     return 0
