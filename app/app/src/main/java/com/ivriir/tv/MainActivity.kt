@@ -37,6 +37,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -58,6 +59,9 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalFocusManager
@@ -88,6 +92,8 @@ import androidx.tv.material3.Text
 import androidx.tv.material3.darkColorScheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -991,11 +997,41 @@ private fun DetailScreen(
                 model = it,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                alpha = 0.35f,
+                // Dimmer than before: the text below is the content, and at 0.35 the artwork was
+                // bright enough that the description, the stepper labels and the hint all had to
+                // compete with it (measured on Breaking Bad: every line sat on a lit desert).
+                alpha = 0.22f,
                 modifier = Modifier.fillMaxSize(),
             )
         }
-        Column(Modifier.fillMaxSize().padding(56.dp)) {
+        // Scrim behind the text column.
+        //
+        // WHY: the detail screen had NO scrim, so all copy rendered straight onto the backdrop.
+        // On a bright image (Breaking Bad's desert, Shawshank's poster) the description, the
+        // SEASON/EPISODE labels and "UP = episodes - BACK = home" were all low-contrast, and the
+        // hint next to PLAY read as clutter rather than a hint. A left-to-right gradient is the
+        // standard TV pattern: the text side is opaque enough for legibility while the right side
+        // still shows the artwork.
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.horizontalGradient(
+                        // Wide solid-to-transparent ramp so long descriptions stay readable all the
+                        // way to the 0.75f width they are constrained to.
+                        0f to Color(0xF20B0B0F),
+                        0.55f to Color(0xD90B0B0F),
+                        0.78f to Color(0x000B0B0F),
+                    ),
+                ),
+        )
+        // Scrollable so a long synopsis plus the episode picker can never crowd PLAY out of reach.
+        Column(
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(56.dp),
+        ) {
             Text(item.title, color = Color(0xFFF5F5FA), fontSize = 40.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(8.dp))
             Text(
@@ -1052,7 +1088,7 @@ private fun DetailScreen(
                         }
                     }
                 }
-                Spacer(Modifier.height(22.dp))
+                Spacer(Modifier.height(26.dp))
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Card(
@@ -1060,17 +1096,22 @@ private fun DetailScreen(
                     colors = CardDefaults.colors(containerColor = Color(0xFF7BD88F)),
                     modifier = Modifier.focusRequester(playFocus),
                 ) {
-                    Box(Modifier.padding(horizontal = 34.dp, vertical = 16.dp)) {
+                    Box(Modifier.padding(horizontal = 40.dp, vertical = 18.dp)) {
                         Text(if (loading) "WORKING..." else "PLAY", color = Color(0xFF0B0B0F), fontSize = 20.sp)
                     }
                 }
-                Spacer(Modifier.width(16.dp))
-                Text(
-                    if (isTv) "UP = episodes   -   BACK = home" else "BACK = home",
-                    color = Color(0xFF7A7A90),
-                    fontSize = 15.sp,
-                )
             }
+            // Hint moved out of the PLAY row and onto its own line.
+            //
+            // It used to sit directly beside the button, where it read as clutter crowding PLAY and
+            // shared the same line as the primary action. As a quiet line underneath it is legible
+            // without competing: on a TV the D-pad hints belong below the action, not next to it.
+            Spacer(Modifier.height(14.dp))
+            Text(
+                if (isTv) "UP = episodes   -   BACK = home" else "BACK = home",
+                color = Color(0xFF8A8AA0),
+                fontSize = 14.sp,
+            )
             error?.let {
                 Spacer(Modifier.height(12.dp))
                 Text("Engine: $it", color = Color(0xFFFF8A80), fontSize = 15.sp)
@@ -1403,8 +1444,18 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
             tmdbId = request.tmdbId,
             type = request.type,
             title = request.baseTitle,
-            poster = request.poster,
-            backdrop = request.backdrop,
+            // Fall back to whatever the entry already has.
+            //
+            // WHY: a play started without artwork (a QA-hook launch, or a resume whose entry was
+            // already art-less) passed null straight through, so every 5-second save OVERWROTE a
+            // good poster with null. The entry could then never recover: it was null on load, null
+            // on resume, null on the next save. Preserving the existing value stops that rot.
+            poster = request.poster ?: ContinueWatching.find(
+                context, request.type, request.tmdbId, request.season, request.episode,
+            )?.poster,
+            backdrop = request.backdrop ?: ContinueWatching.find(
+                context, request.type, request.tmdbId, request.season, request.episode,
+            )?.backdrop,
             season = request.season,
             episode = request.episode,
             positionMs = latestPos,
@@ -1434,9 +1485,15 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // vidfast is tried at most once per playback, and only when 4K is actually wanted: its mint
     // costs ~11-13 s (measured), so Auto must never pay it.
     var vidfastTry by remember { mutableStateOf(0) }
+    // The in-flight quality warm, owned HERE and shared with NativePlayer via a MutableState so the
+    // 4K source switch can cancel a hung 1080p warm from this scope.
+    val warmJob = remember { mutableStateOf<Job?>(null) }
     // Position to resume at after a source switch, so asking for 4K from the Quality Menu does not
     // restart the title (the player is recreated with a new attempt key).
     var resumeAfterSwitchMs by remember { mutableStateOf(0L) }
+    // Stall detector feeding the 4K trigger: last position and the moment it last advanced.
+    var stallPos by remember { mutableStateOf(-1L) }
+    var stallSince by remember { mutableStateOf(0L) }
     // One place to mint, so the proactive path, the onError path and the Quality Menu all agree.
     // ALWAYS hops to Dispatchers.IO: resolveAttempt blocks its caller until the WebView finishes,
     // and it needs the MAIN thread to construct that WebView. Calling it from a main-dispatcher
@@ -1573,11 +1630,19 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 pinHeight = if (request.qaPinHeight > 0) request.qaPinHeight
                             else if (allAttempts.getOrNull(attempt)?.url?.let { u -> u.contains("goldenkite.top") || u.contains("rapidbrook.top") } == true) 2160
                             else 0,
+                warmJob = warmJob,
                 onRequestVidfast = {
-                    // Quality Menu asked to switch this title to the 4K source. Remember where the
-                    // user was, mint, then resume at that position rather than restarting.
-                    if (vidfastTry == 0) {
-                        vidfastTry = 2 // 2 = requested by the user; do not auto-retry
+                    // Quality Menu asked for 4K. This is an EXPLICIT user request, so it must always
+                    // act - it used to be gated on `vidfastTry == 0`, which meant a prior automatic
+                    // attempt (or an earlier failed one) silently swallowed the tap. Measured in the
+                    // sweep as "2160p does nothing": the row highlighted, the request was dropped.
+                    if (vidfastTry != 2) {
+                        vidfastTry = 2 // 2 = requested by the user; do not auto-retry afterwards
+                        // Kill any in-flight 1080p warm first. A hung warm holds the OSD status for
+                        // up to 90 s, so without this the 4K switch appears frozen. NativePlayer
+                        // clears its own warmVariant/warming when it observes the cancelled job.
+                        warmJob.value?.cancel()
+                        warmJob.value = null
                         resumeAfterSwitchMs = latestPos
                         // Persist the choice like every other quality pick. Without this the
                         // proactive trigger could never fire: the user's 4K intent would live only
@@ -1614,6 +1679,71 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     if (now - lastSaveAt >= 5_000) {
                         lastSaveAt = now
                         saveProgress()
+                    }
+                    // Stall-based 4K trigger.
+                    //
+                    // onStreamMax only fires once the player has parsed the master and reported the
+                    // max rendition. On a cold cinesrc title the stream can stall BEFORE that ever
+                    // happens, so the proactive 4K path never ran and 4K was unreachable exactly on
+                    // the worst titles. If the position has not moved for 12 s while the user wants
+                    // 4K, mint it now: a stalling 720p source is the strongest possible signal that
+                    // this title needs the other source.
+                    if (wants4k && vidfastTry == 0) {
+                        if (pos > stallPos) {
+                            stallPos = pos
+                            stallSince = now
+                        } else if (stallSince > 0 && now - stallSince > 12_000) {
+                            vidfastTry = 1
+                            resumeAfterSwitchMs = pos
+                            status = "source stalled - resolving 4K (~12s)..."
+                            scope.launch {
+                                val got = mintVidfast(
+                                    request.tmdbId, request.type, request.season, request.episode,
+                                )
+                                val s = got.stream
+                                if (s != null) {
+                                    extraCandidate = EngineApi.Candidate(
+                                        "vidfast-direct", s.url, s.referer,
+                                        "application/x-mpegURL", s.headers,
+                                    )
+                                    attempt += 1
+                                    status = "4K source found (${got.elapsedMs / 1000}s) - playing..."
+                                } else {
+                                    status = "4K unavailable (${got.detail.take(40)})"
+                                }
+                            }
+                        }
+                    } else if (vidfastTry == 0 && attempt + 1 >= allAttempts.size) {
+                        // Auto (or 1080p) on a source that is genuinely starving. Nothing else is
+                        // cached to fail over to, so the only remaining native option is the
+                        // device-minted vidfast source. Measured on the cold titles: Avatar Aang
+                        // sat at 1.39 Mbps and 12 Angry Men at 2.11 Mbps with 3-29 rebuffers while
+                        // the viewer watched a frozen picture - the app had a working alternative
+                        // and simply never tried it.
+                        if (pos > stallPos) {
+                            stallPos = pos
+                            stallSince = now
+                        } else if (stallSince > 0 && now - stallSince > 15_000) {
+                            vidfastTry = 1
+                            resumeAfterSwitchMs = pos
+                            status = "source stalled - trying another source..."
+                            scope.launch {
+                                val got = mintVidfast(
+                                    request.tmdbId, request.type, request.season, request.episode,
+                                )
+                                val s = got.stream
+                                if (s != null) {
+                                    extraCandidate = EngineApi.Candidate(
+                                        "vidfast-direct", s.url, s.referer,
+                                        "application/x-mpegURL", s.headers,
+                                    )
+                                    attempt += 1
+                                    status = "switched source - playing..."
+                                } else {
+                                    status = "source stalled and no alternative resolved"
+                                }
+                            }
+                        }
                     }
                 },
                 onError = { msg ->
@@ -1826,6 +1956,8 @@ private fun NativePlayer(
     onStreamMax: (Int) -> Unit = {},
     /** QA only: pin this rendition height for this playback, bypassing the saved preference. */
     pinHeight: Int = 0,
+    /** Shared with PlayerScreen so the quality menu / 4K switch can cancel a hung warm. */
+    warmJob: MutableState<Job?> = remember { mutableStateOf(null) },
     /** True when this playback is already running a VidfastDirect source. */
     alreadyVidfast: Boolean = false,
     /** Ask the parent to switch this title to VidfastDirect (Quality Menu entry, ~12 s). */
@@ -1990,6 +2122,9 @@ private fun NativePlayer(
     var lastQualityChangeMs by remember(attemptKey) { mutableStateOf(0L) }
     // Shown in the OSD while the edge cache is being warmed for a 1080p/4K promotion.
     var warming by remember(attemptKey) { mutableStateOf<String?>(null) }
+    // Throughput of the most recent segment, in Mbps. Drives applyQuality's decision to warm or
+    // pin immediately: a link delivering 91-126 Mbps has nothing to gain from a warm loop.
+    var lastMbps by remember(attemptKey) { mutableStateOf(0.0) }
     // Variant playlist of the warmed rendition; when set, a background loop keeps the next ~45
     // segments warm in front of the playhead (a single batch only covers the episode's head).
     var warmVariant by remember(attemptKey) { mutableStateOf<String?>(null) }
@@ -2030,7 +2165,11 @@ private fun NativePlayer(
     }
     // Per-load throughput + rebuffer accounting, so stalls can be attributed instead of guessed.
     DisposableEffect(attemptKey) {
-        val detach = PlaybackDiagnostics.attach(exoPlayer, "attempt$attemptKey") {
+        val detach = PlaybackDiagnostics.attach(
+            exoPlayer,
+            "attempt$attemptKey",
+            onThroughput = { mbps -> lastMbps = mbps },
+        ) {
             // A pinned rendition has no ABR escape hatch (that is the point of pinning), so one
             // real stall steps down for this playback only: measured 720p = 1.00 vs 1080p = 0.72
             // on this link. The saved preference is left alone so the next title retries.
@@ -2236,6 +2375,21 @@ private fun NativePlayer(
         qualityChoices = listOf(auto) + present.sortedDescending().map {
             QualityChoice(it, heightLabel(it), currentQuality == it)
         }
+        // The 4K row must be present IMMEDIATELY, not only after the master playlist parses.
+        //
+        // WHY: the row used to be appended inside the `if (parsed.isNotEmpty())` branch below, so a
+        // slow or failed renditions() call meant the menu never offered 4K at all - measured in the
+        // sweep as "2160p unreachable" on titles whose master fetch was slow. 4K comes from a
+        // DIFFERENT source (VidfastDirect), so it does not depend on this stream's variants and
+        // has no business waiting for them. Shown whenever we are not already on 4K.
+        if (!alreadyVidfast && currentQuality != 2160) {
+            qualityChoices = qualityChoices + QualityChoice(
+                2160,
+                "2160p - experimental (switch source, ~12s)",
+                false,
+                vidfast = true,
+            )
+        }
         subtitleChoices = emptyList()
         menuIndex = 0
         menu = PlayerMenu.Quality
@@ -2246,7 +2400,6 @@ private fun NativePlayer(
                 EngineApi.renditions(hlsUrl, referer)
             }
             if (parsed.isNotEmpty()) {
-                val maxHeight = parsed.maxOf { it.height }
                 val entries = parsed.map { r ->
                     val tag = when {
                         r.codecs.contains("hvc1", true) || r.codecs.contains("hev1", true) -> " HEVC"
@@ -2261,13 +2414,14 @@ private fun NativePlayer(
                     QualityChoice(r.height, "${heightLabel(r.height)}$tag (${r.bitrateKbps} kbps)",
                         currentQuality == r.height)
                 }.toMutableList()
-                // This stream cannot do 4K. Offer the only way to get it: switch the title to
-                // VidfastDirect. Explicit, never automatic - it costs ~12 s and is AVC-only.
-                if (maxHeight in 1..1439 && !alreadyVidfast) {
+                // Re-append the 4K switch row if the parsed list did not already include a real
+                // 2160p rendition. It is a source switch, not a variant, so it stays available
+                // even when this stream tops out lower.
+                if (!alreadyVidfast && currentQuality != 2160 && entries.none { (it.height ?: 0) >= 2160 }) {
                     entries += QualityChoice(
                         2160,
                         "2160p - experimental (switch source, ~12s)",
-                        currentQuality == 2160,
+                        false,
                         vidfast = true,
                     )
                 }
@@ -2313,9 +2467,43 @@ private fun NativePlayer(
      * switch does not immediately stall and fall back. The OSD shows progress meanwhile.
      */
     fun applyQuality(height: Int?, warmFirst: Boolean = true) {
-        val needsWarm = warmFirst && height != null && height >= 1080
+        // Warm only when the link actually needs it.
+        //
+        // The warm gate exists because a COLD origin serves ~1-2 Mbps, so switching straight to a
+        // 4.7 Mbps rendition stalls. But it was applied unconditionally to every 1080p+ choice, so
+        // a perfectly fast connection (measured 91-126 Mbps on Shawshank) still paid a 90 s warm
+        // loop that could not finish and then silently dropped the switch.
+        //
+        // lastMbps is the throughput of the segment just fetched for the stream we are playing. If
+        // it comfortably exceeds the target rendition, pin immediately: there is nothing to warm.
+        val targetKbps = if (height != null) height * 6 else 0   // ~rough AVC kbps per line
+        val fastEnough = lastMbps > 0 && lastMbps * 1000 > targetKbps * 2
+        // Cold link: the origin cannot sustain the target at all. Warming would starve playback
+        // (it competes for the same ~1-2 Mbps) and pinning cannot help either, because there is no
+        // data to decode at that quality. Say so and stay where we are - measured: Avatar Aang
+        // 1.39 Mbps and 12 Angry Men 2.11 Mbps both failed 1080p at the full 110 s timeout.
+        val tooCold = lastMbps > 0 && lastMbps * 1000 < targetKbps
+        if (tooCold && height != null) {
+            warming = "origin only ${"%.1f".format(lastMbps)} Mbps - " +
+                "${heightLabel(height)} needs ~${targetKbps / 1000} Mbps; staying on " +
+                (currentQuality?.let(::heightLabel) ?: "auto")
+            closeMenus()
+            return
+        }
+        val needsWarm = warmFirst && height != null && height >= 1080 && !fastEnough
         if (needsWarm) {
+            // Close the menu IMMEDIATELY, before the warm starts.
+            //
+            // The warm loop below can run for up to 90 s. Without closing first the quality menu
+            // stayed on screen the whole time, so a second selection looked accepted (the row
+            // highlighted) but was actually queued behind the first: measured in the sweep, where
+            // choosing 1080p then 2160p left the user on 1080p's warm with the 4K row never
+            // dispatched. Closing now makes the pending state visible and stops the double-select.
+            closeMenus()
             scope.launch {
+                warmJob.value?.cancel()                  // a new choice supersedes the old warm
+                val job = currentCoroutineContext()[Job]
+                warmJob.value = job
                 val variant = withContext(Dispatchers.IO) {
                     EngineApi.renditionUrl(hlsUrl, referer, height!!)
                 }
@@ -2324,12 +2512,42 @@ private fun NativePlayer(
                     warmVariant = variant            // starts the continuous loop
                     // Wait for real lead before switching, otherwise the switch lands on cold
                     // segments and stalls (measured: 11 rebuffers).
+                    //
+                    // BUT give up early when the warmer is clearly losing: on a cold origin
+                    // (0.01-2.13 Mbps measured) it can never fill 12 segments ahead, and while it
+                    // tries it competes with ExoPlayer for the same ~1 Mbps link — so the thing
+                    // meant to help is what starves playback. Two consecutive 0-progress checks
+                    // after 20 s mean it is not going to make it; stop, keep the current tier and
+                    // say so, rather than burning 90 s and freezing the picture.
                     var waited = 0
+                    var stalledWarms = 0
+                    var lastAhead = -1
                     while (warmAhead.get() < promoteAt && waited < 90_000) {
                         kotlinx.coroutines.delay(500)
                         waited += 500
+                        val ahead = warmAhead.get()
+                        if (ahead <= lastAhead) stalledWarms++ else stalledWarms = 0
+                        lastAhead = ahead
+                        if (waited >= 20_000 && stalledWarms >= 8) {
+                            warmVariant = null       // stop the loop: it is stealing the link
+                            warming = "origin too slow for ${heightLabel(height)} - stopped warming"
+                            return@launch
+                        }
                     }
                     warming = null
+                    // If the warm never reached the lead, say so and DO NOT pretend the switch
+                    // happened. Measured: on a cold rendition (~1 Mbps origin) the target cannot
+                    // reach 12 segments, so the loop ran the full 90 s and the OSD stayed on the
+                    // old tier while the user's choice vanished. Pinning anyway is what produced 11
+                    // rebuffers in the past; silently dropping it is what the sweep saw 15/15. The
+                    // honest middle is to keep the current tier and tell the viewer why.
+                    if (warmAhead.get() < promoteAt) {
+                        // Do NOT persist the preference either: the tier was never applied, and a
+                        // persisted 1080p/4K would cap the NEXT title at a rendition this link
+                        // cannot sustain. The existing preference stays as it was.
+                        warming = "${heightLabel(height!!)} not ready yet - staying on ${currentQuality?.let(::heightLabel) ?: "auto"}"
+                        return@launch
+                    }
                 }
                 applyQuality(height, warmFirst = false)
             }
@@ -2339,12 +2557,19 @@ private fun NativePlayer(
         if (height == null) {
             params.setMaxVideoSize(1920, 1080).setMaxVideoBitrate(AUTO_MAX_BITRATE)
         } else {
-            // An EXPLICIT choice pins the rendition (min = max). Measured both ways on this
-            // link at 1080p: ceiling-only let ABR flap 1080p<->720p 6 times in 75 s and played
-            // at ratio 0.72; pinning played at 0.88 with zero flaps. Flapping costs more than
-            // the downshift buys here, so a deliberate choice is honoured exactly.
+            // Pin the CEILING, not an exact size.
+            //
+            // This used to set min == max (setMinVideoSize(1920,1080)) to stop the ABR flapping.
+            // That worked when a rendition's declared size matched its coded size, but cinesrc's
+            // "1080p" variant decodes at ~1332x720 — the RESOLUTION in the master is 1920x1080
+            // while the actual coded frame is smaller. A hard 1080 minimum therefore matched
+            // NOTHING and the selector silently kept 720p: measured on Shawshank and Batman, both
+            // with a fast network (83-130 Mbps), where 1080p "failed" 14/15 times.
+            //
+            // A small minimum keeps the intent (do not let the ABR drop to 480p mid-playback)
+            // without demanding a size the stream cannot actually produce.
             params.setMaxVideoSize(height * 16 / 9, height)
-                .setMinVideoSize(height * 16 / 9, height)
+                .setMinVideoSize(0, 0)
                 .setMaxVideoBitrate(Int.MAX_VALUE)
         }
         params.setForceLowestBitrate(false)

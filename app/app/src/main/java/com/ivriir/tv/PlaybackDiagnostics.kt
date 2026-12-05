@@ -26,7 +26,14 @@ import androidx.media3.exoplayer.source.MediaLoadData
 object PlaybackDiagnostics {
     private const val TAG = "IvriirDiag"
 
-    fun attach(player: ExoPlayer, label: String, onStall: () -> Unit = {}): () -> Unit {
+    fun attach(
+        player: ExoPlayer,
+        label: String,
+        /** Measured throughput of the latest media load, in Mbps. */
+        onThroughput: (Double) -> Unit = {},
+        // Last so a trailing lambda binds to onStall, not to onThroughput.
+        onStall: () -> Unit = {},
+    ): () -> Unit {
         val listener = object : AnalyticsListener {
             private var rebufferStartMs = 0L
             private var playingSinceMs = 0L
@@ -45,6 +52,8 @@ object PlaybackDiagnostics {
                 bytesTotal += bytes
                 val ms = (loadEventInfo.loadDurationMs.coerceAtLeast(1))
                 val mbps = if (ms > 0) (bytes * 8.0 / 1000.0) / ms else 0.0
+                // Report media loads only: manifests are tiny and would report absurd "throughput".
+                if (mediaLoadData.dataType != C.DATA_TYPE_MANIFEST) onThroughput(mbps)
                 val buffer = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0)
                 val host = runCatching { android.net.Uri.parse(loadEventInfo.uri.toString()).host }
                     .getOrNull() ?: "?"
