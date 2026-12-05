@@ -270,11 +270,14 @@ def run_warm(
             season=season or 1,
             episode=episode or 1,
         )
-        got = resolve_with_all(req, fast)
+        # Per-backend wall clock. Measured 2026-12-05: one vidlink lookup took 34.9 s against
+        # ~5 s for its others, and three such hangs would consume the whole warm window. Capping
+        # each backend means a hang costs at most this long instead of starving every later title.
+        got = resolve_with_all(req, fast, per_backend_timeout_s=BACKEND_TIMEOUT_S)
         if not got and slow and spent < browser_budget:
             if deadline is None or time.monotonic() < deadline:
                 spent += 1
-                got = resolve_with_all(req, slow)
+                got = resolve_with_all(req, slow, per_backend_timeout_s=BACKEND_TIMEOUT_S)
         if not got:
             continue
         streams.extend(got)
@@ -296,7 +299,10 @@ def run_warm(
         if others and wanted and extras < second_source_budget:
             if deadline is None or time.monotonic() < deadline:
                 extras += 1
-                fresh = [s for s in resolve_with_all(req, others) if s.backend not in answered]
+                fresh = [
+                    s for s in resolve_with_all(req, others, per_backend_timeout_s=BACKEND_TIMEOUT_S)
+                    if s.backend not in answered
+                ]
                 if fresh:
                     streams.extend(fresh)
     if spent or extras or skipped:
@@ -454,6 +460,11 @@ BACKEND_CANARIES = [
     {"type": "movie", "id": 1153576},    # Street Fighter
     {"type": "tv", "id": 1399, "season": 1, "episode": 1},  # Game of Thrones
 ]
+
+# Hard wall clock for one backend on one title. Browser backends legitimately take ~10-12 s
+# (cinesrc measured 10.6 s for 2 canaries), so the cap is well above the normal case and only
+# catches a genuine hang. Measured pathological case: vidlink 34.9 s on Interstellar.
+BACKEND_TIMEOUT_S = 20.0
 
 
 def run_backends(

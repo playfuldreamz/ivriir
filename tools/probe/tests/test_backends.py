@@ -529,6 +529,46 @@ def test_second_source_considers_fast_portable_backends(monkeypatch):
     assert "np" not in backends, "non-portable backends must never be cached as a backup"
 
 
+def test_slow_backend_is_capped_so_it_cannot_starve_the_budget(monkeypatch):
+    """Measured 2026-12-05: one vidlink lookup took 34.9 s vs ~5 s for its others.
+
+    Three such hangs would consume the whole warm window, so a per-backend wall clock must
+    cut the wait short and let the next backend (and the next title) proceed.
+    """
+    import time as _time
+
+    class Hangs:
+        id = "hangs"
+        portable = True
+        def resolve(self, req, sess):
+            _time.sleep(5)
+            return [StreamUrl(req.tmdb_id, req.media_type, "hangs", "https://h/x.m3u8")]
+
+    class Fast:
+        id = "fast"
+        portable = True
+        def resolve(self, req, sess):
+            return [StreamUrl(req.tmdb_id, req.media_type, "fast", "https://f/x.m3u8")]
+
+    t0 = _time.monotonic()
+    got = resolve_with_all(ResolveRequest(603), [Hangs(), Fast()], per_backend_timeout_s=0.4)
+    elapsed = _time.monotonic() - t0
+    assert elapsed < 2.0, f"waited {elapsed:.1f}s for a capped backend"
+    # The hanging backend contributed nothing; the fast one answered.
+    assert [s.backend for s in got] == ["fast"]
+
+
+def test_timeout_does_not_change_fast_path_behaviour(monkeypatch):
+    class Quick:
+        id = "quick"
+        portable = True
+        def resolve(self, req, sess):
+            return [StreamUrl(req.tmdb_id, req.media_type, "quick", "https://q/x.m3u8")]
+
+    got = resolve_with_all(ResolveRequest(603), [Quick()], per_backend_timeout_s=20.0)
+    assert [s.backend for s in got] == ["quick"]
+
+
 # ------------------------------------------------------------ live smoke
 
 @pytest.mark.skipif(os.environ.get("IVRIIR_LIVE") != "1", reason="set IVRIIR_LIVE=1 to run")

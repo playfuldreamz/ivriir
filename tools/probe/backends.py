@@ -400,18 +400,72 @@ def stamp_streams(streams: list[StreamUrl], req: ResolveRequest) -> list[StreamU
     return [replace(s, season=req.season, episode=req.episode) for s in streams]
 
 
+def _resolve_one_bounded(
+    backend: "Backend",
+    req: ResolveRequest,
+    session,
+    timeout_s: float,
+) -> list["StreamUrl"]:
+    """Run one backend's resolve() with a hard wall-clock cap.
+
+    WHY: a single slow lookup can eat the whole warm budget. Measured 2026-12-05: vidlink took
+    **34.9 s** on Interstellar (30 s browser timeout plus verification) while its other lookups
+    took ~5 s. With a 26-lookup second-source budget and a ~4.5-minute warm window, two or three
+    such hangs consume the budget and no other title gets a backup source.
+
+    A daemon thread plus join(timeout) is used because resolve() is blocking socket I/O with no
+    cancellation point: there is no way to interrupt it mid-request. The abandoned thread keeps
+    running to its own internal timeout and then exits; it is a daemon so it can never block
+    interpreter shutdown. The point is that the CALLER stops waiting, so the warm loop keeps its
+    budget even when a backend misbehaves.
+    """
+    import threading
+
+    box: dict[str, list] = {}
+    done = threading.Event()
+
+    def run() -> None:
+        try:
+            box["got"] = backend.resolve(req, session)
+        except Exception:  # noqa: BLE001 - a failing backend resolves nothing
+            box["got"] = []
+        finally:
+            done.set()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    if not done.wait(timeout_s):
+        # Timed out: report nothing and let the daemon finish on its own.
+        try:
+            import os as _os
+            if _os.environ.get("IVRIIR_TRACE_TIMEOUTS") == "1":
+                print(f"  {getattr(backend, 'id', '?')}: TIMEOUT after {timeout_s:.0f}s (abandoned)")
+        except Exception:  # noqa: BLE001
+            pass
+        return []
+    return box.get("got") or []
+
+
 def resolve_with_all(
-    req: ResolveRequest, backends: list[Backend] | None = None
+    req: ResolveRequest,
+    backends: list[Backend] | None = None,
+    per_backend_timeout_s: float | None = None,
 ) -> list[StreamUrl]:
     """Try every backend until one produces a verified stream a *client* can play.
 
     Non-portable backends (vixsrc: tokens are bound to the resolver's IP) are skipped as an
     answer - caching such a URL would hand every device a 403 - so resolution continues to the
     next backend instead of stopping at them.
+
+    [per_backend_timeout_s] caps each backend's wall clock; without it one slow lookup can starve
+    the rest of the run (see _resolve_one_bounded).
     """
     session = new_session()
     for backend in backends if backends is not None else BACKENDS:
-        got = backend.resolve(req, session)
+        if per_backend_timeout_s:
+            got = _resolve_one_bounded(backend, req, session, per_backend_timeout_s)
+        else:
+            got = backend.resolve(req, session)
         if not got:
             continue
         if not getattr(backend, "portable", True):
