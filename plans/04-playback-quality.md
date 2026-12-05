@@ -148,6 +148,70 @@ Four bugs that only a classic-film, real-UI test exposed:
 Threading rule: ExoPlayer is main-thread only, so the background warmer reads `AtomicLong`/`AtomicBoolean`
 snapshots (first version crashed with "Player is accessed on the wrong thread").
 
+Open issue (closed 2026-12-05 - see §12): at 4.69 Mbps playback against a ~1.9 Mbps cold origin the
+warmer cannot stay ahead on a fully cold title (OSD shows `warm -3/12`); the 60/90 s buffer absorbs it
+(0 rebuffers observed), but a cold 1080p start can still cost one stall. Mitigations listed in the handoff.
+
+## 12. Cold-start deficit did NOT reproduce; scoring work closed (2026-12-05)
+
+The `warm -3/12` deficit was on the open list as the trigger for throughput scoring. It was
+re-measured on the release build before writing any scoring code, and **it does not reproduce**:
+
+| gate | Breaking Bad S1E1 (series) | The Matrix (movie) |
+|---|---|---|
+| advance ratio (steady state) | 1.000 | **1.000** (40.4s -> 241.4s in 201s) |
+| `rebufferStart` | **0** | **0** |
+| `AudioFlinger: BUFFER TIMEOUT` | **0** | **0** |
+| distinct resolutions | 1 (1080p throughout) | 1 (1080p throughout) |
+| dropped frames (max) | 0 | 0 |
+| media throughput | 104.1 Mbps avg / 26 min | 110.3 Mbps avg / 45.4 min |
+
+**The gauge never went negative.** Sampled `5/12`, `5/12`, `3/12` (series) and `4/12` (movie) -
+always ahead of the playhead, just under the 12 needed to promote. That is the designed steady
+state, not a deficit.
+
+**Why it cannot reproduce right now:** `warm -3/12` was recorded when these 1080p objects were cold
+origin pulls at ~1.2-1.9 Mbps. Every segment in both soaks came off the edge at **26-110 Mbps**
+against a ~4.69 Mbps rendition. With no bandwidth shortfall there is nothing for the warmer to fall
+behind, and "prefer the faster host" would be choosing between hosts that are all already fast.
+
+**Decision: no throughput scoring.** Adding a scoring pass would put risk on the playback path to
+fix a problem that is not present. Closed as not-reproducible rather than fixed.
+
+**Caveat, deliberately on the record:** the edge could not be purged, so this proves the deficit is
+absent *today* on these two hosts - not that it can never return if a segment host goes cold or a
+less-warm origin is selected. Re-run this baseline before implementing scoring if `warm -n/12`
+shows up negative again.
+
+**Measurement notes (so the next person does not repeat these):**
+- Compute advance ratio from **steady state** (`pos > 8 s`), not from process start: including
+  startup produced a false 0.962 against a real 1.000.
+- Verify `posMs` is *advancing* before trusting a soak. The first movie run was silently paused at
+  0:02 and measured nothing usable.
+
+## 13. Why the 4K soak stalled 7% (noted, not chased)
+
+Replaying an already-watched episode at 1080p measured **32 loads, 0 slow calls, 0 rebuffers**, which
+proved the stall is only about COLD objects (Cloudflare caches per object, not per playlist). The app now:
+
+- plays the reliable rendition (720p) first,
+- runs `SegmentWarmer.warmLoop()` - sequential, follows the playhead, keeps ~45 segments ahead,
+  re-anchors after a seek, backs off after 5 consecutive failures, and warms the `#EXT-X-MAP` init
+  segment first,
+- promotes only when there are **12 segments of real warm lead**; promoting right after the first batch
+  measured **11 rebuffers**, gating measured **1**, then **0 across 5 minutes** at 1998x1080.
+
+Four bugs that only a classic-film, real-UI test exposed:
+
+1. A stale cached stream fell through to the **WebView** player; the player now mints a device vixsrc
+   stream as a last native resort.
+2. `setForceLowestBitrate(true)` started playback at **480p**; now starts at the ceiling.
+3. The quality clamp was **persisted**, turning one 1080p preference into a permanent 480p cap; now per-playback.
+4. Candidates were ordered by **recency**; `rankCandidates()` orders by highest rendition then leanest bitrate.
+
+Threading rule: ExoPlayer is main-thread only, so the background warmer reads `AtomicLong`/`AtomicBoolean`
+snapshots (first version crashed with "Player is accessed on the wrong thread").
+
 Open issue: at 4.69 Mbps playback against a ~1.9 Mbps cold origin the warmer cannot stay ahead on a
 fully cold title (OSD shows `warm -3/12`); the 60/90 s buffer absorbs it (0 rebuffers observed), but a
 cold 1080p start can still cost one stall. Mitigations listed in the handoff.
