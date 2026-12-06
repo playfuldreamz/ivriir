@@ -48,47 +48,65 @@ function Find-TitleOnHome {
     param(
         [Parameter(Mandatory)][string]$Title,
         [int]$MaxRows = 6,
-        [int]$MaxRight = 10
+        [int]$MaxRight = 8
     )
-    # Start at the top of Home and at the LEFT edge of the first row.
+    # Locate a title by OPENING cards and reading the Detail screen.
     #
-    # Walking left with an exact count over-shoots: a LazyRow that has scrolled keeps moving and the
-    # highlight can end up past the first card, which left the grid in a state where OK kept
-    # reopening the same title (measured). Pressing a generous number of LEFTs is harmless because
-    # the row clamps at its first card.
-    Sh 19 500; Sh 19 500; Sh 19 500
-    for ($c = 0; $c -lt 15; $c++) { Sh 21 90 }
-    Start-Sleep -Milliseconds 400
-
+    # The verified cycle is: OK -> read -> BACK -> **4 s settle** -> RIGHT -> OK. The settle is the
+    # load-bearing part: Home re-grants focus when it regains it, and a RIGHT sent before that
+    # finishes is applied to nothing, so the walk advances one card and then repeats forever
+    # (measured: a 60-probe walk returned the same film). Every timing below is that measured
+    # sequence, not a guess.
     $examined = @()
+    $prev = ''
+
+    # Start at the top row, left edge.
+    Sh 19 500; Sh 19 500; Sh 19 500
+    for ($c = 0; $c -lt 12; $c++) { Sh 21 90 }
+    Start-Sleep -Seconds 2
+
     for ($row = 0; $row -lt $MaxRows; $row++) {
         for ($col = 0; $col -lt $MaxRight; $col++) {
-            Sh 23 900                                  # OK -> Detail
+            Sh 23 900
             Start-Sleep -Seconds 3
             $got = Get-DetailTitle
+
+            # SELF-CORRECTING: Home restores focus to the card it last had, so a RIGHT can be
+            # swallowed and the same card opens again. If that happens, BACK and press RIGHT twice
+            # instead of accepting a duplicate and marching on blindly.
+            $retries = 0
+            while ($got -and $got -eq $prev -and $retries -lt 2) {
+                $retries++
+                Sh 4 900
+                Start-Sleep -Seconds 4
+                Sh 22 600
+                Start-Sleep -Seconds 2
+                Sh 22 600
+                Start-Sleep -Seconds 2
+                Sh 23 900
+                Start-Sleep -Seconds 3
+                $got = Get-DetailTitle
+            }
             $examined += "$row/$col=$got"
 
             if ($got -and ($got -eq $Title -or $got -like "*$Title*")) {
-                # Leave it ON Detail: the caller's next step is PLAY.
                 return [pscustomobject]@{
                     Found = $true; Row = $row; Col = $col; MatchedText = $got; Examined = $examined
                 }
             }
+            $prev = $got
 
-            # BACK, then WAIT. This is the load-bearing detail: Home recomposes when it regains
-            # focus and re-requests focus on its first card, so a RIGHT sent too soon is either
-            # swallowed or applied before the grid is interactive. Measured on the emulator: with a
-            # 900 ms wait the walk advanced one card and then stuck forever; with a 4 s settle the
-            # same walk advanced every time. The wait is not flakiness, it is the focus hand-off.
             Sh 4 900
             Start-Sleep -Seconds 4
-            Sh 22 500                                  # RIGHT one card
+            Sh 22 600
             Start-Sleep -Seconds 2
         }
-        # Next row: clamp left with extra presses (harmless), then DOWN.
-        for ($c = 0; $c -lt 15; $c++) { Sh 21 90 }
-        Sh 20 550
-        Start-Sleep -Milliseconds 400
+        # Next row: clamp to the left edge, drop a row, settle.
+        for ($c = 0; $c -lt 12; $c++) { Sh 21 90 }
+        Start-Sleep -Seconds 1
+        Sh 20 700
+        Start-Sleep -Seconds 4
+        $prev = ''
     }
     return [pscustomobject]@{ Found = $false; Row = -1; Col = -1; MatchedText = ''; Examined = $examined }
 }
