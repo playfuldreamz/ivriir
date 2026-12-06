@@ -77,40 +77,49 @@ object SegmentWarmer {
      * cold origin pull. This runs while the CURRENT source is still playing, so the user keeps a
      * picture throughout.
      *
-     * [fromSegment] is an index into the segment list where element 0 is the `#EXT-X-MAP` init
-     * segment when the playlist declares one (see [segmentUrls]). Callers that pass the playhead
-     * must account for that offset.
-     *
-     * The old behaviour was always index 0, so a swap at t=120 s warmed the START of the stream and
-     * the player then re-fetched its real position anyway.
+     * When a [cacheDataSource] is given the bytes are written through it, so the incoming player
+     * (reading the same cache) gets exact HITs. Without one this still pulls the bytes, but the
+     * player must re-fetch them.
      */
     fun prefetch(
         variantUrl: String,
         referer: String?,
         fromSegment: Int = 0,
         count: Int = 4,
+        cacheFactory: androidx.media3.datasource.DataSource.Factory? = null,
     ): PrefetchResult {
-        val segments = try {
-            segmentUrls(variantUrl, referer)
+        val playlist = try {
+            fetchPlaylist(variantUrl, referer)
         } catch (e: Exception) {
             android.util.Log.w(TAG, "prefetch: playlist failed ${e.javaClass.simpleName}")
+            null
+        }
+        if (playlist == null) {
             return PrefetchResult(0, 0, segmentsTotal = 0, fromSegment = fromSegment)
         }
-        val start = fromSegment.coerceIn(0, maxOf(0, segments.size - 1))
+        val start = fromSegment.coerceIn(0, maxOf(0, playlist.count - 1))
         var done = 0
         var bytes = 0L
-        for (i in start until minOf(segments.size, start + count)) {
-            val n = fetchBytes(segments[i], referer)
+        // The init segment must be in the cache or the first media segment cannot be parsed.
+        playlist.initSegment?.let { bytes += fetchInto(it, referer, cacheFactory) }
+        for (i in start until minOf(playlist.count, start + count)) {
+            val n = fetchInto(playlist.segments[i], referer, cacheFactory)
             if (n < 0) break
             bytes += n
             done++
         }
         android.util.Log.i(
             TAG,
-            "prefetch: $done segments ($bytes bytes) from=$start total=${segments.size} " +
-                "of ${variantUrl.takeLast(40)}",
+            "prefetch: $done segments ($bytes bytes) from=$start total=${playlist.count} " +
+                "cache=${cacheFactory != null} of ${variantUrl.takeLast(40)}",
         )
-        return PrefetchResult(done, bytes, segmentsTotal = segments.size, fromSegment = start)
+        return PrefetchResult(done, bytes, segmentsTotal = playlist.count, fromSegment = start)
+    }
+
+    /** Parse [variantUrl] into a media playlist (with real durations), or null. */
+    fun fetchPlaylist(variantUrl: String, referer: String?): MediaPlaylist? {
+        val body = fetchText(variantUrl, referer) ?: return null
+        return MediaPlaylist.parse(body, variantUrl)
     }
 
     /** How many segments a prefetch fetched, how many bytes, and where the window sat. */
@@ -120,6 +129,45 @@ object SegmentWarmer {
         val segmentsTotal: Int,
         val fromSegment: Int,
     )
+
+    /**
+     * Pull one object to the local cache (when given) or just to the edge, returning bytes or -1.
+     *
+     * With [cacheFactory] the object is read THROUGH the cache so it is persisted under the same
+     * key the player will use, giving an exact HIT. Without it the bytes are drained and discarded.
+     */
+    private fun fetchInto(
+        url: String,
+        referer: String?,
+        cacheFactory: androidx.media3.datasource.DataSource.Factory?,
+    ): Long {
+        if (cacheFactory != null) {
+            // A DataSource is single-use per open, so take a fresh one per object.
+            var ds: androidx.media3.datasource.DataSource? = null
+            return try {
+                ds = cacheFactory.createDataSource()
+                val spec = androidx.media3.datasource.DataSpec.Builder()
+                    .setUri(android.net.Uri.parse(url))
+                    .setKey(url)
+                    .build()
+                var total = 0L
+                ds.open(spec)
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = ds.read(buf, 0, buf.size)
+                    if (n < 0) break
+                    total += n
+                }
+                total
+            } catch (e: Exception) {
+                android.util.Log.w(TAG, "prefetch cache miss ${e.javaClass.simpleName} $url")
+                -1L
+            } finally {
+                runCatching { ds?.close() }
+            }
+        }
+        return fetchBytes(url, referer)
+    }
 
     /**
      * Fetch the first [count] segments of [variantUrl] sequentially.

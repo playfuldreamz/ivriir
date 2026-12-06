@@ -149,6 +149,9 @@ class MainActivity : ComponentActivity() {
         }
         // Once per process: what this box can really decode (4K is codec-dependent here).
         DeviceCapabilities.log()
+        // One shared swap cache for the whole process; the player reads through it so a prefetch is
+        // a local HIT rather than a re-fetch. Installed once, cleared on every title change.
+        SwapCache.install(this)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 App(qaTmdb, qaType, qaSeason, qaEpisode, qaStartMs, qaHls, qaRef)
@@ -1452,6 +1455,9 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         view.keepScreenOn = true
         onDispose { view.keepScreenOn = false }
     }
+    // A cache key is just the segment URL, so a different title must not reuse the previous title's
+    // objects. Clearing here keeps the 128 MiB bound per-title rather than across a whole session.
+    LaunchedEffect(request.tmdbId) { SwapCache.clear() }
 
     // Continue Watching: the player owns the truth about position/duration. Write at most every
     // few seconds (not on every 500 ms poll) and once more on the way out.
@@ -1525,6 +1531,8 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // The attempt index the in-flight swap will install. Only a first frame from THIS attempt
     // completes the timing; the outgoing player keeps ticking and would otherwise consume it.
     var swapTargetAttempt by remember { mutableStateOf(-1) }
+    // Position Player B is pre-cued at (ahead of the live playhead, inside the prefetched window).
+    var prefetchTargetMs by remember { mutableStateOf(0L) }
     // One place to mint, so the proactive path, the onError path and the Quality Menu all agree.
     // ALWAYS hops to Dispatchers.IO: resolveAttempt blocks its caller until the WebView finishes,
     // and it needs the MAIN thread to construct that WebView. Calling it from a main-dispatcher
@@ -1568,7 +1576,9 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
      * swap only happens once a playable URL exists.
      */
     fun startVidfastSwitch(height: Int, trigger: String = "rescue") {
+        // Provisional resume point; replaced by the pre-cue target once the window is known.
         resumeAfterSwitchMs = latestPos
+        prefetchTargetMs = 0L
         vidfastPin = height
         status = if (height >= 2160) "Resolving 4K (~12s)..."
                  else "resolving ${heightLabel(height)} source (~12s)..."
@@ -1592,24 +1602,47 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     status = "source found (${got.elapsedMs / 1000}s) - buffering..."
                     val pfStart = android.os.SystemClock.elapsedRealtime()
                     val pf = withContext(Dispatchers.IO) {
-                        // The minted URL is a MASTER. prefetch/segmentUrls need a MEDIA playlist, or
-                        // it finds no segment lines and warms nothing (measured: segs=0 total=4).
-                        // Resolve the target rendition's variant first.
+                        // The minted URL is a MASTER. Resolve the target rendition first: prefetch
+                        // needs a MEDIA playlist (with #EXTINF) or it warms nothing.
                         val variant = EngineApi.renditionUrl(s.url, s.referer, height) ?: s.url
-                        // Baseline: still index 0, so the playhead offset is measurable.
-                        SegmentWarmer.prefetch(variant, s.referer, 0, 4)
+                        val playlist = SegmentWarmer.fetchPlaylist(variant, s.referer)
+                        if (playlist == null) {
+                            SegmentWarmer.PrefetchResult(0, 0, 0, 0)
+                        } else {
+                            // ALIGNED window: the playhead's own segment + lookahead. The old code
+                            // always started at 0 (measured offsetWaste=84 segments).
+                            val posAtPrefetch = latestPos
+                            val w = SwapPolicy.prefetchWindow(playlist, posAtPrefetch)
+                            prefetchTargetMs = SwapPolicy.precueTargetMs(playlist, posAtPrefetch)
+                            val httpFactory = OkHttpDataSource.Factory(HttpEngine.client)
+                                .setDefaultRequestProperties(
+                                    mapOf("Referer" to (s.referer ?: "")),
+                                )
+                            val cacheFactory = SwapCache.dataSourceFactory(httpFactory)
+                            SegmentWarmer.prefetch(
+                                variant, s.referer,
+                                fromSegment = w.first,
+                                count = w.last - w.first + 1,
+                                cacheFactory = cacheFactory,
+                            )
+                        }
                     }
                     timing.prefetched(android.os.SystemClock.elapsedRealtime() - pfStart, pf.bytes)
-                    val segIdx = (triggerPos / 4_000L).toInt()
+                    val playheadSeg = pf.fromSegment
                     android.util.Log.i(
                         SwapTiming.TAG,
-                        "swap-prefetch from=0 playheadSeg=$segIdx segs=${pf.segments} " +
-                            "bytes=${pf.bytes} total=${pf.segmentsTotal} offsetWaste=${segIdx}",
+                        "swap-prefetch from=$playheadSeg segs=${pf.segments} bytes=${pf.bytes} " +
+                            "total=${pf.segmentsTotal} targetMs=$prefetchTargetMs",
                     )
                     extraCandidate = EngineApi.Candidate(
                         "vidfast-direct", s.url, s.referer,
                         "application/x-mpegURL", s.headers,
                     )
+                    // Sample the resume point AT handoff, not at trigger: a ~8 s prefetch elapses in
+                    // between and the old player keeps advancing, so a trigger-time value rewinds by
+                    // the whole prefetch (measured pos_drift -8043 at baseline). This is the freshest
+                    // moment the position is available before the new player is installed.
+                    resumeAfterSwitchMs = latestPos
                     timing.handoff(latestPos)
                     timing.applied()
                     swapTargetAttempt = attempt + 1
@@ -2371,7 +2404,10 @@ private fun NativePlayer(
                 "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) AppleWebKit/537.36 " +
                     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             )
-        val sourceFactory = DefaultMediaSourceFactory(DefaultDataSource.Factory(context, httpFactory))
+        // Read through the shared swap cache: a prefetched segment is then a local HIT. Cache keys
+        // are the segment URIs, which is also what the prefetch writes under.
+        val cachedFactory = SwapCache.dataSourceFactory(httpFactory) ?: httpFactory
+        val sourceFactory = DefaultMediaSourceFactory(DefaultDataSource.Factory(context, cachedFactory))
             // More retries than the default 3: the backends hiccup, and a retry is invisible to
             // the user, whereas a failed load tears down the player.
             .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(5))

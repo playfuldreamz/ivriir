@@ -98,6 +98,11 @@ dependencies {
     // fallback off dead routes, HTTP/2 pings and per-call timing (ConnectionPool /
     // EventListener are impossible with DefaultHttpDataSource's HttpURLConnection).
     implementation("androidx.media3:media3-datasource-okhttp:$media3")
+    // Local swap cache: SimpleCache + CacheDataSource so a prefetched segment is an exact cache HIT
+    // for the incoming player instead of a re-fetch. SwapCache is the only writer.
+    implementation("androidx.media3:media3-datasource:$media3")
+    // SimpleCache's DatabaseProvider lives here.
+    implementation("androidx.media3:media3-database:$media3")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 
