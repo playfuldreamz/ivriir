@@ -69,6 +69,30 @@ object SegmentWarmer {
     }
 
     /**
+     * Fetch the first [count] segments of [variantUrl] once, and return how many succeeded.
+     *
+     * Used before a source SWAP so the new player opens onto cached data instead of a cold start.
+     * Measured on the TV: a 4K swap sat LOADING ~45 s because every one of its first segments was a
+     * cold origin pull. This runs while the CURRENT source is still playing, so the user keeps a
+     * picture throughout.
+     */
+    fun prefetch(variantUrl: String, referer: String?, count: Int = 4): Int {
+        val segments = try {
+            segmentUrls(variantUrl, referer)
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "prefetch: playlist failed ${e.javaClass.simpleName}")
+            return 0
+        }
+        var done = 0
+        for (i in 0 until minOf(segments.size, count)) {
+            if (!fetch(segments[i], referer)) break
+            done++
+        }
+        android.util.Log.i(TAG, "prefetch: $done segments warm before swap")
+        return done
+    }
+
+    /**
      * Fetch the first [count] segments of [variantUrl] sequentially.
      *
      * Sequential on purpose: parallel pulls would compete with the playing stream for the same

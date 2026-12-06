@@ -1,0 +1,81 @@
+package com.ivriir.tv
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Pins the cold-title policy. Each case is the measured situation that motivated the rule, so
+ * reverting the logic makes these fail rather than silently re-shipping the bug.
+ */
+class PlaybackPolicyTest {
+
+    // --- tooColdFor: the 1080p rescue must fire on a starving origin ---------------------------
+
+    @Test
+    fun `1080p on a measured 1692 kbps origin is too cold`() {
+        // TV measurement 2026-12-06: cinesrc at 1692 kbps decoded one 1080p frame then drained.
+        assertTrue(PlaybackPolicy.tooColdFor(1080, 1.692))
+    }
+
+    @Test
+    fun `1080p just under 6 Mbps is still too cold`() {
+        assertTrue(PlaybackPolicy.tooColdFor(1080, 5.9))
+    }
+
+    @Test
+    fun `1080p at 6 Mbps is not too cold any more`() {
+        assertFalse(PlaybackPolicy.tooColdFor(1080, 6.0))
+    }
+
+    @Test
+    fun `1080p on a healthy origin is not too cold`() {
+        assertFalse(PlaybackPolicy.tooColdFor(1080, 25.0))
+    }
+
+    @Test
+    fun `4K keeps the derived target, not the flat 6 Mbps`() {
+        // 2160 * 6 = 12960 kbps. A 10 Mbps link is fine for 1080p but not for 4K.
+        assertTrue(PlaybackPolicy.tooColdFor(2160, 10.0))
+        assertFalse(PlaybackPolicy.tooColdFor(1080, 10.0))
+    }
+
+    @Test
+    fun `no height or no sample never rescues`() {
+        assertFalse(PlaybackPolicy.tooColdFor(null, 0.5))
+        assertFalse(PlaybackPolicy.tooColdFor(1080, 0.0))
+    }
+
+    // --- fastEnoughFor ----------------------------------------------------------------------
+
+    @Test
+    fun `2x the target rate is fast enough`() {
+        // 1080 * 6 * 2 = 12960 kbps
+        assertTrue(PlaybackPolicy.fastEnoughFor(1080, 13.0))
+        assertFalse(PlaybackPolicy.fastEnoughFor(1080, 12.9))
+    }
+
+    // --- stalled ----------------------------------------------------------------------------
+
+    @Test
+    fun `frozen past the window triggers`() {
+        assertTrue(PlaybackPolicy.stalled(pos = 1000, lastPos = 1000, stallSince = 5_000, now = 16_000))
+    }
+
+    @Test
+    fun `a position that moved past lastPos does not trigger`() {
+        assertFalse(PlaybackPolicy.stalled(2000, 1000, stallSince = 5_000, now = 99_000))
+    }
+
+    @Test
+    fun `advancing but not armed does not trigger`() {
+        // stallSince 0 means the detector has not armed yet.
+        assertFalse(PlaybackPolicy.stalled(1000, 1000, stallSince = 0, now = 99_999))
+    }
+
+    @Test
+    fun `10 s Auto tolerance fires, 9 s does not`() {
+        assertTrue(PlaybackPolicy.stalled(1000, 1000, stallSince = 1_000, now = 11_500))
+        assertFalse(PlaybackPolicy.stalled(1000, 1000, stallSince = 1_000, now = 10_500))
+    }
+}

@@ -1506,6 +1506,11 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // vidfast is tried at most once per playback, and only when 4K is actually wanted: its mint
     // costs ~11-13 s (measured), so Auto must never pay it.
     var vidfastTry by remember { mutableStateOf(0) }
+    // One mint at a time. applyQuality's slow-origin check and the quality-drop watchdog can both
+    // decide to rescue within a second of each other; without this they double-mint and double-swap.
+    var vidfastSwitching by remember { mutableStateOf(false) }
+    // Auto-quality cold-stall ladder already ran once: never loop vixsrc/vidfast forever.
+    var coldTried by remember { mutableStateOf(false) }
     // The in-flight quality warm, owned HERE and shared with NativePlayer via a MutableState so the
     // 4K source switch can cancel a hung 1080p warm from this scope.
     val warmJob = remember { mutableStateOf<Job?>(null) }
@@ -1562,19 +1567,32 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         vidfastPin = height
         status = if (height >= 2160) "Resolving 4K (~12s)..."
                  else "resolving ${heightLabel(height)} source (~12s)..."
+        // Serialise: two separate callers (applyQuality's <6 Mbps check and the quality-drop
+        // watchdog) can both decide to rescue in the same second. One mint, one swap.
+        if (vidfastSwitching) return
+        vidfastSwitching = true
         scope.launch {
-            val got = mintVidfast(request.tmdbId, request.type, request.season, request.episode)
-            val s = got.stream
-            if (s != null) {
-                extraCandidate = EngineApi.Candidate(
-                    "vidfast-direct", s.url, s.referer,
-                    "application/x-mpegURL", s.headers,
-                )
-                attempt += 1
-                status = "source found (${got.elapsedMs / 1000}s) - playing..."
-            } else {
-                // Nothing else to try: say so instead of leaving the viewer on a frozen picture.
-                status = "no alternative source (${got.detail.take(40)})"
+            try {
+                val got = mintVidfast(request.tmdbId, request.type, request.season, request.episode)
+                val s = got.stream
+                if (s != null) {
+                    // Warm a few segments BEFORE tearing the old player down, otherwise the new one
+                    // opens onto cold origin pulls and sits black (measured ~45 s of LOADING on a 4K
+                    // swap). The current source is still playing while this runs.
+                    status = "source found (${got.elapsedMs / 1000}s) - buffering..."
+                    withContext(Dispatchers.IO) { SegmentWarmer.prefetch(s.url, s.referer, 4) }
+                    extraCandidate = EngineApi.Candidate(
+                        "vidfast-direct", s.url, s.referer,
+                        "application/x-mpegURL", s.headers,
+                    )
+                    attempt += 1
+                    status = "source found (${got.elapsedMs / 1000}s) - playing..."
+                } else {
+                    // Nothing else to try: say so instead of leaving the viewer on a frozen picture.
+                    status = "no alternative source (${got.detail.take(40)})"
+                }
+            } finally {
+                vidfastSwitching = false
             }
         }
     }
@@ -1665,6 +1683,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                 )
                                 val s = got.stream
                                 if (s != null) {
+                                    withContext(Dispatchers.IO) { SegmentWarmer.prefetch(s.url, s.referer, 4) }
                                     extraCandidate = EngineApi.Candidate(
                                         "vidfast-direct", s.url, s.referer,
                                         "application/x-mpegURL", s.headers,
@@ -1707,37 +1726,20 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     // act - it used to be gated on `vidfastTry == 0`, which meant a prior automatic
                     // attempt (or an earlier failed one) silently swallowed the tap. Measured in the
                     // sweep as "2160p does nothing": the row highlighted, the request was dropped.
-                    if (vidfastTry != 2) {
-                        vidfastTry = 2 // 2 = requested by the user; do not auto-retry afterwards
-                        // Kill any in-flight 1080p warm first. A hung warm holds the OSD status for
-                        // up to 90 s, so without this the 4K switch appears frozen. NativePlayer
-                        // clears its own warmVariant/warming when it observes the cancelled job.
-                        warmJob.value?.cancel()
-                        warmJob.value = null
-                        resumeAfterSwitchMs = latestPos
-                        // Persist the choice like every other quality pick. Without this the
-                        // proactive trigger could never fire: the user's 4K intent would live only
-                        // in this playback and the next title would silently start at 720p
-                        // (measured: reopening the same title never minted).
-                        PlayerPrefs.setQuality(context, 2160)
-                        status = "Resolving 4K (~12s)..."
-                        scope.launch {
-                            val got = withContext(Dispatchers.IO) {
-                                mintVidfast(request.tmdbId, request.type, request.season, request.episode)
-                            }
-                            val s = got.stream
-                            if (s != null) {
-                                extraCandidate = EngineApi.Candidate(
-                                    "vidfast-direct", s.url, s.referer,
-                                    "application/x-mpegURL", s.headers,
-                                )
-                                attempt += 1
-                                status = "4K source found (${got.elapsedMs / 1000}s) - playing..."
-                            } else {
-                                status = "4K unavailable (${got.detail.take(50)})"
-                            }
-                        }
-                    }
+                    vidfastTry = 2 // 2 = requested by the user; do not auto-retry afterwards
+                    // Kill any in-flight 1080p warm first. A hung warm holds the OSD status for up
+                    // to 90 s, so without this the 4K switch appears frozen.
+                    warmJob.value?.cancel()
+                    warmJob.value = null
+                    // Persist the choice like every other quality pick. Without this the proactive
+                    // trigger could never fire: the user's 4K intent would live only in this
+                    // playback and the next title would silently start at 720p (measured: reopening
+                    // the same title never minted).
+                    PlayerPrefs.setQuality(context, 2160)
+                    // One mint path for both 4K entry points (this and the proactive/stall ones via
+                    // onRescueAt). It also prefetches and is serialised, which the old inline copy
+                    // here was missing.
+                    startVidfastSwitch(2160)
                 },
                 subtitles = request.subtitles,
                 // A source switch (Quality Menu -> 4K) resumes where the user was; 0 = start.
@@ -1763,7 +1765,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                         if (pos > stallPos) {
                             stallPos = pos
                             stallSince = now
-                        } else if (stallSince > 0 && now - stallSince > 12_000) {
+                        } else if (PlaybackPolicy.stalled(pos, stallPos, stallSince, now, 12_000)) {
                             vidfastTry = 1
                             resumeAfterSwitchMs = pos
                             status = "source stalled - resolving 4K (~12s)..."
@@ -1773,6 +1775,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                 )
                                 val s = got.stream
                                 if (s != null) {
+                                    withContext(Dispatchers.IO) { SegmentWarmer.prefetch(s.url, s.referer, 4) }
                                     extraCandidate = EngineApi.Candidate(
                                         "vidfast-direct", s.url, s.referer,
                                         "application/x-mpegURL", s.headers,
@@ -1784,7 +1787,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                 }
                             }
                         }
-                    } else if (vidfastTry == 0 && attempt + 1 >= allAttempts.size) {
+                    } else if (!coldTried && attempt + 1 >= allAttempts.size) {
                         // Cold-source rescue, at whatever quality is in force.
                         //
                         // A starving cinesrc stream (0.01-2.1 Mbps) leaves a frozen picture while a
@@ -1792,10 +1795,20 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                         // device's own IP, ~2-3 s, 720p - because it is quick and needs no WebView.
                         // If that fails, vidfast (a different CDN, 96-150 Mbps measured) carrying the
                         // quality the user actually asked for.
+                        //
+                        // Gated on `coldTried`, NOT `vidfastTry`: the 4K paths set vidfastTry=1, so
+                        // keying the ladder on it silently disabled the Auto rescue for every title
+                        // where 4K had been considered. `coldTried` bounds it to one ladder run, so
+                        // it cannot ping-pong between sources.
+                        //
+                        // 15 s was too slow on a genuinely cold origin - measured on the TV, a
+                        // cinesrc title sat state=1 buf=0 well past that. 10 s while the position
+                        // is frozen is still far beyond a healthy segment fetch.
                         if (pos > stallPos) {
                             stallPos = pos
                             stallSince = now
-                        } else if (stallSince > 0 && now - stallSince > 15_000) {
+                        } else if (PlaybackPolicy.stalled(pos, stallPos, stallSince, now)) {
+                            coldTried = true
                             vidfastTry = 1
                             resumeAfterSwitchMs = pos
                             status = "source stalled - trying vixsrc..."
@@ -2283,12 +2296,26 @@ private fun NativePlayer(
             // survives the settle window counts as evidence the rendition is too heavy.
             val sinceSwitch = System.currentTimeMillis() - lastQualityChangeMs
             if ((currentQuality ?: 0) >= 1080 && sinceSwitch > 40_000) {
+                // Step down to 720p so the picture keeps moving, THEN fail over to the other CDN
+                // pinned at the quality the user asked for.
+                //
+                // Stepping down alone was the old behaviour and it stranded the viewer at 720p
+                // with no way back: measured on the TV, a pinned 1080p stream decoded 1920x1080,
+                // drained (4250 -> 231 ms) and silently reverted, and the OSD read "quality: 720p"
+                // from then on. The rendition is only too heavy for THIS origin; vidfast measured
+                // 96-150 Mbps on the same titles, so it can carry 1080p. The 720p step-down stays
+                // so the user is never frozen while the mint runs underneath.
+                val askedFor = (currentQuality ?: 0)
                 exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
                     .buildUpon()
                     .setMinVideoSize(0, 0)
                     .setMaxVideoSize(1280, 720)
                     .build()
                 currentQuality = 720
+                if (onRescueAt != null && !rescueRequested && !alreadyVidfast) {
+                    rescueRequested = true
+                    onRescueAt(askedFor)
+                }
             }
         }
         onDispose {
@@ -2395,6 +2422,13 @@ private fun NativePlayer(
                 EngineApi.renditions(hlsUrl, referer)
             }
             val streamMax = rendered.maxOfOrNull { it.height } ?: 0
+            // Logged because an empty list is otherwise invisible: it means the master carried no
+            // STREAM-INF variants (a bare media playlist) and every pin decision is skipped.
+            android.util.Log.i(
+                "IvriirDiag",
+                "renditions attempt$attemptKey n=${rendered.size} " +
+                    "heights=${rendered.map { it.height }} streamMax=$streamMax saved=$savedQuality pin=$pinHeight",
+            )
             // Report the stream's real ceiling upward: PlayerScreen decides whether vidfast is
             // worth its ~11-13 s mint (only when 4K is wanted AND this stream cannot supply it).
             onStreamMax(streamMax)
@@ -2432,7 +2466,12 @@ private fun NativePlayer(
     }
 
     // Poll player state for the overlay (Compose has no built-in player state).
-    LaunchedEffect(Unit) {
+    //
+    // Keyed on attemptKey: the player itself is remember(attemptKey), so after a source swap this
+    // loop MUST restart. As LaunchedEffect(Unit) it kept polling the RELEASED player forever, which
+    // is what produced a second stream of `state=1 buf=0 rend=-` lines during every swap and made a
+    // playing picture look stalled. Two players were reporting at once.
+    LaunchedEffect(attemptKey) {
         while (true) {
             isPlaying = exoPlayer.isPlaying
             playerState = exoPlayer.playbackState
@@ -2643,12 +2682,16 @@ private fun NativePlayer(
         // lastMbps is the throughput of the segment just fetched for the stream we are playing. If
         // it comfortably exceeds the target rendition, pin immediately: there is nothing to warm.
         val targetKbps = if (height != null) height * 6 else 0   // ~rough AVC kbps per line
-        val fastEnough = lastMbps > 0 && lastMbps * 1000 > targetKbps * 2
+        val fastEnough = PlaybackPolicy.fastEnoughFor(height, lastMbps)
         // Cold link: the origin cannot sustain the target at all. Warming would starve playback
         // (it competes for the same ~1-2 Mbps) and pinning cannot help either, because there is no
-        // data to decode at that quality. Say so and stay where we are - measured: Avatar Aang
-        // 1.39 Mbps and 12 Angry Men 2.11 Mbps both failed 1080p at the full 110 s timeout.
-        val tooCold = lastMbps > 0 && lastMbps * 1000 < targetKbps
+        // data to decode at that quality.
+        //
+        // Threshold is an explicit 6 Mbps for 1080p-class asks rather than the derived ~6.5: a
+        // measured 1692 kbps cinesrc origin is nowhere near 1080p, and the TV run showed the pin
+        // decoding 1080 then draining straight back to 720. Anything under 6 Mbps is the same
+        // situation. (4K keeps the derived target, which is far higher anyway.)
+        val tooCold = PlaybackPolicy.tooColdFor(height, lastMbps)
         if (tooCold && height != null) {
             // Do NOT give up on the quality the user asked for. cinesrc is cold, but vidfast is a
             // DIFFERENT CDN - measured 96-150 Mbps there - so mint it pinned to the requested
@@ -2657,7 +2700,7 @@ private fun NativePlayer(
             // This replaced a message-and-return that left the viewer on 720p: measured on the cold
             // titles, Avatar Aang 1.39 Mbps and 12 Angry Men 2.11 Mbps both refused 1080p outright.
             // measured before this: the app had a working alternative and never tried it.
-            if (onRescueAt != null && !rescueRequested) {
+            if (onRescueAt != null && !rescueRequested && !alreadyVidfast) {
                 // Cold cinesrc: hand the requested quality to the parent, which mints vidfast (a
                 // DIFFERENT CDN) and swaps while this playback keeps running. Rescuing rather than
                 // refusing is the whole point - measured: Avatar Aang 1.39 Mbps and 12 Angry Men

@@ -100,4 +100,8 @@ dependencies {
     implementation("androidx.media3:media3-datasource-okhttp:$media3")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    // Offline unit tests for the pure playback policy (quality rescue thresholds, one-shot
+    // latches). Kept JVM-only so `testReleaseUnitTest` needs no device.
+    testImplementation("junit:junit:4.13.2")
 }
