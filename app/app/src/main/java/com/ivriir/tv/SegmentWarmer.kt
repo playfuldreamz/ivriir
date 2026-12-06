@@ -116,10 +116,47 @@ object SegmentWarmer {
         return PrefetchResult(done, bytes, segmentsTotal = playlist.count, fromSegment = start)
     }
 
-    /** Parse [variantUrl] into a media playlist (with real durations), or null. */
-    fun fetchPlaylist(variantUrl: String, referer: String?): MediaPlaylist? {
-        val body = fetchText(variantUrl, referer) ?: return null
-        return MediaPlaylist.parse(body, variantUrl)
+    /**
+     * Fetch a media playlist for [url], resolving one level of master if needed.
+     *
+     * Callers may hand a master (the minted URL) or a variant. If what comes back is still a master
+     * (`#EXT-X-STREAM-INF` and no `#EXTINF`), pick the variant nearest [height] and fetch that.
+     * Returns null when neither a media playlist nor a resolvable master arrives.
+     */
+    fun fetchPlaylist(url: String, referer: String?, height: Int = 1080): MediaPlaylist? {
+        val body = fetchText(url, referer)
+        if (body == null) {
+            android.util.Log.w(TAG, "playlist fetch failed ${url.takeLast(50)}")
+            return null
+        }
+        val direct = MediaPlaylist.parse(body, url)
+        if (direct != null) return direct
+        if (!body.contains("#EXT-X-STREAM-INF")) {
+            android.util.Log.w(TAG, "playlist not media (len=${body.length}) ${url.takeLast(50)}")
+            return null
+        }
+        // Master: choose a variant at or below the target, else the lowest.
+        val base = url.substringBeforeLast('/') + "/"
+        val found = ArrayList<Pair<Int, String>>()
+        var pending: Int? = null
+        for (line in body.lineSequence()) {
+            val t = line.trim()
+            if (t.startsWith("#EXT-X-STREAM-INF")) {
+                pending = Regex("RESOLUTION=\\d+x(\\d+)").find(t)?.groupValues?.get(1)?.toIntOrNull()
+            } else if (t.isNotEmpty() && !t.startsWith("#") && pending != null) {
+                found.add(pending!! to (if (t.startsWith("http")) t else base + t))
+                pending = null
+            }
+        }
+        if (found.isEmpty()) {
+            android.util.Log.w(TAG, "master with no variants ${url.takeLast(50)}")
+            return null
+        }
+        val pick = found.filter { it.first <= height }.maxByOrNull { it.first }
+            ?: found.minByOrNull { it.first }!!
+        android.util.Log.i(TAG, "master resolved height=$height -> ${pick.first}p")
+        val vBody = fetchText(pick.second, referer) ?: return null
+        return MediaPlaylist.parse(vBody, pick.second)
     }
 
     /** How many segments a prefetch fetched, how many bytes, and where the window sat. */

@@ -89,4 +89,30 @@ object DeviceCapabilities {
             video?.areSizeAndRateSupported(3840, 2160, 24.0) ?: false
         }
     }.getOrDefault(false)
+
+    /**
+     * How many concurrent decoder instances the hardware reports for [mime] at [width]x[height].
+     *
+     * Gates the zero-blackout standby handoff, which runs two players at once for a moment. The
+     * probe is a hint, not a promise - AFTMM's H.264 4K path is marginal - so the caller must still
+     * fall back at runtime if the second player errors.
+     */
+    fun maxVideoInstances(mime: String, width: Int, height: Int): Int = runCatching {
+        val list = MediaCodecList(MediaCodecList.ALL_CODECS)
+        // Software decoders count: the emulator has ONLY software ones, so requiring hardware would
+        // return 0 there and wrongly disable the standby path.
+        val candidates = list.codecInfos.filter { i ->
+            !i.isEncoder && i.supportedTypes.any { t -> t.equals(mime, ignoreCase = true) }
+        }
+        if (candidates.isEmpty()) return@runCatching 0
+        val info = candidates.firstOrNull { !isSoftware(it) } ?: candidates.first()
+        val caps = info.getCapabilitiesForType(mime)
+        val video = caps.videoCapabilities
+        // getMaxSupportedInstances is size-agnostic; a 4K-class size the decoder rejects means it
+        // cannot even run one, let alone two.
+        if (!video.areSizeAndRateSupported(width, height, 24.0)) return@runCatching 1
+        val n = caps.maxSupportedInstances
+        android.util.Log.i(TAG, "maxVideoInstances ${info.name} ${width}x$height -> $n")
+        n
+    }.getOrDefault(0)
 }

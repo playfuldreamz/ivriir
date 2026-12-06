@@ -63,6 +63,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.platform.LocalContext
@@ -143,6 +144,9 @@ class MainActivity : ComponentActivity() {
         // player with its captured headers. The probe only proves the URL fetches; this proves the
         // segments decode, which is the thing that actually has to work.
         val qaVidfastPlay = intent?.getIntExtra("vidfastPlay", 0) ?: 0
+        // --ei forceFallback 1: force the PixelCopy single-player swap so that path is exercised on
+        // demand instead of only when a device happens to reject a second decoder.
+        qaForceFallback = (intent?.getIntExtra("forceFallback", 0) ?: 0) > 0
         if (qaVidfastPlay > 0) {
             runVidfastPlay(qaVidfastPlay, qaType, qaSeason, qaEpisode)
             return
@@ -1533,6 +1537,26 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     var swapTargetAttempt by remember { mutableStateOf(-1) }
     // Position Player B is pre-cued at (ahead of the live playhead, inside the prefetched window).
     var prefetchTargetMs by remember { mutableStateOf(0L) }
+    // ---- zero-blackout handoff ----
+    // A swap can be committed by a standby player (B) instead of the attempt increment. When it is,
+    // this holds the candidate B is playing so the player composable adopts it rather than building
+    // from the attempt list.
+    var standbyCandidate by remember { mutableStateOf<EngineApi.Candidate?>(null) }
+    // B's view is drawn over A but hidden until B renders; then A is released and B is shown.
+    var standbyVisible by remember { mutableStateOf(false) }
+    // A held last frame (PixelCopy fallback) shown over the black gap.
+    var heldFrameBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    // Coordinator for the in-flight swap, built lazily by the swap entry point.
+    var coordinator by remember { mutableStateOf<SwapCoordinator?>(null) }
+    // A standby player handed to the next attempt instead of building one.
+    var adoptedPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
+    // Mirror of the coordinator's current B, as state so Compose re-renders the overlay when set.
+    var standbyPlayerState by remember { mutableStateOf<ExoPlayer?>(null) }
+    // The visible primary surface, for PixelCopy. Assigning is not state (no recomposition needed).
+    var primarySurface: android.view.SurfaceView? by remember { mutableStateOf(null) }
+    // After a standby commit the overlay IS the picture: leave it up and let the primary stay
+    // detached. It is only cleared when the next swap starts (or the coordinator is reset).
+    LaunchedEffect(attempt) { /* recompose on attempt so the overlay update runs */ }
     // One place to mint, so the proactive path, the onError path and the Quality Menu all agree.
     // ALWAYS hops to Dispatchers.IO: resolveAttempt blocks its caller until the WebView finishes,
     // and it needs the MAIN thread to construct that WebView. Calling it from a main-dispatcher
@@ -1575,10 +1599,70 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
      * playback is left running while the mint happens, so the viewer never sees a spinner - the
      * swap only happens once a playable URL exists.
      */
+    /**
+     * Single-player fallback: hold A's current frame, swap on the attempt, drop the frame once the
+     * new stream renders. Never a black gap, and never leaves the old picture on screen over new
+     * audio.
+     */
+    fun runFallback(reason: String, cand: EngineApi.Candidate, handoffPos: Long) {
+        android.util.Log.w(SwapTiming.TAG, "swap-fallback reason=$reason")
+        // A standby player that failed must not keep its overlay or decoder.
+        coordinator?.release()
+        standbyPlayerState = null
+        adoptedPlayer = null    // the plain path builds its own player
+        extraCandidate = cand
+        resumeAfterSwitchMs = handoffPos
+        // Hold the current frame BEFORE incrementing the attempt: the surface goes black the moment
+        // the new player is keyed in, so a copy issued after that has nothing to grab.
+        val sv = primarySurface
+        val handoff = {
+            val t = swapTiming
+            if (t != null) t.applied()
+            swapTargetAttempt = attempt + 1
+            attempt += 1
+            status = "source found - playing..."
+        }
+        if (sv != null && android.os.Build.VERSION.SDK_INT >= 24 && sv.width > 0) {
+            val bmp = android.graphics.Bitmap.createBitmap(
+                sv.width, sv.height, android.graphics.Bitmap.Config.ARGB_8888,
+            )
+            val handler = android.os.Handler(android.os.Looper.getMainLooper())
+            // ERROR_SOURCE_NO_DATA (3) happens when the copy races a producer reconnect, so retry a
+            // few frames before giving up on the hold. The swap waits for the outcome.
+            var tries = 0
+            val attemptCopy = object : Runnable {
+                override fun run() {
+                    android.view.PixelCopy.request(
+                        sv, bmp,
+                        { result ->
+                            if (result == android.view.PixelCopy.SUCCESS) {
+                                heldFrameBitmap = bmp
+                                android.util.Log.i(SwapTiming.TAG, "pixelcopy held ${bmp.width}x${bmp.height}")
+                                handoff()
+                            } else if (++tries < 4) {
+                                handler.postDelayed(this, 60)
+                            } else {
+                                android.util.Log.w(SwapTiming.TAG, "pixelcopy result=$result")
+                                handoff()
+                            }
+                        },
+                        handler,
+                    )
+                }
+            }
+            handler.post(attemptCopy)
+        } else {
+            handoff()
+        }
+    }
+
     fun startVidfastSwitch(height: Int, trigger: String = "rescue") {
         // Provisional resume point; replaced by the pre-cue target once the window is known.
         resumeAfterSwitchMs = latestPos
         prefetchTargetMs = 0L
+        // A previous swap's overlay player is now the adopted primary, so disown rather than release
+        // it, then clear the overlay so this swap starts from a clean surface.
+        if (standbyVisible) { standbyVisible = false; standbyPlayerState = null; coordinator?.disown(); coordinator = null }
         vidfastPin = height
         status = if (height >= 2160) "Resolving 4K (~12s)..."
                  else "resolving ${heightLabel(height)} source (~12s)..."
@@ -1601,26 +1685,22 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     // swap). The current source is still playing while this runs.
                     status = "source found (${got.elapsedMs / 1000}s) - buffering..."
                     val pfStart = android.os.SystemClock.elapsedRealtime()
+                    val variantUrl = EngineApi.renditionUrl(s.url, s.referer, height) ?: s.url
                     val pf = withContext(Dispatchers.IO) {
-                        // The minted URL is a MASTER. Resolve the target rendition first: prefetch
-                        // needs a MEDIA playlist (with #EXTINF) or it warms nothing.
-                        val variant = EngineApi.renditionUrl(s.url, s.referer, height) ?: s.url
-                        val playlist = SegmentWarmer.fetchPlaylist(variant, s.referer)
+                        // fetchPlaylist resolves a master if it is handed one, so this is safe even
+                        // when renditionUrl returns null.
+                        val playlist = SegmentWarmer.fetchPlaylist(variantUrl, s.referer, height)
                         if (playlist == null) {
                             SegmentWarmer.PrefetchResult(0, 0, 0, 0)
                         } else {
-                            // ALIGNED window: the playhead's own segment + lookahead. The old code
-                            // always started at 0 (measured offsetWaste=84 segments).
-                            val posAtPrefetch = latestPos
-                            val w = SwapPolicy.prefetchWindow(playlist, posAtPrefetch)
-                            prefetchTargetMs = SwapPolicy.precueTargetMs(playlist, posAtPrefetch)
-                            val httpFactory = OkHttpDataSource.Factory(HttpEngine.client)
-                                .setDefaultRequestProperties(
-                                    mapOf("Referer" to (s.referer ?: "")),
-                                )
-                            val cacheFactory = SwapCache.dataSourceFactory(httpFactory)
+                            // ALIGNED window around the live playhead (the old code always used 0).
+                            val w = SwapPolicy.prefetchWindow(playlist, latestPos)
+                            val cacheFactory = SwapCache.dataSourceFactory(
+                                OkHttpDataSource.Factory(HttpEngine.client)
+                                    .setDefaultRequestProperties(mapOf("Referer" to (s.referer ?: ""))),
+                            )
                             SegmentWarmer.prefetch(
-                                variant, s.referer,
+                                variantUrl, s.referer,
                                 fromSegment = w.first,
                                 count = w.last - w.first + 1,
                                 cacheFactory = cacheFactory,
@@ -1634,20 +1714,94 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                         "swap-prefetch from=$playheadSeg segs=${pf.segments} bytes=${pf.bytes} " +
                             "total=${pf.segmentsTotal} targetMs=$prefetchTargetMs",
                     )
-                    extraCandidate = EngineApi.Candidate(
+                    val cand = EngineApi.Candidate(
                         "vidfast-direct", s.url, s.referer,
                         "application/x-mpegURL", s.headers,
                     )
-                    // Sample the resume point AT handoff, not at trigger: a ~8 s prefetch elapses in
+                    // Sample the resume point AT handoff, not at trigger: an ~8 s prefetch elapses in
                     // between and the old player keeps advancing, so a trigger-time value rewinds by
-                    // the whole prefetch (measured pos_drift -8043 at baseline). This is the freshest
-                    // moment the position is available before the new player is installed.
-                    resumeAfterSwitchMs = latestPos
-                    timing.handoff(latestPos)
-                    timing.applied()
-                    swapTargetAttempt = attempt + 1
-                    attempt += 1
-                    status = "source found (${got.elapsedMs / 1000}s) - playing..."
+                    // the whole prefetch (measured pos_drift -8043 at baseline).
+                    val handoffPos = latestPos
+                    resumeAfterSwitchMs = handoffPos
+                    timing.handoff(handoffPos)
+
+                    // Try the zero-blackout standby first. It runs two decoders briefly, so it is
+                    // gated on the probe; at 4K this box is marginal and may refuse.
+                    val want = PlayerPrefs.quality(context) ?: height
+                    val w = if (want >= 2160) 3840 else 1920
+                    val h = if (want >= 2160) 2160 else 1080
+                    val instances = DeviceCapabilities.maxVideoInstances("video/avc", w, h)
+                    // Two decoder instances at the TARGET size is the only requirement. The emulator
+                    // has no 4K support but does run two 1080p instances, so requiring 4K-support
+                    // would wrongly disable standby there.
+                    val canStandby = instances >= 2 && !qaForceFallback
+                    android.util.Log.i(
+                        SwapTiming.TAG,
+                        "swap-handoff ${w}x$h instances=$instances allowStandby=$canStandby",
+                    )
+                    // Pre-cue a little AHEAD of the live position, computed AT handoff (not at
+                    // prefetch time, where an ~10 s prefetch leaves it stale and B would resume
+                    // 10 s behind). 3.5 s is inside the warm window's forward margin.
+                    val proposedTarget = handoffPos + SwapPolicy.PRECUE_AHEAD_MS
+
+                    val coord = SwapCoordinator(
+                        context = context,
+                        allowStandby = canStandby,
+                        dsFactoryFor = { c ->
+                            OkHttpDataSource.Factory(HttpEngine.client)
+                                .setDefaultRequestProperties(
+                                    mapOf("Referer" to (c.referer ?: "")).plus(c.headers)
+                                        .filterKeys { !it.equals("Host", true) && !it.equals("Content-Length", true) },
+                                )
+                        },
+                        mediaItemFor = { c -> buildMediaItem(c.url, emptyList(), c.mimeType) },
+                        onCommitted = { b ->
+                            // B has a frame: show it, start it, and release A. B is a bare player
+                            // (no PlayerScreen), so the pin and audio are applied here.
+                            b.volume = 1f
+                            b.playWhenReady = true
+                            if (height > 0) {
+                                b.trackSelectionParameters = b.trackSelectionParameters.buildUpon()
+                                    .setMaxVideoSize(height * 16 / 9, height)
+                                    .setMinVideoSize(0, 0)
+                                    .setMaxVideoBitrate(Int.MAX_VALUE)
+                                    .build()
+                            }
+                            // The adopted player becomes the primary one, so the commit just needs to
+                            // increment the key: that rebinds the primary SurfaceView to B and
+                            // disposes A. No overlay is needed after the flip.
+                            // Reveal the overlay FIRST: at this instant B's frame is already decoded
+                            // and B is the visible source, so blackout starts from here (~0). Only
+                            // then bump the key that rebuilds the player slot around B.
+                            standbyVisible = true
+                            adoptedPlayer = b
+                            extraCandidate = cand
+                            standbyCandidate = cand
+                            swapTargetAttempt = attempt + 1
+                            timing.applied()
+                            attempt += 1
+                            status = "source found (${got.elapsedMs / 1000}s) - playing..."
+                        },
+                        onFallback = { reason -> runFallback(reason, cand, handoffPos) },
+                    )
+                    coordinator = coord
+                    val ok = coord.startStandby(cand, proposedTarget)
+                    standbyPlayerState = coord.standbyPlayer
+                    if (!ok) {
+                        runFallback("unavailable", cand, handoffPos)
+                    } else {
+                        // If B never renders, fall back rather than leave the picture on A forever
+                        // while the user waits for a swap that will not come.
+                        scope.launch {
+                            // 45 s: on the emulator's slow CDN a 1080p standby takes ~30 s to reach a
+                            // first frame (prefetch alone measured ~20 s). The fallback still holds
+                            // the frame, so a long wait is safe; a short one just loses the race.
+                            kotlinx.coroutines.delay(45_000)
+                            if (swapTiming != null && standbyPlayerState != null) {
+                                runFallback("timeout", cand, latestPos)
+                            }
+                        }
+                    }
                 } else {
                     // Nothing else to try: say so instead of leaving the viewer on a frozen picture.
                     status = "no alternative source (${got.detail.take(40)})"
@@ -1728,6 +1882,11 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 referer = current.referer,
                 mimeType = current.mimeType,
                 extraHeaders = current.headers,
+                adoptedPlayer = adoptedPlayer,
+                standbyPlayer = standbyPlayerState,
+                standbyVisible = standbyVisible,
+                heldFrame = heldFrameBitmap,
+                onSurface = { primarySurface = it },
                 onStreamMax = { max ->
                     // 4K is worth the vidfast mint when the user asked for it and the cached
                     // source cannot deliver it. Two ways to act on that:
@@ -1767,6 +1926,9 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             SwapTiming.emit(t, "committed")
                             swapTiming = null
                         }
+                        // PixelCopy path: the new stream is up, so the held frame can go. Not
+                        // recycled - Compose may read it once more this frame.
+                        if (heldFrameBitmap != null) heldFrameBitmap = null
                     }
                 },
                 onRescueAt = { height ->
@@ -2026,9 +2188,11 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
  * 480p/720p/1080p selectable in the quality menu.
  */
 private const val AUTO_MAX_BITRATE = 4_500_000
-
 /** Seconds the "up next" card waits before rolling on to the following episode. */
 private const val UP_NEXT_SECONDS = 10
+
+/** Set by the `forceFallback` QA extra: skip the standby handoff so the PixelCopy path runs. */
+private var qaForceFallback = false
 
 /** Which in-player menu is open. */
 private sealed interface PlayerMenu {
@@ -2115,6 +2279,14 @@ private fun NativePlayer(
     onRequestVidfast: (Int) -> Unit = {},
     /** This player rendered its first frame, at the given position (completes swap timing). */
     onFirstFrame: (Long) -> Unit = {},
+    /** A prepared standby player to adopt instead of building one (zero-blackout handoff). */
+    adoptedPlayer: ExoPlayer? = null,
+    /** Standby player to render in the overlay surface, if a handoff is in flight. */
+    standbyPlayer: ExoPlayer? = null,
+    standbyVisible: Boolean = false,
+    heldFrame: android.graphics.Bitmap? = null,
+    /** The primary surface was created/changed, so PixelCopy has a target. */
+    onSurface: (android.view.SurfaceView?) -> Unit = {},
     subtitles: List<EngineApi.Subtitle>,
     startPositionMs: Long,
     onReady: () -> Unit,
@@ -2132,7 +2304,10 @@ private fun NativePlayer(
     // 2160p-class playback needs different buffer/decoder treatment than 720p.
     val wantsUhd = (savedQuality ?: 0) >= 1440
     val exoPlayer = remember(attemptKey) {
-        ExoPlayer.Builder(context)
+        // A standby commit already has a prepared, playing player - adopt it instead of building a
+        // fresh one (which would drop the decoded frame the whole handoff exists to preserve).
+        adoptedPlayer?.let { it }
+            ?: ExoPlayer.Builder(context)
             // Buffer generously. Measured on this Fire TV: the cinesrc CDN serves 8 s fMP4
             // segments at ~5.7 Mbps for 1080p, and the WiFi link sits right at that edge, so
             // the default 50 s buffer kept running dry and the ABR flapped 1080p<->720p (each
@@ -2436,8 +2611,11 @@ private fun NativePlayer(
                 onError(error.errorCodeName)
             }
         })
-        exoPlayer.setMediaSource(sourceFactory.createMediaSource(buildMediaItem(hlsUrl, subtitles, mimeType)))
-        exoPlayer.prepare()
+        if (adoptedPlayer == null) {
+            // Adopted standby players already have their media source prepared and playing.
+            exoPlayer.setMediaSource(sourceFactory.createMediaSource(buildMediaItem(hlsUrl, subtitles, mimeType)))
+            exoPlayer.prepare()
+        }
 
         // A saved 1080p/4K preference starts on that rendition, which on a cold CDN is exactly
         // the case that used to stall. Warm its segments in the background immediately, so the
@@ -2999,17 +3177,81 @@ private fun NativePlayer(
                     }
                 },
         ) {
-            // Rebind the surface on every attempt: after a failover there is a NEW ExoPlayer and
-            // the old PlayerView would keep the released one (rendering a black frame).
+            // Primary (A) surface. A SurfaceView is used directly rather than a PlayerView so the
+            // coordinator can PixelCopy from it, and so a standby player can sit in front of it
+            // with its own z-order instead of relying on View.alpha (which does not composite a
+            // SurfaceView - an "invisible" SurfaceView still punches through).
+            //
+            // A is only re-keyed when the attempt changes, and a standby commit adopts its player
+            // without changing the key, so a normal standby swap never tears this view down.
+            // Primary (A). PlayerView, not a bare SurfaceView: it owns the aspect handling (a bare
+            // SurfaceView stretched the picture into a 242 px band). PixelCopy targets its
+            // underlying video SurfaceView.
             key(attemptKey) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
                         PlayerView(ctx).apply {
-                            useController = false   // ours is D-pad friendly and always reachable
+                            useController = false
+                            (videoSurfaceView as? android.view.SurfaceView)?.let { onSurface(it) }
                         }
                     },
-                    update = { view -> view.player = exoPlayer },
+                    update = { view ->
+                        // Detach the primary while the standby overlay owns B, otherwise two views
+                        // both attach to the one player and the picture goes black.
+                        view.player = if (standbyVisible) null else exoPlayer
+                    },
+                )
+            }
+            // Standby (B) overlay. A PlayerView (it handles its own surface/aspect); alpha 0 until B
+            // renders so it never shows a black rectangle over the playing picture.
+            //
+            // alpha, not INVISIBLE: an INVISIBLE SurfaceView never gets its surface created, so B
+            // could never render its first frame (measured: state=READY, firstFrame never fired,
+            // 20 s timeout -> fallback every time).
+            val b = standbyPlayer
+            if (b != null) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        // AndroidView gives wrap-content, which let the overlay render small.
+                        // Host the PlayerView in a MATCH_PARENT FrameLayout so it fills exactly
+                        // like the primary does.
+                        android.widget.FrameLayout(ctx).apply {
+                            layoutParams = android.view.ViewGroup.LayoutParams(
+                                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            )
+                            alpha = 0f
+                            val pv = PlayerView(ctx).apply {
+                                useController = false
+                                layoutParams = android.widget.FrameLayout.LayoutParams(
+                                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                                )
+                                (videoSurfaceView as? android.view.SurfaceView)?.setZOrderMediaOverlay(true)
+                                player = b
+                            }
+                            addView(pv)
+                        }
+                    },
+                    update = { view ->
+                        view.alpha = if (standbyVisible) 1f else 0f
+                        (view as? android.widget.FrameLayout)
+                            ?.getChildAt(0)?.let { c ->
+                                val pv = c as? PlayerView
+                                if (pv != null && pv.player !== b) pv.player = b
+                            }
+                    },
+                )
+            }
+            // Held frame for the PixelCopy path, over everything.
+            heldFrame?.let { bmp ->
+                androidx.compose.foundation.Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = androidx.compose.ui.layout.ContentScale.FillBounds,
+                    modifier = Modifier.fillMaxSize(),
                 )
             }
         }
