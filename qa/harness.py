@@ -93,17 +93,30 @@ class Dev:
 
 # ---------------------------------------------------------------- freshness
 def last_player(dev):
-    """Most recent `player ...` line as a dict, or None."""
+    """Most recent `player ...` line with a real frame size, else the most recent line.
+
+    After a source swap two player instances briefly coexist and the old one keeps ticking while
+    frozen at state=1 with rend=-, so the NEWEST line can describe a dead player. On the TV that made
+    a playing 4K picture look stalled. Prefer the newest line that actually reports a rendition.
+    """
     lines = [l for l in dev.log().splitlines() if "player attempt=" in l]
     if not lines:
         return None
-    m = re.search(
-        r"player attempt=(\d+) backend=(\S+) host=(\S+) state=(\d+) pwr=(\w+) pos=(\d+) buf=(\d+) rend=(\S+)",
-        lines[-1])
-    if not m:
-        return None
-    return dict(attempt=int(m.group(1)), backend=m.group(2), host=m.group(3), state=int(m.group(4)),
-                pwr=m.group(5) == "true", pos=int(m.group(6)), buf=int(m.group(7)), rend=m.group(8))
+    pat = (r"player attempt=(\d+) backend=(\S+) host=(\S+) state=(\d+) pwr=(\w+) "
+           r"pos=(\d+) buf=(\d+) rend=(\S+)")
+
+    def parse(line):
+        m = re.search(pat, line)
+        if not m:
+            return None
+        return dict(attempt=int(m.group(1)), backend=m.group(2), host=m.group(3), state=int(m.group(4)),
+                    pwr=m.group(5) == "true", pos=int(m.group(6)), buf=int(m.group(7)), rend=m.group(8))
+
+    for line in reversed(lines):
+        p = parse(line)
+        if p and p["rend"] != "-":
+            return p
+    return parse(lines[-1])
 
 
 def status_text(dev):
@@ -193,8 +206,9 @@ def launch_home(dev, quality=0):
     dev.shell("am", "force-stop", "com.ivriir.tv"); time.sleep(2)
     dev.clear_log()
     dev.shell("am", "start", "-n", "com.ivriir.tv/.MainActivity", "--ei", "setQuality", str(quality))
-    time.sleep(8)
-    for _ in range(6):
+    time.sleep(9)
+    # Each dump costs ~4 s on the TV, so cap the polling: Home loads well inside the first sleep.
+    for _ in range(3):
         xml = dump_xml(dev)
         if "Continue watching" in xml or "Trending" in xml:
             return
@@ -261,30 +275,62 @@ def focused_bounds(dev):
     return tuple(int(m.group(i)) for i in range(1, 5)) if m else None
 
 
-def focus_card(dev, target_xy, tries=12):
-    """D-pad focus onto the card at `target_xy`, verified by the focused node's bounds.
+def _geom(xml):
+    """(focused_bounds, card_centres) from one dump. card_centres derive the on-screen pitch."""
+    fb = None
+    m = (re.search(r'<node [^>]*focused="true"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml) or
+         re.search(r'<node [^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"[^>]*focused="true"', xml))
+    if m:
+        fb = tuple(int(m.group(i)) for i in range(1, 5))
+    xs = []
+    for c in re.finditer(r'content-desc="[^"]+"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml):
+        xs.append((int(c.group(1)) + int(c.group(3))) // 2)
+    return fb, sorted(xs)
 
-    The Search button sits top-right; UP from the first grid row lands on it and OK then opens
-    Search instead of a title. So a focus above the grid is treated as "outside the grid" and the
-    walk goes DOWN back into it.
+
+def focus_card(dev, target_xy, rounds=3):
+    """D-pad focus onto the card at `target_xy`.
+
+    A TV accessibility dump costs ~4 s, so stepping one key per dump is far too slow (measured 47 s
+    and still 68 px off). Instead this dumps ONCE, derives the card pitch from the on-screen card
+    centres, presses the whole distance in one go, and verifies with a single dump - at most
+    `rounds` corrections.
     """
     tx, ty = target_xy
-    for _ in range(tries):
-        b = focused_bounds(dev)
-        if b is None:
+    for _ in range(rounds):
+        fb, xs = _geom(dump_xml(dev))
+        if fb is None:
             dev.key(20, 300); continue
+        b = fb
         cy, cx = (b[1] + b[3]) // 2, (b[0] + b[2]) // 2
-        if cy < 200:                             # on the header/Search button, outside the grid
-            dev.key(20, 400)
-        elif abs(cy - ty) > 120:                 # wrong row, and inside the grid
-            dev.key(20 if cy < ty else 19, 350)
-        elif cx < tx - 60:
-            dev.key(22, 250)
-        elif cx > tx + 60:
-            dev.key(21, 250)
+        if cy < 200:                                  # on the header/Search button
+            dev.key(20, 400); continue
+        # Row first.
+        if abs(cy - ty) > 100:
+            steps = max(1, round(abs(cy - ty) / max(1, b[3] - b[1] + 24)))
+            for _ in range(min(steps, 6)):
+                dev.key(20 if cy < ty else 19, 200)
+            continue
+        # Column: pitch from the dump, or the focused card's own width if only one is listed.
+        pitch = None
+        if len(xs) >= 2:
+            deltas = [b - a for a, b in zip(xs, xs[1:]) if b - a > 50]
+            if deltas:
+                pitch = sorted(deltas)[len(deltas) // 2]
+        pitch = pitch or max(1, b[2] - b[0] + 8)
+        if cx < tx - 40:
+            for _ in range(min(max(1, round((tx - cx) / pitch)), 8)):
+                dev.key(22, 170)
+        elif cx > tx + 40:
+            for _ in range(min(max(1, round((cx - tx) / pitch)), 8)):
+                dev.key(21, 170)
         else:
             return True
-    return False
+    # Final confirmation with a wider tolerance.
+    fb, _ = _geom(dump_xml(dev))
+    if fb is None:
+        return False
+    return abs(((fb[0] + fb[2]) // 2) - tx) <= 120 and abs(((fb[1] + fb[3]) // 2) - ty) <= 140
 
 
 def tap(dev, xy):

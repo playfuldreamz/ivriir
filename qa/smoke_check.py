@@ -48,32 +48,38 @@ def percentages(dev, shots):
     pass
 
 
-def pick_quality(dev, height):
-    """Open the Quality list from playback and choose the row starting with `<height>p`.
+def _rows(dev):
+    return re.findall(r'text="((?:Auto|\d+p)[^"]*)"', dump_xml(dev))
 
-    Verified key sequence: DOWN raises the controls bar (Quality: <current>), RIGHT focuses the
-    Quality control, OK opens the row list. The rows are then ordered Auto, 2160p, 1080p, 720p,
-    480p and the selection starts at index 0, so step DOWN to the label and confirm.
+
+def pick_quality(dev, height):
+    """Open the Quality list and choose the row starting with `<height>p`.
+
+    Returns (chosen, rows_seen): `chosen` is False when the live source's ladder has no such rung,
+    which is normal - a vixsrc fallback tops out at 720p and offers no 1080p row at all.
+
+    Key sequence: DOWN raises the controls bar, RIGHT focuses the Quality control, OK opens the
+    list. If the OSD is already open (a previous call left it up) DOWN only moves within it, so the
+    list is detected first and the clamping keys skipped. The list opens AT the current selection,
+    so it is clamped to the top before counting down.
     """
-    dev.key(20, 1000)                       # controls bar
-    dev.key(22, 400)                        # Quality control
-    dev.key(23, 900)                        # open the list
-    rows = []
-    for _ in range(6):                     # the list paints a beat after OK
-        rows = re.findall(r'text="((?:Auto|\d+p)[^"]*)"', dump_xml(dev))
-        if rows:
-            break
-        time.sleep(0.5)
+    rows = _rows(dev)
+    if not any(r.startswith(f"{height}p") for r in rows) and not any(r.startswith("Auto") for r in rows):
+        rows = []
+        for _ in range(3):                  # not open yet: raise bar, focus Quality, open list
+            dev.key(20, 900); dev.key(22, 400); dev.key(23, 900)
+            rows = _rows(dev)
+            if rows:
+                break
     idx = next((i for i, t in enumerate(rows) if t.startswith(f"{height}p")), None)
     if idx is None:
-        return False
-    # The list opens AT the current selection, so clamp to the top before counting down.
+        return False, rows
     for _ in range(len(rows)):
         dev.key(19, 140)
     for _ in range(idx):
         dev.key(20, 260)
     dev.key(23, 1600)
-    return True
+    return True, rows
 
 
 def main():
@@ -117,37 +123,39 @@ def main():
     results.append(s.report())
 
     # ---------------- 3. 1080p really decodes
-    # The real user path from PARITY.md: open a title, PLAY, Quality menu, pick 1080p. Breaking Bad
-    # is used because its ladder actually carries 1080p (measured earlier: rend=1920x1080).
+    # Home always leaves focus on a card, so this needs NO finder and NO navigation - just OK. That
+    # matters on the TV, where each accessibility dump costs ~4 s. The live source decides the
+    # ladder (a vixsrc fallback tops out at 720p, no 1080p row), so retry from a different card
+    # until one's ladder offers 1080p.
     s = Step("3 1080p decode")
-    launch_home(dev)
-    hit = None
-    for _ in range(4):                      # rows can still be painting after launch
-        hit = find_card(dev, "Breaking Bad") or first_card(dev)
-        if hit:
-            break
-        time.sleep(2)
-    s.check(bool(hit), f"found a title to open: {hit[0] if hit else None}")
-    if hit:
-        focus_card(dev, hit[1])
-        dev.key(23, 1500)                  # open Detail, or straight to playback for a resume card
-        time.sleep(5)
+    good = ("1920x1080", "1998x1080", "1920x1088")
+    decided = False
+    st = None
+    for attempt in range(3):
+        launch_home(dev)
+        for _ in range(attempt):            # vary which card is focused
+            dev.key(22, 250)
+        dev.key(23, 1600); time.sleep(5)    # open Detail, or straight to playback on a resume card
         xml = dump_xml(dev)
-        if 'text="PLAY"' in xml:           # on Detail: start it
-            dev.key(23, 1500)
-            time.sleep(6)
-        pick_quality(dev, 1080)
-        st = None
-        for _ in range(15):                # up to ~45 s: the rendition has to load and decode
+        if 'text="PLAY"' in xml:
+            dev.key(23, 1600); time.sleep(7)
+        chosen, rows = pick_quality(dev, 1080)
+        s.notes.append(f"try {attempt+1} ladder: {[r.split(' ')[0] for r in rows]}")
+        if not chosen:
+            continue
+        decided = True
+        for _ in range(12):                 # up to ~36 s
             time.sleep(3)
             st = last_player(dev)
-            if st and st["rend"] in ("1920x1080", "1998x1080", "1920x1088"):
+            if st and st["rend"] in good:
                 break
-        s.check(bool(st), "player diag line present")
-        if st:
-            s.check(st["rend"] in ("1920x1080", "1998x1080", "1920x1088"),
-                    f"rend is 1080-class: {st['rend']}")
-            s.check(st["state"] == 3 or st["pos"] > 0, f"playing (state={st['state']} pos={st['pos']})")
+        if st and st["rend"] in good:
+            break
+    s.check(decided, "a source offered a 1080p row")
+    s.check(bool(st), "player diag line present")
+    if st:
+        s.check(st["rend"] in good, f"rend is 1080-class: {st['rend']}")
+        s.check(st["state"] == 3 or st["pos"] > 0, f"playing (state={st['state']} pos={st['pos']})")
     shots.append(dev.shot(os.path.join(OUT, "03-1080p.png")))
     results.append(s.report())
 
@@ -158,17 +166,26 @@ def main():
     # and pinned", and the decode itself is a known emulator gap (pc-emulator/PARITY.md).
     physical = bool(re.match(r"^\d{1,3}(\.\d{1,3}){3}:\d+$", serial))
     s = Step("4 2160p" + (" decode" if physical else " mint/pin (emulator cannot decode 4K)"))
-    s.check(pick_quality(dev, 2160), "2160p row selected")
+    chosen4k, _ = pick_quality(dev, 2160)
+    s.check(chosen4k, "2160p row selected")
+    # A 4K mint is ~12 s, then the swap has to fill a 4K buffer before the first frame - measured
+    # ~45 s of LOADING on the TV, so allow ~180 s. Accept the frame from the player line OR a media
+    # load line: the swapped-in player's own ticker starts only after its first frame.
     got = None
-    for _ in range(30):                     # up to ~90 s: mint, swap, and emulator reject+fallback
+    seen_4k = False
+    for _ in range(60):                     # up to ~180 s
         time.sleep(3)
+        log_now = dev.log()
+        if "rend=3840x2160" in log_now:
+            seen_4k = True
         got = last_player(dev)
-        if got and (got["rend"] == "3840x2160" or (not physical and got["rend"] != "-")):
+        if seen_4k or (got and (got["rend"] == "3840x2160" or (not physical and got["rend"] != "-"))):
             break
     log = dev.log()
+    hw = "HW" if re.search(r"4K\.HW\.video", log) else ("SW" if re.search(r"4K\.SW\.video", log) else "?")
     if physical:
-        s.check(bool(got) and got["rend"] == "3840x2160",
-                f"rend is 3840x2160: {got['rend'] if got else 'no line'}")
+        s.check(seen_4k, f"a 3840x2160 frame was decoded (last rend={got['rend'] if got else 'none'})")
+        s.check(hw != "SW", f"4K decoded on the hardware codec (codec={hw})")
     else:
         s.check(bool(got) and got["rend"] != "-",
                 f"stream alive after 2160p switch (rend={got['rend'] if got else 'no line'})")
@@ -195,21 +212,30 @@ def main():
     # ---------------- 6. cold start + failover
     # The origin cannot be forced cold (the CDN warms), so a failover word is opportunistic: the
     # hard requirement is that a fresh play reaches video on a live backend with no rebuffers.
-    s = Step("6 cold failover")
+    # Uses the first Home card, since a fixed tmdb may have rotated off the catalogue.
+    s = Step("6 cold start")
     dev.shell("am", "force-stop", QD); time.sleep(2)
     dev.clear_log()
-    dev.shell("am", "start", "-n", f"{QD}/.MainActivity", "--ei", "vidfastPlay", str(HD_TMDB))
-    time.sleep(25)
-    st = last_player(dev)
-    s.check(bool(st) and st["pos"] > 0, f"playback reached video (pos={st['pos'] if st else 0})")
-    if st:
-        s.check(st["backend"] not in ("-", ""), f"live backend: {st['backend']}")
+    launch_home(dev)
+    dev.key(23, 1600); time.sleep(6)
+    xml = dump_xml(dev)
+    if 'text="PLAY"' in xml:
+        dev.key(23, 1600)
+    got = None
+    for _ in range(20):                     # up to ~60 s to reach video
+        time.sleep(3)
+        got = last_player(dev)
+        if got and got["pos"] > 0:
+            break
+    s.check(bool(got) and got["pos"] > 0, f"playback reached video (pos={got['pos'] if got else 0})")
+    if got:
+        s.check(got["backend"] not in ("-", ""), f"live backend: {got['backend']}")
     log = dev.log().lower()
     fired = [k for k in ("vixsrc-direct", "auto-resume", "source stalled", "rescue") if k in log]
     s.notes.append(("INFO" if not fired else "PASS") +
                    f": failover signal {'seen: ' + str(fired) if fired else 'not needed (warm origin)'}")
     s.check(not re.search(r"rebufferStart", dev.log()), "no rebuffers")
-    shots.append(dev.shot(os.path.join(OUT, "06-failover.png")))
+    shots.append(dev.shot(os.path.join(OUT, "06-start.png")))
     results.append(s.report())
 
     print("\n" + "=" * 52)
