@@ -1478,10 +1478,10 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     val attempts = remember(request.candidates, request.hlsUrl, request.hlsReferer, request.hlsMimeType) {
         if (request.candidates.isNotEmpty()) {
             request.candidates.map {
-                PlayAttempt(it.url, it.referer ?: "https://embed.vidrift.net/", it.mimeType, it.headers)
+                PlayAttempt(it.backend, it.url, it.referer ?: "https://embed.vidrift.net/", it.mimeType, it.headers)
             }
         } else if (request.hlsUrl != null) {
-            listOf(PlayAttempt(request.hlsUrl, request.hlsReferer ?: "https://embed.vidrift.net/", request.hlsMimeType))
+            listOf(PlayAttempt(request.provider, request.hlsUrl, request.hlsReferer ?: "https://embed.vidrift.net/", request.hlsMimeType))
         } else {
             emptyList()
         }
@@ -1528,7 +1528,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     val allAttempts = remember(attempts, extraCandidate) {
         attempts + listOfNotNull(
             extraCandidate?.let {
-                PlayAttempt(it.url, it.referer ?: "https://vixsrc.to/", it.mimeType, it.headers)
+                PlayAttempt(it.backend, it.url, it.referer ?: "https://vixsrc.to/", it.mimeType, it.headers)
             },
         )
     }
@@ -1607,14 +1607,17 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
             Text(status, color = Color(0xFF8A8AA0), fontSize = 14.sp)
             Spacer(Modifier.width(16.dp))
             Text(
-                // The provider shown must be the one ACTUALLY playing: after a Quality-Menu
-                // switch to the 4K source, request.provider still says the original backend
-                // (measured: said "vixsrc (device)" while limesail.top served 3840x2160).
-                "via " + (allAttempts.getOrNull(attempt)?.let { a ->
-                    if (a.headers.isNotEmpty() || extraCandidate?.url == a.url) "vidfast-direct" else request.provider
-                } ?: request.provider) + (allAttempts.getOrNull(attempt)?.url?.let { u ->
-                    runCatching { android.net.Uri.parse(u).host }.getOrNull()?.let { " / $it" }
-                } ?: ""),
+                // The provider shown must be the one ACTUALLY playing, so it is read from the
+                // Candidate that is on screen right now.
+                //
+                // This used to be inferred: anything resolving to `extraCandidate` was labelled
+                // "vidfast-direct", which mislabelled every vixsrc rescue - measured on the
+                // emulator, the OSD read "via vidfast-direct / vixsrc.to" while vixsrc was clearly
+                // the source. A Candidate already carries its real backend, so use it.
+                "via " + (allAttempts.getOrNull(attempt)?.backend ?: request.provider) +
+                    (allAttempts.getOrNull(attempt)?.url?.let { u ->
+                        runCatching { android.net.Uri.parse(u).host }.getOrNull()?.let { " / $it" }
+                    } ?: ""),
                 color = Color(0xFF6F6F85),
                 fontSize = 14.sp,
             )
@@ -1996,6 +1999,8 @@ private fun android.content.Context.findActivity(): android.app.Activity? {
  * the WebView's own Referer/Origin/User-Agent on every request, not just a referer.
  */
 private data class PlayAttempt(
+    /** Real backend name from the Candidate, so the OSD can name the source actually playing. */
+    val backend: String,
     val url: String,
     val referer: String,
     val mimeType: String?,
