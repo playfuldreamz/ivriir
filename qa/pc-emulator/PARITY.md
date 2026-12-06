@@ -129,7 +129,54 @@ path must be re-run on the TV.**
   image runs near-native — good for UI work, but it also means timing-sensitive results (mint
   latency, load times) are optimistic vs the TV.
 
-## The short final smoke check before shipping
+## The exact 6-step physical Fire TV smoke check
+
+Emulator work covers the logic; these six steps cover the four areas the emulator cannot. Run
+them once, on `192.168.1.195:5555`, before shipping.
+
+```powershell
+. 'C:\Users\obose\Documents\Projects\Ivriir\qa\adb-target.ps1'
+$S = Resolve-AdbTarget -Target '192.168.1.195:5555' -AllowPhysical
+$adb = Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe'
+& $adb -s $S install -r 'C:\Users\obose\ivriir-build\app\outputs\apk\release\app-release.apk'
+```
+
+1. **Install and launch.** `adb -s $S shell am start -n com.ivriir.tv/.MainActivity`.
+   Pass = the app opens to Home. Fail = `INSTALL_FAILED_*`, or a crash on launch.
+
+2. **Home renders unclipped.** `adb -s $S exec-out screencap -p > home.jpg`, look at it.
+   Pass = poster cards show artwork **and** title, the row labels are readable, nothing is cut at
+   the top or bottom. This is the `0bbc2dd` fix under REAL Fire OS layout.
+
+3. **1080p really decodes.** Play any title → Quality → 1080p → wait → read the OSD.
+   `adb -s $S logcat -d -s IvriirDiag | Select-String 'rend='`
+   Pass = `rend=` shows a 1080-class frame (`1920x1080` or `1998x1080`) and stays there.
+   Fail = the OSD says 1080p but `rend=` stays 720p. (The emulator cannot distinguish this; its
+   software decoder hides it.)
+
+4. **4K really decodes — the one the emulator cannot do at all.**
+   Quality → `2160p - experimental` → confirm `vidfast: mint ... ok=true`, then
+   `Select-String 'rend=3840x2160'`.
+   Pass = nonzero loads at **3840x2160**, 0 `rebufferStart`, 0 `PlaybackException`.
+   Also: `Select-String 'headers sent'` must show `Accept,Origin,Referer,User-Agent`.
+   Fail = any 403/`BAD_HTTP_STATUS`, or the frame never leaves 720p.
+
+5. **Memory holds under 4K.** `adb -s $S shell dumpsys meminfo com.ivriir.tv | Select-String TOTAL`.
+   Pass = ~220 MB and no growth over 3 minutes. The emulator has multi-GB headroom and cannot
+   reproduce an OOM here.
+
+6. **Cold start + failover, at real WiFi speed.** Pick a title not played today, force-play it, and
+   within the first second `Select-String 'vixsrc-direct|auto-resume|source stalled'`.
+   Pass = playback reaches video and one of those appears, with 0 rebuffers afterwards.
+
+Sign off only when all 6 pass. Steps 3, 4 and 5 are the ones emulator evidence cannot substitute
+for; steps 1, 2 and 6 are confirmation of logic already proven on PC.
+
+## Earlier section — measured parity table
+
+Emulator work covers the logic; these six steps cover the four areas the emulator cannot. Run
+them once, on `192.168.1.195:5555`, before shipping.
+
 
 Everything above reduces to one short pass on the real TV, only when a change touches one of the
 four untrusted areas:
