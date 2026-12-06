@@ -2166,6 +2166,19 @@ private fun NativePlayer(
         }
     }
     var isPlaying by remember { mutableStateOf(true) }
+    // Playback state, tracked separately from isPlaying.
+    //
+    // `ExoPlayer.isPlaying` is FALSE while buffering (it requires a non-buffering state), so the OSD
+    // used to report "PAUSED" for a stream that was actively filling its buffer - measured on the
+    // emulator: the picture was visibly moving (frame diff 0.09-0.19) while the OSD read PAUSED.
+    // Reporting BUFFERING is both accurate and useful.
+    var playerState by remember { mutableStateOf(Player.STATE_IDLE) }
+    // True only while the USER has paused. Keyed on attemptKey so a source swap (which creates a
+    // fresh player) starts un-paused instead of inheriting a stale "user paused" flag.
+    var userPaused by remember(attemptKey) { mutableStateOf(false) }
+    var lastUserPauseAt by remember(attemptKey) { mutableStateOf(0L) }
+    // One-shot latch so the auto-resume fires once per stall, not on every 500 ms tick.
+    var autoResumed by remember(attemptKey) { mutableStateOf(false) }
     var position by remember { mutableStateOf(0L) }
     var duration by remember { mutableStateOf(0L) }
     // How far ahead the buffer has downloaded: the difference between "paused" and "about to
@@ -2402,9 +2415,47 @@ private fun NativePlayer(
     LaunchedEffect(Unit) {
         while (true) {
             isPlaying = exoPlayer.isPlaying
+            playerState = exoPlayer.playbackState
+            // Logged because "PAUSED while the picture moves" was a real, confusing report. These
+            // two are the whole truth: playbackState is STATE_BUFFERING during a stall, and
+            // playWhenReady is false when the player has genuinely been told to stop.
+            android.util.Log.i(
+                "IvriirDiag",
+                "pstate state=${exoPlayer.playbackState} pwr=${exoPlayer.playWhenReady} " +
+                    "isPlaying=${exoPlayer.isPlaying} items=${exoPlayer.mediaItemCount} userPaused=$userPaused " +
+                    "bufMs=${exoPlayer.bufferedPosition - exoPlayer.currentPosition}",
+            )
             position = exoPlayer.currentPosition.coerceAtLeast(0)
             val d = exoPlayer.duration
             duration = if (d == C.TIME_UNSET) 0 else d
+            // Resume a playback that stopped itself.
+            //
+            // Measured two stopping shapes: after a cold-origin stall the player sits in STATE_READY
+            // with playWhenReady FALSE and 90 s buffered, and after a source swap it sits in
+            // STATE_IDLE with playWhenReady FALSE and an EMPTY buffer while the playlists themselves
+            // load fine. Both look like the app froze.
+            //
+            // The gate is "no buffer at all" rather than "userPaused": with zero buffered bytes
+            // nothing can be playing, so resuming cannot override a real pause. A user pause keeps
+            // buffer in hand, so it is still respected.
+            val noBuffer = (exoPlayer.bufferedPosition - exoPlayer.currentPosition) <= 0
+            // Respect an explicit pause for a moment: give it 3 s before deciding it is a stall,
+            // otherwise pressing OK at an empty buffer would be undone by the very next tick.
+            val pausedLongEnough = !userPaused ||
+                (System.currentTimeMillis() - lastUserPauseAt) > 3_000
+            if (!exoPlayer.playWhenReady && exoPlayer.mediaItemCount > 0 &&
+                (exoPlayer.playbackState == Player.STATE_IDLE || noBuffer) &&
+                !autoResumed && pausedLongEnough
+            ) {
+                autoResumed = true
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "pstate auto-resume (state=${exoPlayer.playbackState} noBuffer=$noBuffer userPaused=$userPaused)",
+                )
+                exoPlayer.play()
+            }
+            // Re-arm once playback has actually started, so a later stall is recovered too.
+            if (exoPlayer.playWhenReady && exoPlayer.isPlaying) autoResumed = false
             buffered = exoPlayer.bufferedPosition.coerceAtLeast(0)
             warmPosMs.set(position)
             audioLang = currentAudioLanguage(exoPlayer)
@@ -2720,7 +2771,13 @@ private fun NativePlayer(
                                 controlsActive ->
                                     if (controlIndex == 0) openSubtitleMenu() else openQualityMenu()
                                 else -> {
-                                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                    // Decided on playWhenReady, not isPlaying: isPlaying is false
+                                    // while buffering, so one OK during a stall used to look like
+                                    // "playing" and PAUSE a stream that was already filling.
+                                    if (exoPlayer.playWhenReady) {
+                                        exoPlayer.pause(); userPaused = true
+                                        lastUserPauseAt = System.currentTimeMillis()
+                                    } else { exoPlayer.play(); userPaused = false }
                                     bump()
                                 }
                             }
@@ -2806,7 +2863,13 @@ private fun NativePlayer(
             ) {
                 Text(
                     (warming ?: "") + (if (warming != null) "  -  " else "") +
-                        "${if (isPlaying) "PLAYING" else "PAUSED"}  -  subs: ${if (subsOn) "on" else "off"}" +
+                        // Three distinct states, because "PAUSED" covered two of them wrongly:
+                        //   * isPlaying           -> genuinely rendering frames
+                        //   * playWhenReady, idle -> wants to play but has nothing buffered yet
+                        //                            (measured after a source swap: the OSD said
+                        //                            PAUSED while the next frame was loading)
+                        //   * otherwise           -> actually paused
+                        "${if (isPlaying) "PLAYING" else if (exoPlayer.playWhenReady) "LOADING" else "PAUSED"}  -  subs: ${if (subsOn) "on" else "off"}" +
                         "  -  audio: $audioLang  -  quality: ${currentQuality?.let(::heightLabel) ?: "auto"}" +
                         "  -  left/right = 10s  -  OK = play/pause  -  down = controls",
                     color = Color(0xFFE8E8F0),
