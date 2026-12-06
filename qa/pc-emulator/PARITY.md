@@ -131,8 +131,21 @@ path must be re-run on the TV.**
 
 ## The exact 6-step physical Fire TV smoke check
 
-Emulator work covers the logic; these six steps cover the four areas the emulator cannot. Run
-them once, on `192.168.1.195:5555`, before shipping.
+Emulator work covers the logic; these six steps cover the four areas the emulator cannot.
+
+**Automated:** `qa/smoke_check.py` runs exactly these six steps, asserts on evidence a machine can
+read (screenshots, the `player` diag line, logcat, meminfo) and exits non-zero on any FAIL. Run it
+on the TV once you are ready to take the screen:
+
+```powershell
+$env:IVRIIR_ADB_TARGET = '192.168.1.195:5555'
+py qa\smoke_check.py --allow-physical
+```
+
+It is verified end to end on `emulator-5554` (OVERALL PASS). On the TV step 4 tightens from the
+emulator's "2160p minted, stream survived" tolerance to a hard `rend=3840x2160`.
+
+Step by step (the script does all of this; kept for doing it by hand):
 
 ```powershell
 . 'C:\Users\obose\Documents\Projects\Ivriir\qa\adb-target.ps1'

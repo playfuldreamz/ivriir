@@ -56,6 +56,9 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -781,6 +784,16 @@ private fun PosterCard(
         colors = CardDefaults.colors(containerColor = Color(0xFF14141C)),
         modifier = Modifier
             .width(190.dp)
+            // A stable handle for automated tests.
+            //
+            // uiautomator reports the FOCUSED Compose node as the header, so a harness had to open
+            // cards one by one and read the Detail screen to learn what it had selected - a ~7 min
+            // walk with blind BACK -> sleep -> RIGHT steps. This tag makes the card addressable
+            // directly: "card:<tmdbId>". contentDescription carries the title for the same reason.
+            .semantics(mergeDescendants = true) {
+                testTag = "card:${item.tmdbId}"
+                contentDescription = item.title
+            }
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
     ) {
         Column {
@@ -1679,6 +1692,8 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             else if (allAttempts.getOrNull(attempt)?.url?.let { u -> u.contains("goldenkite.top") || u.contains("rapidbrook.top") } == true) 2160
                             else 0,
                 warmJob = warmJob,
+                diagBackend = current.backend,
+                diagHost = (runCatching { android.net.Uri.parse(current.url).host }.getOrNull() ?: "-"),
                 onRescueAt = { height ->
                     // Cold cinesrc cannot sustain `height`: mint vidfast (different CDN) pinned to
                     // it and swap. The current picture keeps playing until the swap lands.
@@ -2028,6 +2043,9 @@ private fun NativePlayer(
     onRescueAt: ((Int) -> Unit)? = null,
     /** True when this playback is already running a VidfastDirect source. */
     alreadyVidfast: Boolean = false,
+    /** Backend and host of the source on screen, for the `player` diagnostic line. */
+    diagBackend: String = "-",
+    diagHost: String = "-",
     /** Ask the parent to switch this title to VidfastDirect (Quality Menu entry, ~12 s). */
     onRequestVidfast: () -> Unit = {},
     subtitles: List<EngineApi.Subtitle>,
@@ -2179,6 +2197,8 @@ private fun NativePlayer(
     var lastUserPauseAt by remember(attemptKey) { mutableStateOf(0L) }
     // One-shot latch so the auto-resume fires once per stall, not on every 500 ms tick.
     var autoResumed by remember(attemptKey) { mutableStateOf(false) }
+    // Throttle for the single harness-facing `player` line.
+    var lastStatusLogAt by remember { mutableStateOf(0L) }
     var position by remember { mutableStateOf(0L) }
     var duration by remember { mutableStateOf(0L) }
     // How far ahead the buffer has downloaded: the difference between "paused" and "about to
@@ -2425,6 +2445,24 @@ private fun NativePlayer(
                     "isPlaying=${exoPlayer.isPlaying} items=${exoPlayer.mediaItemCount} userPaused=$userPaused " +
                     "bufMs=${exoPlayer.bufferedPosition - exoPlayer.currentPosition}",
             )
+            // The single line a harness can rely on.
+            //
+            // Everything a test needs in ONE predictable shape, emitted on EVERY tick rather than
+            // only when a segment happens to load: `load#` lines only appear on fetches, so with a
+            // 90 s buffer a log-only harness saw 90 s of silence and called it a stall.
+            // Fields: attempt, backend, host, state, pwr, pos, buf, rend.
+            if (System.currentTimeMillis() - lastStatusLogAt > 1_000) {
+                lastStatusLogAt = System.currentTimeMillis()
+                val f = exoPlayer.videoFormat
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "player attempt=$attemptKey backend=$diagBackend " +
+                        "host=${diagHost.ifEmpty { "-" }} " +
+                        "state=${exoPlayer.playbackState} pwr=${exoPlayer.playWhenReady} " +
+                        "pos=${exoPlayer.currentPosition} buf=${exoPlayer.bufferedPosition - exoPlayer.currentPosition} " +
+                        "rend=${if (f == null) "-" else "${f.width}x${f.height}"}",
+                )
+            }
             position = exoPlayer.currentPosition.coerceAtLeast(0)
             val d = exoPlayer.duration
             duration = if (d == C.TIME_UNSET) 0 else d

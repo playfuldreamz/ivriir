@@ -35,6 +35,9 @@ __pycache__/
 qa/*
 # ...but the QA TOOLING is source: the target guard, the harness and the parity doc belong in the repo.
 !qa/adb-target.ps1
+!qa/harness.py
+!qa/smoke_check.py
+!qa/README.md
 !qa/visual-sweep/
 !qa/pc-emulator/
 qa/visual-sweep/*
