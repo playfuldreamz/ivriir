@@ -1,5 +1,6 @@
 package com.ivriir.tv
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -53,6 +54,26 @@ class PlaybackPolicyTest {
         // 1080 * 6 * 2 = 12960 kbps
         assertTrue(PlaybackPolicy.fastEnoughFor(1080, 13.0))
         assertFalse(PlaybackPolicy.fastEnoughFor(1080, 12.9))
+    }
+
+    // --- coldRescue: an explicit ask must not be downgraded to the 720p source -----------------
+
+    @Test
+    fun `explicit 1080p rescue goes to vidfast, not vixsrc`() {
+        // vixsrc tops out at 720p; measured on the TV a requested 1080p ended at 854x462.
+        assertEquals(PlaybackPolicy.ColdRescue.VIDFAST, PlaybackPolicy.coldRescue(1080))
+    }
+
+    @Test
+    fun `explicit 2160p rescue goes to vidfast`() {
+        assertEquals(PlaybackPolicy.ColdRescue.VIDFAST, PlaybackPolicy.coldRescue(2160))
+    }
+
+    @Test
+    fun `Auto keeps the quick vixsrc rescue`() {
+        assertEquals(PlaybackPolicy.ColdRescue.VIXSRC, PlaybackPolicy.coldRescue(null))
+        assertEquals(PlaybackPolicy.ColdRescue.VIXSRC, PlaybackPolicy.coldRescue(0))
+        assertEquals(PlaybackPolicy.ColdRescue.VIXSRC, PlaybackPolicy.coldRescue(720))
     }
 
     // --- stalled ----------------------------------------------------------------------------

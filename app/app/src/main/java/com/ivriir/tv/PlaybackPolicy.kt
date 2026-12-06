@@ -33,6 +33,18 @@ object PlaybackPolicy {
     }
 
     /**
+     * Which rescue the cold ladder should take for the saved quality.
+     *
+     * vixsrc tops out at 720p, so an explicit 1080p+ ask must go to vidfast instead or it gets
+     * walked back down (measured on the TV: a requested 1080p ended at 854x462). Auto keeps the
+     * quick vixsrc rescue, whose entire point is speed.
+     */
+    fun coldRescue(savedHeight: Int?): ColdRescue =
+        if ((savedHeight ?: 0) >= 1080) ColdRescue.VIDFAST else ColdRescue.VIXSRC
+
+    enum class ColdRescue { VIXSRC, VIDFAST }
+
+    /**
      * Should the stall watchdog trigger at this sample?
      *
      * `stallSince` is the last time the position advanced (0 = not armed yet). `frozenMs` is how long

@@ -1721,25 +1721,21 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                         startVidfastSwitch(height)
                     }
                 },
-                onRequestVidfast = {
-                    // Quality Menu asked for 4K. This is an EXPLICIT user request, so it must always
-                    // act - it used to be gated on `vidfastTry == 0`, which meant a prior automatic
-                    // attempt (or an earlier failed one) silently swallowed the tap. Measured in the
-                    // sweep as "2160p does nothing": the row highlighted, the request was dropped.
+                onRequestVidfast = { want ->
+                    // Quality Menu asked to switch source for an explicit height (1080 or 2160).
+                    // An EXPLICIT user request must always act - it used to be gated on
+                    // `vidfastTry == 0`, which meant a prior automatic attempt (or an earlier failed
+                    // one) silently swallowed the tap. Measured in the sweep as "2160p does
+                    // nothing": the row highlighted, the request was dropped.
                     vidfastTry = 2 // 2 = requested by the user; do not auto-retry afterwards
-                    // Kill any in-flight 1080p warm first. A hung warm holds the OSD status for up
-                    // to 90 s, so without this the 4K switch appears frozen.
+                    // Kill any in-flight warm first. A hung warm holds the OSD status for up to
+                    // 90 s, so without this the switch appears frozen.
                     warmJob.value?.cancel()
                     warmJob.value = null
-                    // Persist the choice like every other quality pick. Without this the proactive
-                    // trigger could never fire: the user's 4K intent would live only in this
-                    // playback and the next title would silently start at 720p (measured: reopening
-                    // the same title never minted).
-                    PlayerPrefs.setQuality(context, 2160)
-                    // One mint path for both 4K entry points (this and the proactive/stall ones via
-                    // onRescueAt). It also prefetches and is serialised, which the old inline copy
-                    // here was missing.
-                    startVidfastSwitch(2160)
+                    // Persist the choice like every other quality pick, so the next title honours it.
+                    PlayerPrefs.setQuality(context, want)
+                    // One mint path (prefetch + serialised) for all switch entry points.
+                    startVidfastSwitch(want)
                 },
                 subtitles = request.subtitles,
                 // A source switch (Quality Menu -> 4K) resumes where the user was; 0 = start.
@@ -1787,7 +1783,9 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                 }
                             }
                         }
-                    } else if (!coldTried && attempt + 1 >= allAttempts.size) {
+                    } else if (!coldTried && !vidfastSwitching &&
+                               !(allAttempts.getOrNull(attempt)?.backend == "vidfast-direct") &&
+                               attempt + 1 >= allAttempts.size) {
                         // Cold-source rescue, at whatever quality is in force.
                         //
                         // A starving cinesrc stream (0.01-2.1 Mbps) leaves a frozen picture while a
@@ -1809,27 +1807,39 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             stallSince = now
                         } else if (PlaybackPolicy.stalled(pos, stallPos, stallSince, now)) {
                             coldTried = true
-                            vidfastTry = 1
+                            // Do not clobber an explicit user 4K request (2); only mark the auto
+                            // attempt when nothing better is pending.
+                            if (vidfastTry != 2) vidfastTry = 1
                             resumeAfterSwitchMs = pos
-                            status = "source stalled - trying vixsrc..."
-                            scope.launch {
-                                val direct = withContext(Dispatchers.IO) {
-                                    VixsrcDirect.resolve(
-                                        request.tmdbId, request.type, request.season, request.episode,
-                                    )
-                                }
-                                if (direct != null) {
-                                    extraCandidate = EngineApi.Candidate(
-                                        "vixsrc-direct", direct.url, direct.referer,
-                                        "application/x-mpegURL",
-                                    )
-                                    attempt += 1
-                                    status = "switched to vixsrc - playing..."
-                                } else {
-                                    // vixsrc has nothing: fall back to the vidfast CDN at the
-                                    // requested quality rather than leaving it frozen.
-                                    val want = (PlayerPrefs.quality(context) ?: 0)
-                                    startVidfastSwitch(if (want > 0) want else 1080)
+                            // An EXPLICIT 1080p+ ask must not be downgraded to vixsrc, which tops out
+                            // at 720p (measured ladder: Auto/720p/480p only). On the TV that walked
+                            // a requested 1080p back down to 854x462. Go straight to vidfast at the
+                            // asked height - it carries 1080p AND 2160p. Only an Auto request takes
+                            // the quick vixsrc rescue (its whole point is speed at 720p).
+                            val asked = PlayerPrefs.quality(context) ?: 0
+                            if (PlaybackPolicy.coldRescue(asked) == PlaybackPolicy.ColdRescue.VIDFAST) {
+                                status = "source stalled - resolving ${heightLabel(asked)} source..."
+                                startVidfastSwitch(asked)
+                            } else {
+                                status = "source stalled - trying vixsrc..."
+                                scope.launch {
+                                    val direct = withContext(Dispatchers.IO) {
+                                        VixsrcDirect.resolve(
+                                            request.tmdbId, request.type, request.season, request.episode,
+                                        )
+                                    }
+                                    if (direct != null) {
+                                        extraCandidate = EngineApi.Candidate(
+                                            "vixsrc-direct", direct.url, direct.referer,
+                                            "application/x-mpegURL",
+                                        )
+                                        attempt += 1
+                                        status = "switched to vixsrc - playing..."
+                                    } else {
+                                        // vixsrc has nothing: fall back to the vidfast CDN at the
+                                        // requested quality rather than leaving it frozen.
+                                        startVidfastSwitch(if (asked > 0) asked else 1080)
+                                    }
                                 }
                             }
                         }
@@ -1994,10 +2004,13 @@ private data class QualityChoice(
     val selected: Boolean,
     /**
      * This entry is not a rendition of the current stream: it means "switch this title to
-     * VidfastDirect and pin 2160p". Offered only when the current stream tops out below 2160p.
+     * VidfastDirect and pin [height]". Offered when the current stream cannot supply that height.
      */
     val vidfast: Boolean = false,
 )
+
+private const val LABEL_SWITCH_1080 = "1080p - switch source (~12s)"
+private const val LABEL_SWITCH_2160 = "2160p - experimental (switch source, ~12s)"
 
 /** One subtitle choice: a text track, indexable back into `Tracks.groups`. */
 private data class SubtitleChoice(val groupIndex: Int, val trackIndex: Int, val label: String, val selected: Boolean)
@@ -2059,8 +2072,8 @@ private fun NativePlayer(
     /** Backend and host of the source on screen, for the `player` diagnostic line. */
     diagBackend: String = "-",
     diagHost: String = "-",
-    /** Ask the parent to switch this title to VidfastDirect (Quality Menu entry, ~12 s). */
-    onRequestVidfast: () -> Unit = {},
+    /** Ask the parent to switch this title to VidfastDirect pinned at the given height (switch row). */
+    onRequestVidfast: (Int) -> Unit = {},
     subtitles: List<EngineApi.Subtitle>,
     startPositionMs: Long,
     onReady: () -> Unit,
@@ -2580,6 +2593,24 @@ private fun NativePlayer(
         qualityChoices = listOf(auto) + present.sortedDescending().map {
             QualityChoice(it, heightLabel(it), currentQuality == it)
         }
+        // 1080p switch row, for the same reason as the 4K one below: a source that tops out at 720p
+        // (vixsrc) has NO 1080p rung, so a 1080 preference was unreachable - measured on the TV, the
+        // menu listed only Auto/720p/480p/2160p and there was nothing to pick for 1080.
+        //
+        // Condition keys on the ROWS already listed, not on ExoPlayer's tracks: tracks report what
+        // the DECODER can do (a 1080 format is present even on a 720p vixsrc stream), so a tracks
+        // check hid this row exactly where it was needed. No listed height >= 1080 means this stream
+        // genuinely cannot offer one.
+        val offers1080 = present.any { it >= 1080 }
+        android.util.Log.i("IvriirDiag", "qualitymenu present=$present vidfast=$alreadyVidfast offers1080=$offers1080 cur=$currentQuality")
+        if (!alreadyVidfast && !offers1080 && currentQuality != 2160) {
+            qualityChoices = qualityChoices + QualityChoice(
+                1080,
+                LABEL_SWITCH_1080,
+                false,
+                vidfast = true,
+            )
+        }
         // The 4K row must be present IMMEDIATELY, not only after the master playlist parses.
         //
         // WHY: the row used to be appended inside the `if (parsed.isNotEmpty())` branch below, so a
@@ -2590,7 +2621,7 @@ private fun NativePlayer(
         if (!alreadyVidfast && currentQuality != 2160) {
             qualityChoices = qualityChoices + QualityChoice(
                 2160,
-                "2160p - experimental (switch source, ~12s)",
+                LABEL_SWITCH_2160,
                 false,
                 vidfast = true,
             )
@@ -2619,16 +2650,16 @@ private fun NativePlayer(
                     QualityChoice(r.height, "${heightLabel(r.height)}$tag (${r.bitrateKbps} kbps)",
                         currentQuality == r.height)
                 }.toMutableList()
-                // Re-append the 4K switch row if the parsed list did not already include a real
-                // 2160p rendition. It is a source switch, not a variant, so it stays available
-                // even when this stream tops out lower.
-                if (!alreadyVidfast && currentQuality != 2160 && entries.none { (it.height ?: 0) >= 2160 }) {
-                    entries += QualityChoice(
-                        2160,
-                        "2160p - experimental (switch source, ~12s)",
-                        false,
-                        vidfast = true,
-                    )
+                // Re-append the switch rows. They are source switches, not variants, so they stay
+                // available even when this stream tops out lower - and they must be re-added here
+                // because this block REPLACES the provisional list built above.
+                if (!alreadyVidfast && currentQuality != 2160) {
+                    if (entries.none { (it.height ?: 0) >= 1080 }) {
+                        entries += QualityChoice(1080, LABEL_SWITCH_1080, false, vidfast = true)
+                    }
+                    if (entries.none { (it.height ?: 0) >= 2160 }) {
+                        entries += QualityChoice(2160, LABEL_SWITCH_2160, false, vidfast = true)
+                    }
                 }
                 qualityChoices = listOf(auto) + entries
             }
@@ -2838,10 +2869,13 @@ private fun NativePlayer(
                             when {
                                 open == PlayerMenu.Quality ->
                                     qualityChoices.getOrNull(menuIndex)?.let { choice ->
-                                        // The vidfast entry is not a rendition of this stream: it
-                                        // asks the parent to switch the title's source and pin 4K.
-                                        if (choice.vidfast) onRequestVidfast()
-                                        else applyQuality(choice.height)
+                                        // A switch entry is not a rendition of this stream: it asks
+                                        // the parent to change the title's SOURCE and pin a height.
+                                        if (choice.vidfast) {
+                                            onRequestVidfast(choice.height ?: 1080)
+                                        } else {
+                                            applyQuality(choice.height)
+                                        }
                                     }
                                 open == PlayerMenu.Subtitles ->
                                     if (menuIndex < subtitleChoices.size) {
@@ -3006,7 +3040,7 @@ private fun NativePlayer(
                                     label = choice.label,
                                     selected = choice.selected,
                                     highlighted = menuIndex == index,
-                                ) { if (choice.vidfast) onRequestVidfast() else applyQuality(choice.height) }
+                                ) { if (choice.vidfast) onRequestVidfast(choice.height ?: 1080) else applyQuality(choice.height) }
                             }
                         } else {
                             itemsIndexed(subtitleChoices) { index, choice ->

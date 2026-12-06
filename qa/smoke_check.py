@@ -165,6 +165,16 @@ def main():
     # and the picture settles at 1080-class - there the assertion is "2160p was selectable, minted
     # and pinned", and the decode itself is a known emulator gap (pc-emulator/PARITY.md).
     physical = bool(re.match(r"^\d{1,3}(\.\d{1,3}){3}:\d+$", serial))
+    # Let step 3's own switch settle before driving the menu again. Step 3 can end on a fresh
+    # vidfast swap still filling its buffer; opening Quality on top of that raced and lost 4K in
+    # one run while it passed from a settled state. Wait for a stable playing position first.
+    prev = None
+    for _ in range(20):
+        time.sleep(3)
+        cur = last_player(dev)
+        if cur and cur["state"] == 3 and prev and cur["pos"] > prev:
+            break
+        prev = cur["pos"] if cur else None
     s = Step("4 2160p" + (" decode" if physical else " mint/pin (emulator cannot decode 4K)"))
     chosen4k, _ = pick_quality(dev, 2160)
     s.check(chosen4k, "2160p row selected")
