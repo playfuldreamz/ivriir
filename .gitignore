@@ -28,4 +28,22 @@ app/.kotlin/
 # Python bytecode
 __pycache__/
 *.pyc
-qa/
+
+# QA artefacts (screenshots, filmstrips, sweep output) are large and regenerable.
+# NOTE: ignoring `qa/` as a DIRECTORY makes git skip it entirely, so `!qa/...` negations below can
+# never re-include anything. Ignore the contents instead (`qa/*`), then re-include the tooling.
+qa/*
+# ...but the QA TOOLING is source: the target guard, the harness and the parity doc belong in the repo.
+!qa/adb-target.ps1
+!qa/visual-sweep/
+!qa/pc-emulator/
+qa/visual-sweep/*
+!qa/visual-sweep/lib.ps1
+!qa/visual-sweep/frame_diff.py
+!qa/visual-sweep/filmstrip.py
+!qa/visual-sweep/run-title.ps1
+!qa/visual-sweep/run-pc-smoke.ps1
+!qa/visual-sweep/run-pc-webview.ps1
+!qa/visual-sweep/test-target-isolation.ps1
+qa/pc-emulator/*
+!qa/pc-emulator/PARITY.md

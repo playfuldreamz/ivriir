@@ -100,16 +100,47 @@ GitHub's native `schedule` never fires.
 
 ### Device verification
 
+**Two targets exist. Development and QA belong on the emulator; the living-room Fire TV is for
+final hardware sign-off only.**
+
+| target | serial | use |
+|---|---|---|
+| PC emulator (`firetv-api28`, Android 9 / API 28, 1920×1080) | `emulator-5554` | dev, QA sweeps, UI/playback iteration |
+| Fire TV AFTMM (Fire OS 7) | `192.168.1.195:5555` | **final sign-off only** |
+
+Both can be attached at once, and a bare `adb install` picks the only attached device — so with the
+emulator stopped it would write to the TV. Never use an implicit target:
+
+```powershell
+# Resolve-AdbTarget THROWS unless a serial is named, and refuses a physical device without
+# -AllowPhysical. Every QA/install script must go through it.
+. 'C:\Users\obose\Documents\Projects\Ivriir\qa\adb-target.ps1'
+
+$env:IVRIIR_ADB_TARGET = 'emulator-5554'                        # normal work
+$Serial = Resolve-AdbTarget                                     # -> emulator-5554
+Resolve-AdbTarget -Target '192.168.1.195:5555' -AllowPhysical    # explicit sign-off
+```
+
 ```powershell
 $adb = "C:\Users\obose\AppData\Local\Android\Sdk\platform-tools\adb.exe"
-& $adb connect <fire-tv-ip>:5555
-& $adb install -r "C:\Users\obose\ivriir-build\app\outputs\apk\release\app-release.apk"
-& $adb shell am start -n com.ivriir.tv/.MainActivity
+& $adb -s $Serial connect <fire-tv-ip>:5555       # only when signing off on hardware
+& $adb -s $Serial install -r "C:\Users\obose\ivriir-build\app\outputs\apk\release\app-release.apk"
+& $adb -s $Serial shell am start -n com.ivriir.tv/.MainActivity
 # QA deep links
-& $adb shell am start -n com.ivriir.tv/.MainActivity --ei tmdb 157336
-& $adb shell am start -n com.ivriir.tv/.MainActivity --ei tmdb 1399 --es type tv --ei season 2 --ei episode 3 --ei startAt 1295000
-& $adb logcat -s IvriirDiag
+& $adb -s $Serial shell am start -n com.ivriir.tv/.MainActivity --ei tmdb 157336
+& $adb -s $Serial shell am start -n com.ivriir.tv/.MainActivity --ei tmdb 1399 --es type tv --ei season 2 --ei episode 3 --ei startAt 1295000
+& $adb -s $Serial logcat -s IvriirDiag
 ```
+
+Emulator lifecycle: `%LOCALAPPDATA%\Android\Sdk\emulator\emulator.exe -avd firetv-api28`
+(~4 min cold boot). Guard test: `qa/visual-sweep/test-target-isolation.ps1`.
+
+**Never ship on emulator evidence alone when the change touches decode, WebView internals, Fire OS
+lifecycle or memory.** The emulator has only *software* decoders with no 4K
+(`OMX.google.h264.decoder` vs the TV's `OMX.MTK.VIDEO.DECODER.AVC` at 3840×2160@60), a different
+WebView (`com.google.android.webview` 66 vs `com.amazon.webview.chromium` 118), and none of Fire
+OS's renderer/screensaver behaviour. Measured parity table and the short TV checklist:
+`qa/pc-emulator/PARITY.md`. Skill: `.commandcode/skills/android-tv-emulator-target/`.
 
 Release builds are **not debuggable** (`run-as` fails) — use logcat or `uiautomator dump`. Switching
 debug ↔ release signatures needs `adb uninstall` (wipes Continue Watching and saved quality). Wake
