@@ -69,28 +69,57 @@ object SegmentWarmer {
     }
 
     /**
-     * Fetch the first [count] segments of [variantUrl] once, and return how many succeeded.
+     * Fetch [count] segments of [variantUrl] starting at [fromSegment], returning
+     * (segmentsFetched, bytesFetched).
      *
      * Used before a source SWAP so the new player opens onto cached data instead of a cold start.
      * Measured on the TV: a 4K swap sat LOADING ~45 s because every one of its first segments was a
      * cold origin pull. This runs while the CURRENT source is still playing, so the user keeps a
      * picture throughout.
+     *
+     * [fromSegment] is an index into the segment list where element 0 is the `#EXT-X-MAP` init
+     * segment when the playlist declares one (see [segmentUrls]). Callers that pass the playhead
+     * must account for that offset.
+     *
+     * The old behaviour was always index 0, so a swap at t=120 s warmed the START of the stream and
+     * the player then re-fetched its real position anyway.
      */
-    fun prefetch(variantUrl: String, referer: String?, count: Int = 4): Int {
+    fun prefetch(
+        variantUrl: String,
+        referer: String?,
+        fromSegment: Int = 0,
+        count: Int = 4,
+    ): PrefetchResult {
         val segments = try {
             segmentUrls(variantUrl, referer)
         } catch (e: Exception) {
             android.util.Log.w(TAG, "prefetch: playlist failed ${e.javaClass.simpleName}")
-            return 0
+            return PrefetchResult(0, 0, segmentsTotal = 0, fromSegment = fromSegment)
         }
+        val start = fromSegment.coerceIn(0, maxOf(0, segments.size - 1))
         var done = 0
-        for (i in 0 until minOf(segments.size, count)) {
-            if (!fetch(segments[i], referer)) break
+        var bytes = 0L
+        for (i in start until minOf(segments.size, start + count)) {
+            val n = fetchBytes(segments[i], referer)
+            if (n < 0) break
+            bytes += n
             done++
         }
-        android.util.Log.i(TAG, "prefetch: $done segments warm before swap")
-        return done
+        android.util.Log.i(
+            TAG,
+            "prefetch: $done segments ($bytes bytes) from=$start total=${segments.size} " +
+                "of ${variantUrl.takeLast(40)}",
+        )
+        return PrefetchResult(done, bytes, segmentsTotal = segments.size, fromSegment = start)
     }
+
+    /** How many segments a prefetch fetched, how many bytes, and where the window sat. */
+    data class PrefetchResult(
+        val segments: Int,
+        val bytes: Long,
+        val segmentsTotal: Int,
+        val fromSegment: Int,
+    )
 
     /**
      * Fetch the first [count] segments of [variantUrl] sequentially.
@@ -160,6 +189,17 @@ object SegmentWarmer {
             .build()
         HttpEngine.client.newCall(req).execute().use { r -> r.isSuccessful }
     } catch (_: Exception) { false }
+
+    /** Same as [fetch] but returns the body length, or -1 on failure. Used to size the prefetch. */
+    private fun fetchBytes(url: String, referer: String?): Long = try {
+        val req = Request.Builder().url(url)
+            .header("User-Agent", UA)
+            .apply { if (!referer.isNullOrEmpty()) header("Referer", referer) }
+            .build()
+        HttpEngine.client.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) -1L else (r.body?.contentLength() ?: 0L)
+        }
+    } catch (_: Exception) { -1L }
 
     private const val UA =
         "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) AppleWebKit/537.36 " +

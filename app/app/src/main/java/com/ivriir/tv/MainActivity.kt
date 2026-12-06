@@ -1520,6 +1520,11 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // Stall detector feeding the 4K trigger: last position and the moment it last advanced.
     var stallPos by remember { mutableStateOf(-1L) }
     var stallSince by remember { mutableStateOf(0L) }
+    // Timing for the in-flight swap, or null. Emitted exactly once when the swap resolves.
+    var swapTiming by remember { mutableStateOf<SwapTiming?>(null) }
+    // The attempt index the in-flight swap will install. Only a first frame from THIS attempt
+    // completes the timing; the outgoing player keeps ticking and would otherwise consume it.
+    var swapTargetAttempt by remember { mutableStateOf(-1) }
     // One place to mint, so the proactive path, the onError path and the Quality Menu all agree.
     // ALWAYS hops to Dispatchers.IO: resolveAttempt blocks its caller until the WebView finishes,
     // and it needs the MAIN thread to construct that WebView. Calling it from a main-dispatcher
@@ -1562,7 +1567,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
      * playback is left running while the mint happens, so the viewer never sees a spinner - the
      * swap only happens once a playable URL exists.
      */
-    fun startVidfastSwitch(height: Int) {
+    fun startVidfastSwitch(height: Int, trigger: String = "rescue") {
         resumeAfterSwitchMs = latestPos
         vidfastPin = height
         status = if (height >= 2160) "Resolving 4K (~12s)..."
@@ -1571,25 +1576,50 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         // watchdog) can both decide to rescue in the same second. One mint, one swap.
         if (vidfastSwitching) return
         vidfastSwitching = true
+        val timing = SwapTiming(trigger)
+        swapTiming = timing
+        val triggerPos = latestPos
         scope.launch {
             try {
+                val mintStart = android.os.SystemClock.elapsedRealtime()
                 val got = mintVidfast(request.tmdbId, request.type, request.season, request.episode)
+                timing.minted(android.os.SystemClock.elapsedRealtime() - mintStart)
                 val s = got.stream
                 if (s != null) {
                     // Warm a few segments BEFORE tearing the old player down, otherwise the new one
                     // opens onto cold origin pulls and sits black (measured ~45 s of LOADING on a 4K
                     // swap). The current source is still playing while this runs.
                     status = "source found (${got.elapsedMs / 1000}s) - buffering..."
-                    withContext(Dispatchers.IO) { SegmentWarmer.prefetch(s.url, s.referer, 4) }
+                    val pfStart = android.os.SystemClock.elapsedRealtime()
+                    val pf = withContext(Dispatchers.IO) {
+                        // The minted URL is a MASTER. prefetch/segmentUrls need a MEDIA playlist, or
+                        // it finds no segment lines and warms nothing (measured: segs=0 total=4).
+                        // Resolve the target rendition's variant first.
+                        val variant = EngineApi.renditionUrl(s.url, s.referer, height) ?: s.url
+                        // Baseline: still index 0, so the playhead offset is measurable.
+                        SegmentWarmer.prefetch(variant, s.referer, 0, 4)
+                    }
+                    timing.prefetched(android.os.SystemClock.elapsedRealtime() - pfStart, pf.bytes)
+                    val segIdx = (triggerPos / 4_000L).toInt()
+                    android.util.Log.i(
+                        SwapTiming.TAG,
+                        "swap-prefetch from=0 playheadSeg=$segIdx segs=${pf.segments} " +
+                            "bytes=${pf.bytes} total=${pf.segmentsTotal} offsetWaste=${segIdx}",
+                    )
                     extraCandidate = EngineApi.Candidate(
                         "vidfast-direct", s.url, s.referer,
                         "application/x-mpegURL", s.headers,
                     )
+                    timing.handoff(latestPos)
+                    timing.applied()
+                    swapTargetAttempt = attempt + 1
                     attempt += 1
                     status = "source found (${got.elapsedMs / 1000}s) - playing..."
                 } else {
                     // Nothing else to try: say so instead of leaving the viewer on a frozen picture.
                     status = "no alternative source (${got.detail.take(40)})"
+                    SwapTiming.emit(timing, "aborted")
+                    swapTiming = null
                 }
             } finally {
                 vidfastSwitching = false
@@ -1675,27 +1705,9 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                         wants4k = true
                         if (vidfastTry == 0) {
                             vidfastTry = 1
-                            resumeAfterSwitchMs = latestPos
-                            status = "Resolving 4K (~12s)..."
-                            scope.launch {
-                                val got = mintVidfast(
-                                    request.tmdbId, request.type, request.season, request.episode,
-                                )
-                                val s = got.stream
-                                if (s != null) {
-                                    withContext(Dispatchers.IO) { SegmentWarmer.prefetch(s.url, s.referer, 4) }
-                                    extraCandidate = EngineApi.Candidate(
-                                        "vidfast-direct", s.url, s.referer,
-                                        "application/x-mpegURL", s.headers,
-                                    )
-                                    attempt += 1
-                                    status = "4K source found (${got.elapsedMs / 1000}s) - playing..."
-                                } else {
-                                    // Not fatal: the 1080p stream is already playing. Say so and
-                                    // leave the user on it rather than falling back to the WebView.
-                                    status = "4K unavailable (${got.detail.take(50)}) - staying on 1080p"
-                                }
-                            }
+                            // Shared path: it owns the status, timing, prefetch and swap. This used
+                            // to be an inline copy that skipped all of them.
+                            startVidfastSwitch(2160, "proactive4k")
                         }
                     }
                 },
@@ -1713,12 +1725,23 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 warmJob = warmJob,
                 diagBackend = current.backend,
                 diagHost = (runCatching { android.net.Uri.parse(current.url).host }.getOrNull() ?: "-"),
+                onFirstFrame = { pos ->
+                    // Completes the in-flight swap timing, but only when this player IS the swap
+                    // target: the outgoing player keeps rendering and fires its own first frame.
+                    if (swapTiming != null && attempt == swapTargetAttempt) {
+                        swapTiming?.let { t ->
+                            t.firstFrame(pos)
+                            SwapTiming.emit(t, "committed")
+                            swapTiming = null
+                        }
+                    }
+                },
                 onRescueAt = { height ->
                     // Cold cinesrc cannot sustain `height`: mint vidfast (different CDN) pinned to
                     // it and swap. The current picture keeps playing until the swap lands.
                     if (vidfastTry != 2) {
                         vidfastTry = 2
-                        startVidfastSwitch(height)
+                        startVidfastSwitch(height, "rescue")
                     }
                 },
                 onRequestVidfast = { want ->
@@ -1735,7 +1758,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     // Persist the choice like every other quality pick, so the next title honours it.
                     PlayerPrefs.setQuality(context, want)
                     // One mint path (prefetch + serialised) for all switch entry points.
-                    startVidfastSwitch(want)
+                    startVidfastSwitch(want, "menu")
                 },
                 subtitles = request.subtitles,
                 // A source switch (Quality Menu -> 4K) resumes where the user was; 0 = start.
@@ -1763,25 +1786,8 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             stallSince = now
                         } else if (PlaybackPolicy.stalled(pos, stallPos, stallSince, now, 12_000)) {
                             vidfastTry = 1
-                            resumeAfterSwitchMs = pos
-                            status = "source stalled - resolving 4K (~12s)..."
-                            scope.launch {
-                                val got = mintVidfast(
-                                    request.tmdbId, request.type, request.season, request.episode,
-                                )
-                                val s = got.stream
-                                if (s != null) {
-                                    withContext(Dispatchers.IO) { SegmentWarmer.prefetch(s.url, s.referer, 4) }
-                                    extraCandidate = EngineApi.Candidate(
-                                        "vidfast-direct", s.url, s.referer,
-                                        "application/x-mpegURL", s.headers,
-                                    )
-                                    attempt += 1
-                                    status = "4K source found (${got.elapsedMs / 1000}s) - playing..."
-                                } else {
-                                    status = "4K unavailable (${got.detail.take(40)})"
-                                }
-                            }
+                            // Shared path owns status, timing, prefetch and swap.
+                            startVidfastSwitch(2160, "stall4k")
                         }
                     } else if (!coldTried && !vidfastSwitching &&
                                !(allAttempts.getOrNull(attempt)?.backend == "vidfast-direct") &&
@@ -1819,7 +1825,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             val asked = PlayerPrefs.quality(context) ?: 0
                             if (PlaybackPolicy.coldRescue(asked) == PlaybackPolicy.ColdRescue.VIDFAST) {
                                 status = "source stalled - resolving ${heightLabel(asked)} source..."
-                                startVidfastSwitch(asked)
+                                startVidfastSwitch(asked, "watchdog")
                             } else {
                                 status = "source stalled - trying vixsrc..."
                                 scope.launch {
@@ -1838,7 +1844,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                     } else {
                                         // vixsrc has nothing: fall back to the vidfast CDN at the
                                         // requested quality rather than leaving it frozen.
-                                        startVidfastSwitch(if (asked > 0) asked else 1080)
+                                        startVidfastSwitch(if (asked > 0) asked else 1080, "watchdog")
                                     }
                                 }
                             }
@@ -2074,6 +2080,8 @@ private fun NativePlayer(
     diagHost: String = "-",
     /** Ask the parent to switch this title to VidfastDirect pinned at the given height (switch row). */
     onRequestVidfast: (Int) -> Unit = {},
+    /** This player rendered its first frame, at the given position (completes swap timing). */
+    onFirstFrame: (Long) -> Unit = {},
     subtitles: List<EngineApi.Subtitle>,
     startPositionMs: Long,
     onReady: () -> Unit,
@@ -2299,6 +2307,7 @@ private fun NativePlayer(
             exoPlayer,
             "attempt$attemptKey",
             onThroughput = { mbps -> lastMbps = mbps },
+            onFirstFrame = onFirstFrame,
         ) {
             // A pinned rendition has no ABR escape hatch (that is the point of pinning), so one
             // real stall steps down for this playback only: measured 720p = 1.00 vs 1080p = 0.72

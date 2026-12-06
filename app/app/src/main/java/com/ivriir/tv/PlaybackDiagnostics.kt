@@ -31,6 +31,8 @@ object PlaybackDiagnostics {
         label: String,
         /** Measured throughput of the latest media load, in Mbps. */
         onThroughput: (Double) -> Unit = {},
+        /** The player's first rendered frame, with the position at that moment. */
+        onFirstFrame: (Long) -> Unit = {},
         // Last so a trailing lambda binds to onStall, not to onThroughput.
         onStall: () -> Unit = {},
     ): () -> Unit {
@@ -70,6 +72,17 @@ object PlaybackDiagnostics {
 
             override fun onPlayerError(eventTime: AnalyticsListener.EventTime, error: PlaybackException) {
                 Log.w(TAG, "playerError ${error.errorCodeName} ${error.message?.take(120)}")
+            }
+
+            override fun onRenderedFirstFrame(
+                eventTime: AnalyticsListener.EventTime,
+                output: Any,
+                renderTimeMs: Long,
+            ) {
+                // The only "pixels are actually on screen" signal. STATE_READY is not it: it fires
+                // with an empty surface, which is exactly the black window a swap has to close.
+                Log.i(TAG, "firstFrame label=$label posMs=${player.currentPosition}")
+                runCatching { onFirstFrame(player.currentPosition) }
             }
 
             override fun onPlaybackStateChanged(
