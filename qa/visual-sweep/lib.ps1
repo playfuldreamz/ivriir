@@ -11,18 +11,64 @@ $Global:qaRoot = 'C:\Users\obose\Documents\Projects\Ivriir\qa\visual-sweep'
 
 # The one device this process may talk to. Every adb call below is qualified with it.
 $Global:Serial = Resolve-AdbTarget -Target $env:IVRIIR_ADB_TARGET
-function Adb { param([Parameter(ValueFromRemainingArguments = $true)]$Args) & $Global:Adb -s $Global:Serial @Args }
+# Note: `Adb` is a function, so a bare word after it is parsed as a PowerShell argument list, not
+# as native argv. Every call here quotes the path explicitly, and pull errors are surfaced rather
+# than being piped to Out-Null (a silent failure is what hid this for several runs).
+function Adb {
+  param([Parameter(ValueFromRemainingArguments = $true)]$Args)
+  & $Global:Adb -s $Global:Serial @Args
+}
 
 function Sh { param([int]$c, [int]$ms = 700) Adb shell input keyevent $c 2>&1 | Out-Null; Start-Sleep -Milliseconds $ms }
 function Tap { param([int]$x, [int]$y) Adb shell input tap $x $y 2>&1 | Out-Null; Start-Sleep -Milliseconds 900 }
 
 function Cap {
   param([string]$path)
+  # Resolve to an ABSOLUTE path before pulling.
+  #
+  # A relative path made `adb pull` write beside the shell's cwd, which is not the caller's and is
+  # not obvious after a dot-source. The capture reported success while no file appeared in the
+  # expected folder - measured while driving BACK/OK navigation on the emulator.
+  if (-not [System.IO.Path]::IsPathRooted($path)) {
+    $path = Join-Path (Get-Location).Path $path
+  }
   $dir = Split-Path -Parent $path
   if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-  Adb shell screencap -p /sdcard/_c.png 2>&1 | Out-Null
-  Adb pull /sdcard/_c.png $path 2>&1 | Out-Null
-  Adb shell rm /sdcard/_c.png 2>&1 | Out-Null
+  # Capture the PNG BYTES, not through PowerShell's text pipeline.
+  #
+  # Two traps, both hit for real:
+  #  1. `screencap -p /sdcard/x` + `adb pull` intermittently wrote NO file after a navigation key
+  #     event on the emulator while still returning exit 0 - frames 1-2 captured, every later one
+  #     silently empty.
+  #  2. `adb exec-out screencap -p > file.png` LOOKS right and produces a large file, but PowerShell's
+  #     text redirection re-encodes the stream, so the PNG is corrupt (PIL: "cannot identify image
+  #     file") even though the size looks plausible.
+  # RedirectStandardOutput with a raw FileStream avoids both: bytes go straight to disk.
+  $ok = $false
+  for ($attempt = 0; $attempt -lt 3 -and -not $ok; $attempt++) {
+    try {
+      $psi = New-Object System.Diagnostics.ProcessStartInfo
+      $psi.FileName = $Global:Adb
+      $psi.Arguments = "-s $($Global:Serial) exec-out screencap -p"
+      $psi.UseShellExecute = $false
+      $psi.RedirectStandardOutput = $true
+      $psi.CreateNoWindow = $true
+      $p = [System.Diagnostics.Process]::Start($psi)
+      $fs = [System.IO.File]::Create($path)
+      $p.StandardOutput.BaseStream.CopyTo($fs)
+      $fs.Close()
+      $p.WaitForExit(15000) | Out-Null
+      $len = (Get-Item $path -ErrorAction SilentlyContinue).Length
+      # A valid PNG starts with the 8-byte signature; check it rather than trusting the length.
+      if ($len -gt 1000) {
+        $head = [System.IO.File]::ReadAllBytes($path)[0..7]
+        $sig = ($head -join ',')
+        $ok = ($sig -eq '137,80,78,71,13,10,26,10')
+      }
+    } catch { $ok = $false }
+    if (-not $ok) { Start-Sleep -Milliseconds 500 }
+  }
+  if (-not $ok) { Write-Warning "Cap: no valid PNG produced for $path" }
 }
 
 function Diag { (Adb logcat -d -s IvriirDiag 2>&1 | Out-String) }
