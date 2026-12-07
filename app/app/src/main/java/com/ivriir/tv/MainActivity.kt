@@ -1781,11 +1781,13 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             // back to the source default (measured: it sat at 720p).
                             vidfastPin = height
                             swapTargetAttempt = attempt + 1
-                            // Re-arm the stall detector: B is a fresh player at a frozen position,
-                            // so without this the ladder fires on B during its own startup buffering
-                            // and swaps away from the source that just committed.
+                            // Re-arm the stall detector AND retire the cold ladder: B is a fresh
+                            // player at a frozen position, and without this the ladder fires on B's
+                            // own startup buffering and swaps away from the source that just
+                            // committed (measured on the TV: commit ran, then a vixsrc swap).
                             stallPos = -1
                             stallSince = 0
+                            coldTried = true
                             timing.applied()
                             attempt += 1
                             status = "source found (${got.elapsedMs / 1000}s) - playing..."
@@ -2425,9 +2427,12 @@ private fun NativePlayer(
                 // to 720p the instant the player re-buffered after a swap (measured on the TV: the
                 // standby rendered 1080, then a buffering blip left it on 720 for good).
                 .apply {
-                    // MIN floor must carry BOTH dimensions; (0, height) does not constrain
-                    // reliably and the pin still fell to 720 after a buffer blip.
-                    if (savedQuality != null) setMinVideoSize(savedQuality * 16 / 9, savedQuality)
+                    // MIN floor only for 1080p-class pins (see PlaybackPolicy.pinFloor): a 4K target
+                    // gets (0,0) so the 1080 segments it serves while climbing stay eligible.
+                    if (savedQuality != null) {
+                        val (fw, fh) = PlaybackPolicy.pinFloor(savedQuality)
+                        setMinVideoSize(fw, fh)
+                    }
                 }
                 // Start on the lightest rendition so the first segment downloads quickly, then
                 // let the ABR climb (see onPlaybackStateChanged). NOTE: not measurably faster on

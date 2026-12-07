@@ -45,6 +45,21 @@ object PlaybackPolicy {
     enum class ColdRescue { VIXSRC, VIDFAST }
 
     /**
+     * Minimum video size to pin for [savedHeight], as (width, height), or (0, 0) for no floor.
+     *
+     * A min floor is what stops ABR walking a pinned rendition back down. But it must apply to
+     * 1080p-class only: on a 4K ask the source serves 1080 first while it climbs, and a 3840 floor
+     * excludes that, so the frame never leaves 1080 (measured on the TV: a 2160p switch stayed at
+     * 1920x1080 with a full floor, while 1080p held correctly with one).
+     */
+    fun pinFloor(savedHeight: Int?): Pair<Int, Int> {
+        val h = savedHeight ?: return 0 to 0
+        if (h >= 2160) return 0 to 0
+        if (h <= 0) return 0 to 0
+        return (h * 16 / 9) to h
+    }
+
+    /**
      * Should the stall watchdog trigger at this sample?
      *
      * `stallSince` is the last time the position advanced (0 = not armed yet). `frozenMs` is how long

@@ -62,7 +62,9 @@ class SwapCoordinator(
                 committed = true
                 android.util.Log.i(TAG, "standby firstFrame posMs=${player.currentPosition}")
                 try {
+                    android.util.Log.i(TAG, "standby commit enter")
                     onCommitted(player)
+                    android.util.Log.i(TAG, "standby commit done")
                 } catch (e: Exception) {
                     android.util.Log.e(TAG, "commit threw ${e.javaClass.simpleName}: ${e.message}")
                     onFallback("commit-error")
@@ -130,14 +132,16 @@ class SwapCoordinator(
             .apply {
                 playWhenReady = false
                 volume = 0f
-                // Pin BEFORE play. A max-only bound still let ABR drop 1080 -> 720 immediately
-                // after the first frame (measured on the TV: rend=1080 at firstFrame, 720 a second
-                // later). Setting a MIN too stops the downshift, which is the whole point of pinning
-                // a swap the user asked for.
+                // Pin BEFORE play. A max-only bound let ABR drop 1080 -> 720 immediately after the
+                // first frame (measured on the TV: rend=1080 at firstFrame, 720 a second later), so a
+                // MIN floor is needed - but 1080p-class only. PlaybackPolicy.pinFloor returns (0,0)
+                // for a 4K target, whose source serves 1080 first; a 3840 floor would exclude that
+                // and the frame would never climb (measured: a 2160p switch stayed at 1920x1080).
+                val (fw, fh) = PlaybackPolicy.pinFloor(height)
                 if (height > 0) {
                     trackSelectionParameters = trackSelectionParameters.buildUpon()
                         .setMaxVideoSize(height * 16 / 9, height)
-                        .setMinVideoSize(height * 16 / 9, height)
+                        .setMinVideoSize(fw, fh)
                         .setMaxVideoBitrate(Int.MAX_VALUE)
                         .setForceLowestBitrate(false)
                         .build()

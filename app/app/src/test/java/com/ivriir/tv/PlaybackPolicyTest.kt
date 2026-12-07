@@ -76,6 +76,31 @@ class PlaybackPolicyTest {
         assertEquals(PlaybackPolicy.ColdRescue.VIXSRC, PlaybackPolicy.coldRescue(720))
     }
 
+    // --- pinFloor: a min floor for 1080p only, none at 4K ------------------------------------
+
+    @Test
+    fun `1080p pin gets a full 16-9 floor`() {
+        assertEquals(1920 to 1080, PlaybackPolicy.pinFloor(1080))
+    }
+
+    @Test
+    fun `4K pin gets no floor so the 1080 it serves while climbing stays eligible`() {
+        // Measured on the TV: a 3840 floor excluded the 1080 the source served and the frame never
+        // left 1920x1080.
+        assertEquals(0 to 0, PlaybackPolicy.pinFloor(2160))
+    }
+
+    @Test
+    fun `no pin or unknown height gets no floor`() {
+        assertEquals(0 to 0, PlaybackPolicy.pinFloor(null))
+        assertEquals(0 to 0, PlaybackPolicy.pinFloor(0))
+    }
+
+    @Test
+    fun `720p pin gets a matching floor`() {
+        assertEquals(1280 to 720, PlaybackPolicy.pinFloor(720))
+    }
+
     // --- stalled ----------------------------------------------------------------------------
 
     @Test
