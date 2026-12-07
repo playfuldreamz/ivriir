@@ -150,6 +150,10 @@ object UpdateClient {
         onProgress: (Int) -> Unit,
     ): File? = withContext(Dispatchers.IO) {
         val target = File(updatesDir(context), "$versionCode.apk")
+        // Start from zero: a same-named file from an earlier attempt (e.g. a different build of the
+        // same version) would otherwise be appended to, and the installer could take the stale copy
+        // (measured on the TV: a re-published same-version APK installed as a no-op).
+        target.delete()
         runCatching {
             val req = Request.Builder().url(url).header("User-Agent", UA).build()
             HttpEngine.client.newCall(req).execute().use { r ->
@@ -193,10 +197,20 @@ object UpdateClient {
         val pm = context.packageManager
         val archive = runCatching {
             if (Build.VERSION.SDK_INT >= 33) {
-                pm.getPackageArchiveInfo(apk.path, PackageManager.PackageInfoFlags.of(0))
+                pm.getPackageArchiveInfo(
+                    apk.path,
+                    PackageManager.PackageInfoFlags.of(
+                        PackageManager.GET_SIGNING_CERTIFICATES.toLong(),
+                    ),
+                )
             } else {
+                // The signature flag must be passed to the ARCHIVE read too, or archive.signatures
+                // is null on the API 25 path and verification dies with "could not read signatures"
+                // (measured on the Fire TV: flag 0 gave no certs).
                 @Suppress("DEPRECATION")
-                pm.getPackageArchiveInfo(apk.path, 0)
+                val flag = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
+                           else @Suppress("DEPRECATION") PackageManager.GET_SIGNATURES
+                pm.getPackageArchiveInfo(apk.path, flag)
             }
         }.getOrNull() ?: return "not a valid apk"
 

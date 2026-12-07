@@ -19,8 +19,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
@@ -58,9 +62,23 @@ fun UpdatePrompt(
     onUpdate: () -> Unit,
     onLater: () -> Unit,
 ) {
+    // Focus starts on Update now and must not escape: without a requester the D-pad walked out of
+    // the prompt into the catalogue behind it and OK did nothing (measured on the Fire TV).
+    // Home requests focus on its first card only after the rows finish loading, which can be
+    // seconds later, so keep retrying until the button actually holds focus, then stop.
+    val first = remember { FocusRequester() }
+    var held by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        repeat(30) {
+            if (held) return@LaunchedEffect
+            delay(100)
+            runCatching { first.requestFocus() }
+        }
+    }
     Column(
         Modifier
             .fillMaxWidth()
+            // Solid backing so the rows behind do not show through the notes.
             .background(Color(0xF00B0B0F))
             .padding(horizontal = 56.dp, vertical = 40.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -89,7 +107,7 @@ fun UpdatePrompt(
         }
         Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            PromptButton("Update now", onUpdate)
+            PromptButton("Update now", onUpdate, first) { held = it }
             PromptButton("Later", onLater)
         }
     }
@@ -97,7 +115,12 @@ fun UpdatePrompt(
 
 /** Focusable pill button (TvButton is private to MainActivity, so this is self-contained). */
 @Composable
-private fun PromptButton(label: String, onClick: () -> Unit) {
+private fun PromptButton(
+    label: String,
+    onClick: () -> Unit,
+    requester: FocusRequester? = null,
+    onHeld: (Boolean) -> Unit = {},
+) {
     var focused by remember { mutableStateOf(false) }
     Text(
         label,
@@ -105,8 +128,9 @@ private fun PromptButton(label: String, onClick: () -> Unit) {
         fontSize = 18.sp,
         modifier = Modifier
             .background(if (focused) Color(0xFF9CE0A0) else Color(0xFF1C1C26), RoundedCornerShape(22.dp))
+            .then(if (requester != null) Modifier.focusRequester(requester) else Modifier)
             .focusable()
-            .onFocusChanged { focused = it.isFocused }
+            .onFocusChanged { focused = it.isFocused; onHeld(it.isFocused) }
             .onPreviewKeyEvent { e ->
                 if (e.type == KeyEventType.KeyDown &&
                     (e.key == Key.DirectionCenter || e.key == Key.Enter)
@@ -138,10 +162,17 @@ fun UpdateBadge(state: UpdateUiState, onCheck: () -> Unit) {
                 fontSize = 14.sp,
                 modifier = Modifier
                     .background(Color(0xFF9CE0A0), RoundedCornerShape(12.dp))
+                    .clickable { onCheck() }
+                    .focusable()
                     .padding(horizontal = 14.dp, vertical = 8.dp),
             )
         is UpdateUiState.Downloading -> Text("downloading ${state.percent}%", color = Color(0xFF9CE0A0), fontSize = 14.sp)
         is UpdateUiState.Ready -> Text("ready to install", color = Color(0xFF9CE0A0), fontSize = 14.sp)
-        is UpdateUiState.Failed -> Text("update: ${state.reason}", color = Color(0xFFFF8A80), fontSize = 13.sp)
+        is UpdateUiState.Failed -> Text(
+            "update: ${state.reason}",
+            color = Color(0xFFFF8A80),
+            fontSize = 13.sp,
+            modifier = Modifier.clickable { onCheck() }.focusable(),
+        )
     }
 }
