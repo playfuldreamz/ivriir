@@ -147,6 +147,8 @@ class MainActivity : ComponentActivity() {
         // --ei forceFallback 1: force the PixelCopy single-player swap so that path is exercised on
         // demand instead of only when a device happens to reject a second decoder.
         qaForceFallback = (intent?.getIntExtra("forceFallback", 0) ?: 0) > 0
+        // --es updateUrl <url>: point the self-update check at a local releases JSON (emulator QA).
+        UpdateClient.qaReleasesUrl = intent?.getStringExtra("updateUrl")
         if (qaVidfastPlay > 0) {
             runVidfastPlay(qaVidfastPlay, qaType, qaSeason, qaEpisode)
             return
@@ -539,6 +541,60 @@ private fun HomeScreen(
     // Owned here so a row can scroll itself fully into view when it takes focus.
     val listState = rememberLazyListState()
 
+    // ---- self-update ----
+    val updateScope = rememberCoroutineScope()
+    var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
+    var prompt by remember { mutableStateOf<UpdateClient.Check.Available?>(null) }
+    // Drop a cached APK for a version that is already installed (i.e. we just upgraded).
+    LaunchedEffect(Unit) { withContext(Dispatchers.IO) { UpdateClient.cleanInstalled(context) } }
+
+    fun checkForUpdate(verbose: Boolean) {
+        if (updateState is UpdateUiState.Checking || updateState is UpdateUiState.Downloading) return
+        updateScope.launch {
+            updateState = UpdateUiState.Checking
+            when (val r = UpdateClient.check(context)) {
+                is UpdateClient.Check.Available -> {
+                    updateState = UpdateUiState.Available(r.versionName, r.notes, r.assetSize)
+                    prompt = r
+                }
+                is UpdateClient.Check.UpToDate -> updateState = UpdateUiState.UpToDate
+                // A silent background check must not shout; only the explicit one reports a failure.
+                is UpdateClient.Check.Unavailable ->
+                    updateState = if (verbose) UpdateUiState.Failed(r.reason) else UpdateUiState.Idle
+            }
+        }
+    }
+    // One silent check per Home entry: short and non-blocking, silent offline.
+    LaunchedEffect(Unit) { checkForUpdate(verbose = false) }
+
+    fun startDownload(info: UpdateClient.Check.Available) {
+        updateScope.launch {
+            updateState = UpdateUiState.Downloading(info.versionName, 0)
+            val apk = UpdateClient.download(context, info.assetUrl, info.versionCode) { pct ->
+                updateState = UpdateUiState.Downloading(info.versionName, pct)
+            }
+            if (apk == null) {
+                updateState = UpdateUiState.Failed("download failed")
+                return@launch
+            }
+            val problem = withContext(Dispatchers.IO) { UpdateClient.verify(context, apk, info.assetSize) }
+            if (problem != null) {
+                updateState = UpdateUiState.Failed(problem)
+                return@launch
+            }
+            prompt = null
+            if (UpdateClient.install(context, apk)) {
+                // Older APKs are dead weight now; keep only this one for the installer.
+                withContext(Dispatchers.IO) { UpdateClient.cleanOld(context, apk) }
+                updateState = UpdateUiState.Ready(info.versionName)
+            } else {
+                // API 26+ and unknown sources not granted: send them to the setting, then retry.
+                updateState = UpdateUiState.Failed("allow installs from Ivriir, then Update again")
+                UpdateClient.unknownSourcesIntent(context)?.let { runCatching { context.startActivity(it) } }
+            }
+        }
+    }
+
     // Menu key on a Continue Watching card forgets that entry (finished/abandoned). Reloading
     // from disk keeps the row honest without a second source of truth.
     fun forget(entry: ContinueWatching.Entry) {
@@ -588,7 +644,23 @@ private fun HomeScreen(
                 fontSize = 16.sp,
             )
             Spacer(Modifier.weight(1f))
+            // Update first, then Search: the badge is only meaningful when there is one, and an
+            // explicit check is always available.
+            UpdateBadge(updateState, onCheck = { checkForUpdate(verbose = true) })
+            Spacer(Modifier.width(16.dp))
             TvButton("Search") { onSearch() }
+        }
+        // Update prompt sits under the header, over the rows.
+        prompt?.let { info ->
+            BackHandler { prompt = null }
+            UpdatePrompt(
+                versionName = info.versionName,
+                notes = info.notes,
+                size = info.assetSize,
+                percent = (updateState as? UpdateUiState.Downloading)?.percent,
+                onUpdate = { startDownload(info) },
+                onLater = { prompt = null },
+            )
         }
         Spacer(Modifier.height(10.dp))
         error?.let {
