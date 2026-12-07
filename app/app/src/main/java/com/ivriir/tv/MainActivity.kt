@@ -1777,7 +1777,15 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             adoptedPlayer = b
                             extraCandidate = cand
                             standbyCandidate = cand
+                            // Keep the pin for the adopted attempt so its NativePlayer does not clamp
+                            // back to the source default (measured: it sat at 720p).
+                            vidfastPin = height
                             swapTargetAttempt = attempt + 1
+                            // Re-arm the stall detector: B is a fresh player at a frozen position,
+                            // so without this the ladder fires on B during its own startup buffering
+                            // and swaps away from the source that just committed.
+                            stallPos = -1
+                            stallSince = 0
                             timing.applied()
                             attempt += 1
                             status = "source found (${got.elapsedMs / 1000}s) - playing..."
@@ -1785,7 +1793,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                         onFallback = { reason -> runFallback(reason, cand, handoffPos) },
                     )
                     coordinator = coord
-                    val ok = coord.startStandby(cand, proposedTarget)
+                    val ok = coord.startStandby(cand, proposedTarget, height)
                     standbyPlayerState = coord.standbyPlayer
                     if (!ok) {
                         runFallback("unavailable", cand, handoffPos)
@@ -1793,11 +1801,10 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                         // If B never renders, fall back rather than leave the picture on A forever
                         // while the user waits for a swap that will not come.
                         scope.launch {
-                            // 60 s: on this emulator CDN each 1080p segment is ~5 MB / ~3 s, so the
-                            // prefetch alone is ~12 s and B must then start and decode. Variance
-                            // across mint+prefetch+B routinely exceeds 45 s. The fallback holds the
-                            // frame, so waiting long is cheap; a short timeout just loses the race.
-                            kotlinx.coroutines.delay(60_000)
+                            // 90 s. A pinned 1080p standby must fetch 1080p segments, which on this
+                            // link is slower than its 480p default; 60 s was beaten by the pinned
+                            // first frame. The fallback holds the frame, so a long wait is cheap.
+                            kotlinx.coroutines.delay(90_000)
                             if (swapTiming != null && standbyPlayerState != null) {
                                 runFallback("timeout", cand, latestPos)
                             }
@@ -2414,6 +2421,14 @@ private fun NativePlayer(
                     savedQuality ?: 720,
                 )
                 .setMaxVideoBitrate(savedQuality?.let { Int.MAX_VALUE } ?: AUTO_MAX_BITRATE)
+                // An explicit pin also sets a MIN floor. Without it ABR downshifted a pinned 1080p
+                // to 720p the instant the player re-buffered after a swap (measured on the TV: the
+                // standby rendered 1080, then a buffering blip left it on 720 for good).
+                .apply {
+                    // MIN floor must carry BOTH dimensions; (0, height) does not constrain
+                    // reliably and the pin still fell to 720 after a buffer blip.
+                    if (savedQuality != null) setMinVideoSize(savedQuality * 16 / 9, savedQuality)
+                }
                 // Start on the lightest rendition so the first segment downloads quickly, then
                 // let the ABR climb (see onPlaybackStateChanged). NOTE: not measurably faster on
                 // this CDN (measured 12.5 s -> 13 s), kept because it costs nothing and helps

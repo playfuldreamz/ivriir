@@ -144,7 +144,9 @@ def main():
         if not chosen:
             continue
         decided = True
-        for _ in range(12):                 # up to ~36 s
+        # A pinned source switch now runs a pre-cued standby at the target height and can take
+        # ~80-90 s end to end on this link; poll well past that or the sample lands mid-swap.
+        for _ in range(40):                 # up to ~120 s
             time.sleep(3)
             st = last_player(dev)
             if st and st["rend"] in good:
@@ -208,14 +210,19 @@ def main():
 
     # ---------------- 5. memory holds
     s = Step("5 memory")
-    mem = dev.shell("dumpsys", "meminfo", QD)
-    m = re.search(r"TOTAL\s+(\d+)", mem)
-    total_mb = int(m.group(1)) // 1024 if m else -1
+    def pss_mb():
+        # `TOTAL:` is the unambiguous line; a mid-swap dumpsys can come back empty, so retry.
+        for _ in range(5):
+            mem = dev.shell("dumpsys", "meminfo", QD)
+            m = re.search(r"TOTAL:\s+(\d+)", mem)
+            if m:
+                return int(m.group(1)) // 1024
+            time.sleep(2)
+        return -1
+    total_mb = pss_mb()
     s.check(0 < total_mb < 400, f"PSS {total_mb} MB (< 400)")
     time.sleep(60)
-    mem2 = dev.shell("dumpsys", "meminfo", QD)
-    m2 = re.search(r"TOTAL\s+(\d+)", mem2)
-    total2 = int(m2.group(1)) // 1024 if m2 else -1
+    total2 = pss_mb()
     s.check(total2 < total_mb + 60, f"no runaway growth ({total_mb} -> {total2} MB)")
     results.append(s.report())
 

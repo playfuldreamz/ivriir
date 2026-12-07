@@ -40,11 +40,17 @@ class SwapCoordinator(
         private set
     private var committed = false
 
-    /** Build, pre-cue and prepare B. Returns false when standby is unavailable. */
-    fun startStandby(candidate: EngineApi.Candidate, startPosMs: Long): Boolean {
+    /**
+     * Build, pre-cue and prepare B, pinned to [height].
+     *
+     * The pin must be set BEFORE playback: B starts on its adaptive default and ExoPlayer does not
+     * reliably climb afterwards (measured on the TV: a committed swap sat at 720p indefinitely with
+     * the pin only applied at commit). Returns false when standby is unavailable.
+     */
+    fun startStandby(candidate: EngineApi.Candidate, startPosMs: Long, height: Int): Boolean {
         if (!allowStandby) return false
         val player = try {
-            build(candidate)
+            build(candidate, height)
         } catch (e: Exception) {
             android.util.Log.w(TAG, "standby build failed: ${e.javaClass.simpleName}")
             return false
@@ -55,7 +61,12 @@ class SwapCoordinator(
                 if (committed) return
                 committed = true
                 android.util.Log.i(TAG, "standby firstFrame posMs=${player.currentPosition}")
-                onCommitted(player)
+                try {
+                    onCommitted(player)
+                } catch (e: Exception) {
+                    android.util.Log.e(TAG, "commit threw ${e.javaClass.simpleName}: ${e.message}")
+                    onFallback("commit-error")
+                }
             }
 
             override fun onPlaybackStateChanged(state: Int) {
@@ -102,7 +113,7 @@ class SwapCoordinator(
         committed = false
     }
 
-    private fun build(candidate: EngineApi.Candidate): ExoPlayer {
+    private fun build(candidate: EngineApi.Candidate, height: Int): ExoPlayer {
         val sourceFactory = DefaultMediaSourceFactory(
             DefaultDataSource.Factory(context, dsFactoryFor(candidate)),
         )
@@ -116,7 +127,22 @@ class SwapCoordinator(
             )
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
-            .apply { playWhenReady = false; volume = 0f }
+            .apply {
+                playWhenReady = false
+                volume = 0f
+                // Pin BEFORE play. A max-only bound still let ABR drop 1080 -> 720 immediately
+                // after the first frame (measured on the TV: rend=1080 at firstFrame, 720 a second
+                // later). Setting a MIN too stops the downshift, which is the whole point of pinning
+                // a swap the user asked for.
+                if (height > 0) {
+                    trackSelectionParameters = trackSelectionParameters.buildUpon()
+                        .setMaxVideoSize(height * 16 / 9, height)
+                        .setMinVideoSize(height * 16 / 9, height)
+                        .setMaxVideoBitrate(Int.MAX_VALUE)
+                        .setForceLowestBitrate(false)
+                        .build()
+                }
+            }
     }
 
     companion object {
