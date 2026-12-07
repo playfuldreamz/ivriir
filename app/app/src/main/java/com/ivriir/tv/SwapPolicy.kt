@@ -10,7 +10,7 @@ package com.ivriir.tv
 object SwapPolicy {
 
     /** Segments after the playhead's own segment to warm. */
-    const val LOOKAHEAD = 5
+    const val LOOKAHEAD = 3
 
     /**
      * Segments before the playhead's own segment to warm. The prefetch finishes several seconds

@@ -26,7 +26,7 @@ class SwapPolicyTest {
         val pl = playlist(*DoubleArray(400) { 6.0 })
         val w = SwapPolicy.prefetchWindow(pl, 600_000)
         assertEquals(99, w.first)
-        assertEquals(105, w.last)
+        assertEquals(103, w.last)
     }
 
     @Test
@@ -44,7 +44,7 @@ class SwapPolicyTest {
         assertEquals(25, pl.indexAt(100_000))
         val w = SwapPolicy.prefetchWindow(pl, 100_000)
         assertEquals(24, w.first)   // back margin
-        assertEquals(30, w.last)
+        assertEquals(28, w.last)
     }
 
     @Test

@@ -1793,10 +1793,11 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                         // If B never renders, fall back rather than leave the picture on A forever
                         // while the user waits for a swap that will not come.
                         scope.launch {
-                            // 45 s: on the emulator's slow CDN a 1080p standby takes ~30 s to reach a
-                            // first frame (prefetch alone measured ~20 s). The fallback still holds
-                            // the frame, so a long wait is safe; a short one just loses the race.
-                            kotlinx.coroutines.delay(45_000)
+                            // 60 s: on this emulator CDN each 1080p segment is ~5 MB / ~3 s, so the
+                            // prefetch alone is ~12 s and B must then start and decode. Variance
+                            // across mint+prefetch+B routinely exceeds 45 s. The fallback holds the
+                            // frame, so waiting long is cheap; a short timeout just loses the race.
+                            kotlinx.coroutines.delay(60_000)
                             if (swapTiming != null && standbyPlayerState != null) {
                                 runFallback("timeout", cand, latestPos)
                             }
@@ -3211,9 +3212,13 @@ private fun NativePlayer(
             // 20 s timeout -> fallback every time).
             val b = standbyPlayer
             if (b != null) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
+                // matchParentSize (inside a Box) is what forces the AndroidView to the parent's size.
+                // A plain fillMaxSize here let it measure to the content, which came out 242 px tall
+                // (the overlay picture rendered as a small strip).
+                androidx.compose.foundation.layout.Box(Modifier.fillMaxSize()) {
+                    AndroidView(
+                        modifier = Modifier.matchParentSize(),
+                        factory = { ctx ->
                         // AndroidView gives wrap-content, which let the overlay render small.
                         // Host the PlayerView in a MATCH_PARENT FrameLayout so it fills exactly
                         // like the primary does.
@@ -3244,6 +3249,7 @@ private fun NativePlayer(
                             }
                     },
                 )
+                }
             }
             // Held frame for the PixelCopy path, over everything.
             heldFrame?.let { bmp ->

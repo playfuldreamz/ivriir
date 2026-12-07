@@ -37,6 +37,7 @@ qa/*
 !qa/adb-target.ps1
 !qa/harness.py
 !qa/smoke_check.py
+!qa/burst.py
 !qa/README.md
 !qa/visual-sweep/
 !qa/pc-emulator/
