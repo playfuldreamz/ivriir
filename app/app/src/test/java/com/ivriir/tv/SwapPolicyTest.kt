@@ -94,6 +94,31 @@ class SwapPolicyTest {
         assertFalse(SwapPolicy.withinTolerance(-251))
     }
 
+    // --- targetedIndex: a swap targets the appended candidate, never attempt+1 -----------------
+
+    @Test
+    fun `swap from two cached candidates lands on the appended vidfast, not vixsrc`() {
+        // [cinesrc, vixsrc] then one append (vidfast) -> index 2. attempt+1 would give 1 (vixsrc),
+        // which is the bug measured on the TV.
+        assertEquals(2, SwapPolicy.targetedIndex(baseCount = 2, extraCountIncludingNew = 1))
+        assertTrue(SwapPolicy.targetedIndex(2, 1) != 1)
+    }
+
+    @Test
+    fun `a second append targets the newest candidate`() {
+        assertEquals(3, SwapPolicy.targetedIndex(baseCount = 2, extraCountIncludingNew = 2))
+    }
+
+    @Test
+    fun `single base candidate still appends past it`() {
+        assertEquals(1, SwapPolicy.targetedIndex(baseCount = 1, extraCountIncludingNew = 1))
+    }
+
+    @Test
+    fun `no candidates never yields a negative index`() {
+        assertEquals(0, SwapPolicy.targetedIndex(baseCount = 0, extraCountIncludingNew = 0))
+    }
+
     // --- state machine ------------------------------------------------------------------------
 
     @Test

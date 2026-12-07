@@ -1579,13 +1579,20 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     var wants4k by remember { mutableStateOf((PlayerPrefs.quality(context) ?: 0) >= 2160) }
     // Height the pending vidfast swap should pin. 0 = "let the player decide" (4K path).
     var vidfastPin by remember { mutableStateOf(0) }
-    var extraCandidate by remember { mutableStateOf<EngineApi.Candidate?>(null) }
-    val allAttempts = remember(attempts, extraCandidate) {
-        attempts + listOfNotNull(
-            extraCandidate?.let {
-                PlayAttempt(it.backend, it.url, it.referer ?: "https://vixsrc.to/", it.mimeType, it.headers)
-            },
-        )
+    // Candidates minted DURING playback (vidfast rescue, vixsrc rescue, device sources). A growing
+    // list, not a single slot: a slot made a second swap overwrite the first and hit null, and a blind
+    // `attempt += 1` from [cinesrc, vixsrc] landed on vixsrc (index 1) rather than the appended
+    // vidfast. Every swap now targets `allAttempts.lastIndex` (see pushCandidate).
+    var extraCandidates by remember { mutableStateOf<List<EngineApi.Candidate>>(emptyList()) }
+    val allAttempts = remember(attempts, extraCandidates) {
+        attempts + extraCandidates.map {
+            PlayAttempt(it.backend, it.url, it.referer ?: "https://vixsrc.to/", it.mimeType, it.headers)
+        }
+    }
+    // Append [cand] and return its index in allAttempts. The caller sets `attempt` to this.
+    fun pushCandidate(cand: EngineApi.Candidate): Int {
+        extraCandidates = extraCandidates + cand
+        return SwapPolicy.targetedIndex(attempts.size, extraCandidates.size)
     }
     var status by remember {
         mutableStateOf(if (attempts.isEmpty()) "not cached yet - queued - fallback player" else "buffering...")
@@ -1610,7 +1617,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         coordinator?.release()
         standbyPlayerState = null
         adoptedPlayer = null    // the plain path builds its own player
-        extraCandidate = cand
+        val target = pushCandidate(cand)
         resumeAfterSwitchMs = handoffPos
         // Hold the current frame BEFORE incrementing the attempt: the surface goes black the moment
         // the new player is keyed in, so a copy issued after that has nothing to grab.
@@ -1618,8 +1625,9 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         val handoff = {
             val t = swapTiming
             if (t != null) t.applied()
-            swapTargetAttempt = attempt + 1
-            attempt += 1
+            // Jump straight to the appended candidate, not attempt+1 (which can be an older source).
+            swapTargetAttempt = target
+            attempt = target
             status = "source found - playing..."
         }
         if (sv != null && android.os.Build.VERSION.SDK_INT >= 24 && sv.width > 0) {
@@ -1775,12 +1783,14 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             // then bump the key that rebuilds the player slot around B.
                             standbyVisible = true
                             adoptedPlayer = b
-                            extraCandidate = cand
+                            // Append once and jump to that exact index. A blind attempt+1 from
+                            // [cinesrc, vixsrc] landed on vixsrc, and the pin then never bound.
+                            val target = pushCandidate(cand)
                             standbyCandidate = cand
                             // Keep the pin for the adopted attempt so its NativePlayer does not clamp
                             // back to the source default (measured: it sat at 720p).
                             vidfastPin = height
-                            swapTargetAttempt = attempt + 1
+                            swapTargetAttempt = target
                             // Re-arm the stall detector AND retire the cold ladder: B is a fresh
                             // player at a frozen position, and without this the ladder fires on B's
                             // own startup buffering and swaps away from the source that just
@@ -1789,7 +1799,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             stallSince = 0
                             coldTried = true
                             timing.applied()
-                            attempt += 1
+                            attempt = target
                             status = "source found (${got.elapsedMs / 1000}s) - playing..."
                         },
                         onFallback = { reason -> runFallback(reason, cand, handoffPos) },
@@ -2040,11 +2050,10 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                         )
                                     }
                                     if (direct != null) {
-                                        extraCandidate = EngineApi.Candidate(
+                                        attempt = pushCandidate(EngineApi.Candidate(
                                             "vixsrc-direct", direct.url, direct.referer,
                                             "application/x-mpegURL",
-                                        )
-                                        attempt += 1
+                                        ))
                                         status = "switched to vixsrc - playing..."
                                     } else {
                                         // vixsrc has nothing: fall back to the vidfast CDN at the
@@ -2080,11 +2089,10 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             }
                             val s = got.stream
                             if (s != null) {
-                                extraCandidate = EngineApi.Candidate(
+                                attempt = pushCandidate(EngineApi.Candidate(
                                     "vidfast-direct", s.url, s.referer,
                                     "application/x-mpegURL", s.headers,
-                                )
-                                attempt += 1
+                                ))
                                 status = "4K source found (${got.elapsedMs / 1000}s) - playing..."
                             } else {
                                 status = "4K unavailable (${got.detail.take(60)}) - fallback player"
@@ -2105,11 +2113,10 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                 )
                             }
                             if (direct != null) {
-                                extraCandidate = EngineApi.Candidate(
+                                attempt = pushCandidate(EngineApi.Candidate(
                                     "vixsrc-direct", direct.url, direct.referer,
                                     "application/x-mpegURL",
-                                )
-                                attempt += 1
+                                ))
                                 status = "device source found - retrying natively..."
                             } else if (vidfastTry == 0) {
                                 // No vixsrc either: vidfast is the remaining native option, and it
@@ -2128,11 +2135,10 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                 }
                                 val s = got.stream
                                 if (s != null) {
-                                    extraCandidate = EngineApi.Candidate(
+                                    attempt = pushCandidate(EngineApi.Candidate(
                                         "vidfast-direct", s.url, s.referer,
                                         "application/x-mpegURL", s.headers,
-                                    )
-                                    attempt += 1
+                                    ))
                                     status = "device source found - retrying natively..."
                                 } else {
                                     status = "native failed ($msg) - fallback player"

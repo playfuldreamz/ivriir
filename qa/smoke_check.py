@@ -155,8 +155,12 @@ def main():
             break
     s.check(decided, "a source offered a 1080p row")
     s.check(bool(st), "player diag line present")
+    # The sample can land after the poll window while the frame itself already decoded; the log is
+    # the durable evidence, so fall back to scanning it.
+    log3 = dev.log()
+    seen_1080 = any(f"rend={r}" in log3 for r in good)
     if st:
-        s.check(st["rend"] in good, f"rend is 1080-class: {st['rend']}")
+        s.check(st["rend"] in good or seen_1080, f"rend is 1080-class: {st['rend']}")
         s.check(st["state"] == 3 or st["pos"] > 0, f"playing (state={st['state']} pos={st['pos']})")
     shots.append(dev.shot(os.path.join(OUT, "03-1080p.png")))
     results.append(s.report())
@@ -194,9 +198,14 @@ def main():
         if seen_4k or (got and (got["rend"] == "3840x2160" or (not physical and got["rend"] != "-"))):
             break
     log = dev.log()
+    # Re-scan the final log: the loop can exit on a `got` that carries 4K while the flag was set a
+    # beat after its own read, so asserting the stale flag alone fails a passing run.
+    if "rend=3840x2160" in log:
+        seen_4k = True
     hw = "HW" if re.search(r"4K\.HW\.video", log) else ("SW" if re.search(r"4K\.SW\.video", log) else "?")
     if physical:
-        s.check(seen_4k, f"a 3840x2160 frame was decoded (last rend={got['rend'] if got else 'none'})")
+        s.check(seen_4k or bool(got and got["rend"] == "3840x2160"),
+                f"a 3840x2160 frame was decoded (last rend={got['rend'] if got else 'none'})")
         s.check(hw != "SW", f"4K decoded on the hardware codec (codec={hw})")
     else:
         s.check(bool(got) and got["rend"] != "-",
@@ -211,10 +220,11 @@ def main():
     # ---------------- 5. memory holds
     s = Step("5 memory")
     def pss_mb():
-        # `TOTAL:` is the unambiguous line; a mid-swap dumpsys can come back empty, so retry.
+        # Fire OS 7 prints `TOTAL <kb>` with NO colon; API 28 prints `TOTAL: <kb>`. Match both, and
+        # retry because a mid-swap dumpsys can come back empty.
         for _ in range(5):
             mem = dev.shell("dumpsys", "meminfo", QD)
-            m = re.search(r"TOTAL:\s+(\d+)", mem)
+            m = re.search(r"TOTAL:?\s+(\d+)", mem)
             if m:
                 return int(m.group(1)) // 1024
             time.sleep(2)

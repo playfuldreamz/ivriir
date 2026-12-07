@@ -63,6 +63,19 @@ object SwapPolicy {
 
     fun withinTolerance(driftMs: Long): Boolean = kotlin.math.abs(driftMs) <= DRIFT_TOLERANCE_MS
 
+    /**
+     * Index a swap should target after appending [extraCount] rescue candidates to [baseCount] cached
+     * ones — always the LAST element.
+     *
+     * A blind `attempt + 1` is wrong whenever more than one candidate already exists: from
+     * [cinesrc, vixsrc] (base 2) it lands on index 1 (vixsrc) instead of the appended vidfast at
+     * index 2, and the pin then binds to the wrong source (measured on the TV). Indexing off the
+     * appended list also survives a second swap, where a single-slot model had already lost the
+     * earlier candidate.
+     */
+    fun targetedIndex(baseCount: Int, extraCountIncludingNew: Int): Int =
+        (baseCount + extraCountIncludingNew - 1).coerceAtLeast(0)
+
     // ---- handoff state machine -------------------------------------------------------------
 
     enum class State { IDLE, MINTING, PREFETCHING, STANDBY, AWAITING_FRAME, COMMITTED, ABORTED, TIMEOUT }
