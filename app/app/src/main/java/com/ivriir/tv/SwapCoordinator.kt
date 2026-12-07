@@ -40,6 +40,9 @@ class SwapCoordinator(
         private set
     private var committed = false
 
+    /** Last surface size B reported, so the state log says whether it has one at all. */
+    private var surfaceSize = "none"
+
     /**
      * Build, pre-cue and prepare B, pinned to [height].
      *
@@ -71,9 +74,16 @@ class SwapCoordinator(
                 }
             }
 
+            override fun onSurfaceSizeChanged(width: Int, height: Int) {
+                surfaceSize = "${width}x$height"
+            }
+
             override fun onPlaybackStateChanged(state: Int) {
+                // hasSurface used to print currentPosition under its name (a copy-paste slip), so
+                // the log always looked like a surface existed. onSurfaceSizeChanged is the real
+                // evidence: a SurfaceView that never got a surface reports none.
                 android.util.Log.i(TAG, "standby state=$state pos=${player.currentPosition} " +
-                    "hasSurface=${player.currentPosition} rend=${player.videoFormat?.height}")
+                    "surface=$surfaceSize rend=${player.videoFormat?.height}")
             }
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
