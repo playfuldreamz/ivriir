@@ -10,6 +10,7 @@ Two rules drive everything here: **never guess the target**, and **never test a 
 | `harness.py` | the adb harness: target guard, build+install freshness proof, screenshots, Home navigation, the `player` diag parser |
 | `smoke_check.py` | the automated 6-step physical-TV sign-off (see `pc-emulator/PARITY.md`) |
 | `logcat_diff.py` | prints only NEW `IvriirDiag` lines since the last run (per-tag cursor in a temp file); `--grep`, `--serial`, `--tags`, `--reset` |
+| `ui_assert.py` | asserts the on-screen UI tree (uiautomator) as pass/fail: named checks + `--contains`; `--list` prints every labelled node. Complementary to a screenshot, not a replacement |
 | `visual-sweep/`, `pc-emulator/` | earlier sweep tooling and the emulator parity/decoder notes |
 
 ## Target
