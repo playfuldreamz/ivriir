@@ -146,6 +146,23 @@ Release builds are **not debuggable** (`run-as` fails) — use logcat or `uiauto
 debug ↔ release signatures needs `adb uninstall` (wipes Continue Watching and saved quality). Wake
 the TV (`KEYCODE_WAKEUP`) before screenshots; a real 4K UI frame is > 1 MB.
 
+### Where to look
+
+The `IvriirDiag` tag is one stream; these are the lines that answer the usual questions (all
+verified present in the source, 2026-12-06). Use `py qa\logcat_diff.py` to see only new lines.
+
+| question | file | log line |
+|---|---|---|
+| why did the swap rewind / stall | `SwapCoordinator.kt`, `SwapTiming.kt` | `swap trigger=... pos_drift_ms= blackout_ms=` |
+| which segments were prefetched | `SwapPolicy.kt`, `SegmentWarmer.kt`, `MediaPlaylist.kt` | `swap-prefetch from= playheadSeg= segs= offsetWaste=` |
+| was the prefetch a cache write | `SwapCache.kt` | `prefetch: ... cache=true` |
+| why ABR dropped a rendition | `PlaybackPolicy.kt` | `renditions attempt=`, `pstate`, `player attempt=` |
+| why a segment was slow | `HttpEngine.kt` | `httpSlow host= totalMs= dnsMs= connectMs= ttfbMs= status=` |
+| can this device decode X | `DeviceCapabilities.kt` | `decoderCaps | H.264: ... HEVC: ...` |
+| is B really rendering | `SwapCoordinator.kt` | `standby state= surface= rend=` |
+| which quality is pinned | `PlayerPrefs.kt` | quality menu / `player attempt=... rend=` |
+| what the engine returned | `EngineApi.kt` | `load#n host= type= bytes= ms= mbps=` |
+
 ### Registry
 
 `registry/providers/*.json` and `registry/backends/*.json` are the source of truth;
