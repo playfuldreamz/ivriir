@@ -9,6 +9,7 @@ Two rules drive everything here: **never guess the target**, and **never test a 
 | `adb-target.ps1` | `Resolve-AdbTarget` — refuses to pick a device, requires `-AllowPhysical` for a hardware serial |
 | `harness.py` | the adb harness: target guard, build+install freshness proof, screenshots, Home navigation, the `player` diag parser |
 | `smoke_check.py` | the automated 6-step physical-TV sign-off (see `pc-emulator/PARITY.md`) |
+| `logcat_diff.py` | prints only NEW `IvriirDiag` lines since the last run (per-tag cursor in a temp file); `--grep`, `--serial`, `--tags`, `--reset` |
 | `visual-sweep/`, `pc-emulator/` | earlier sweep tooling and the emulator parity/decoder notes |
 
 ## Target
@@ -33,6 +34,17 @@ py qa\harness.py home                      # fresh launch, screenshot Home
 py qa\harness.py find "Breaking Bad"       # locate a card by title (from contentDescription), open it
 py qa\harness.py play <tmdb> --native      # play through ExoPlayer, sample the player line
 py qa\harness.py screenshot name           # raw-bytes screenshot
+```
+
+## Reading the log during a swap
+
+A swap writes dozens of `IvriirDiag` lines per second, so the one line that changed scrolls
+away. Run the diff before and after an action and read only the delta:
+
+```powershell
+py qa\logcat_diff.py --serial emulator-5554          # new lines since last call
+py qa\logcat_diff.py --serial emulator-5554 --grep swap
+py qa\logcat_diff.py --serial emulator-5554 --reset  # forget the cursor
 ```
 
 ## Traps this harness exists to avoid
