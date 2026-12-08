@@ -3,7 +3,7 @@ repo: Ivriir
 status: active
 stack: kotlin, compose-tv, media3, cloudflare-worker, d1, python
 memory: ../memory/Ivriir/
-updated: 2026-12-04
+updated: 2026-12-08
 card-version: 1
 ---
 
@@ -42,7 +42,7 @@ backend findings in `../memory/Ivriir/backends-research.md`.
 
 Thin client → engine → cache; the runner resolves what the Worker cannot.
 
-- `app/` — Kotlin + Compose for TV + Media3 1.5.1, package `com.ivriir.tv`, version 0.2.0.
+- `app/` — Kotlin + Compose for TV + Media3 1.5.1, package `com.ivriir.tv`, version 0.2.2.
 - `engine/` — Cloudflare Worker + D1: registry, health state, `stream_cache`, request queue,
   coverage. Cannot resolve alone (vidrift gates on TLS fingerprint; browser backends need Chrome).
 - `tools/probe/` — resolver (`curl_cffi` + `puppeteer-core`) run by GitHub Actions; drains the
@@ -203,8 +203,9 @@ only `stream_cache.portable` rows are served.
 - **Git:** public repo, branch `master`. Commit only verified changes with a message saying what was
   verified; push only when asked or when the goal includes shipping. Never commit secrets,
   `local.properties`, keystores or build outputs.
-- **Release:** GitHub prerelease v0.2.0; sideload steps in `INSTALL.md`. Known limits: no fast
-  portable 4K source; a fully cold 1080p title may cost one stall while the warmer catches up.
+- **Release:** GitHub releases; latest **v0.2.2** (in-app self-update proven on the Fire TV).
+  Sideload steps in `INSTALL.md`. Known limits: no fast portable 4K source; a fully cold 1080p
+  title may cost one stall while the warmer catches up.
 - **Editing MainActivity.kt (3520 lines): never script blind.** `python`/`sed` edits that
   locate blocks by "the next `}`" or by a fixed slice offset have left the file half-edited
   repeatedly (2026-12-07: dozens of broken builds chasing a swap change). Rules that work:
