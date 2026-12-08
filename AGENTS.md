@@ -205,3 +205,16 @@ only `stream_cache.portable` rows are served.
   `local.properties`, keystores or build outputs.
 - **Release:** GitHub prerelease v0.2.0; sideload steps in `INSTALL.md`. Known limits: no fast
   portable 4K source; a fully cold 1080p title may cost one stall while the warmer catches up.
+- **Editing MainActivity.kt (3520 lines): never script blind.** `python`/`sed` edits that
+  locate blocks by "the next `}`" or by a fixed slice offset have left the file half-edited
+  repeatedly (2026-12-07: dozens of broken builds chasing a swap change). Rules that work:
+  1. Read the exact lines first (`sed -n 'A,Bp'`), edit by line number, and re-read after.
+  2. Keep one backup (`/tmp/MainActivity.before`) and restore with Git for Windows
+     (`"/mnt/c/Program Files/Git/cmd/git.exe" checkout -- <file>`) the moment a script fails
+     mid-way; a WSL `git` here also reports false "modified" files on clean text files.
+  3. Re-add QA hooks from a saved, idempotent script (`.upskill/qa_swap_hook.py`) instead of
+     recreating them by hand, and build after EVERY edit, not after a batch.
+- **Measuring a swap:** the D-pad quality menu is not reachable from adb, so use the QA extras:
+  `--ei swapAfterMs N` (auto swap, needs the hook applied), `--ei forceFallback 1` (PixelCopy
+  path). Read results with `qa/logcat_diff.py` / `qa/ui_assert.py`. `blackout_ms` varies
+  1588-3217 between identical runs, so compare repeats, never one run.
