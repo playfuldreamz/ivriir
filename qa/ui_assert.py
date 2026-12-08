@@ -76,7 +76,9 @@ def dump(serial: str | None) -> list[Node]:
 def check_home(nodes, args):
     labels = [n.label for n in nodes if n.label]
     focused = [n.label for n in nodes if n.focused]
-    missing = [want for want in ["IVRIIR", "Search"] if not any(want in l for l in labels)]
+    # Case-insensitive: the Signal Guide header uses mono uppercase ("SEARCH").
+    missing = [want for want in ["IVRIIR", "Search"]
+               if not any(want.lower() in l.lower() for l in labels)]
     if missing:
         return False, f"missing on Home: {missing}; saw {labels[:12]}"
     if len(focused) > 1:

@@ -36,12 +36,34 @@ Inherits `apps/ivriir/language/tokens.css` (Signal Guide). This page adds no new
 
 ## Implementation notes
 
-- Stack: Compose for TV (later). Scene: `directions/a.tsx` + `a.css`.
+- Stack: Compose for TV. Scene: `directions/a.tsx` + `a.css`.
 - Risks: the shelf must scroll clear of the fixed header; keep PLAY focus-first.
-- Deviations: none.
+- Deviations: see Implementation (2026-12-08).
+
+### Implementation (2026-12-08)
+
+- `DetailScreen` in `app/app/src/main/java/com/ivriir/tv/MainActivity.kt`: 120dp poster left,
+  24sp title, muted 13sp synopsis, interactive SEASON / EPISODE steppers (14sp values),
+  signal PLAY (34dp), and the **season shelf** beneath with the season's real episodes (number,
+  name, runtime, NEXT/WATCHED from local progress). OK on a row plays that episode; the shelf
+  reloads when the season changes. All sizes come from the shared `ST` scale; Home is the
+  reference.
+- **Engine:** the `/v1/tv` shape only carries season counts, so a new read-only
+  `GET /v1/season?id=<tmdb>&season=<n>` proxies TMDB season details (names, runtimes, air dates,
+  overview, still). Deployed 2026-12-08, Worker version `ccb13951-891a-45f6-b907-ce02af56027a`;
+  verified live on Breaking Bad (13 episodes, real names).
+- **Deviations from the scene:** the scene's steppers are read-only boxes; production adds ‹ ›
+  arrows so they are usable with a D-pad. The scene previews 6 static episode rows; production
+  lists every episode in the season (the page scrolls) and an episode row starts playback on OK.
+  Both keep the scene's layout and language.
+- Resume safety: `initialPositionMs` is only applied when the played episode is the one the
+  Detail was opened for, so switching episodes cannot inherit another episode's position.
 
 ## Evidence
 
 - Scene: `studies/ivriir-detail/directions/a.tsx`
 - Screenshots: `studies/ivriir-detail/evidence/a-{desktop,mobile}-{light,dark}.png`
 - Verified 24/24 (0 axe/overflow/console).
+- Implementation: `qa/design-2026-12-08/detail-a-series-1920.png` (Breaking Bad S1 with real
+  episode names), `detail-a-series-s2-1920.png` (season switch to S2),
+  `detail-a-episode-playing-1920.png` (S1 E1 playing, cinesrc).

@@ -15,7 +15,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -40,6 +42,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -47,6 +50,7 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.foundation.focusable
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.media3.common.C
 import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
@@ -63,6 +67,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -100,6 +105,14 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.foundation.clickable
 
 /**
  * Ivriir TV client (MVP).
@@ -151,6 +164,11 @@ class MainActivity : ComponentActivity() {
         qaForceFallback = (intent?.getIntExtra("forceFallback", 0) ?: 0) > 0
         // --es updateUrl <url>: point the self-update check at a local releases JSON (emulator QA).
         UpdateClient.qaReleasesUrl = intent?.getStringExtra("updateUrl")
+        // --es screen search: open a screen directly, so a visual QA pass does not have to fight
+        // D-pad focus through Home. Currently only "search" is defined.
+        val qaScreen = intent?.getStringExtra("screen")
+        // --es title <label>: the OSD title for a --es hls stream (visual QA of the player chrome).
+        val qaTitle = intent?.getStringExtra("title")
         if (qaVidfastPlay > 0) {
             runVidfastPlay(qaVidfastPlay, qaType, qaSeason, qaEpisode)
             return
@@ -162,7 +180,7 @@ class MainActivity : ComponentActivity() {
         SwapCache.install(this)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                App(qaTmdb, qaType, qaSeason, qaEpisode, qaStartMs, qaHls, qaRef, qaSwapAfterMs)
+                App(qaTmdb, qaType, qaSeason, qaEpisode, qaStartMs, qaHls, qaRef, qaSwapAfterMs, qaScreen, qaTitle)
             }
         }
     }
@@ -374,14 +392,24 @@ private fun App(
     qaHls: String? = null,
     qaRef: String? = null,
     qaSwapAfterMs: Int = 0,
+    qaScreen: String? = null,
+    qaTitle: String? = null,
 ) {
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
     val search = remember { SearchState() }
+    // Page B — Labelled Rail. The collapsed flag is hoisted so it survives destination changes;
+    // the rail is not mounted at all on the Player (see the scaffold below).
+    var railCollapsed by rememberSaveable { mutableStateOf(false) }
+    var railActive by remember { mutableStateOf("home") }
+    var homeTarget by remember { mutableStateOf<String?>(null) }
+    val railEntryFocus = remember { FocusRequester() }
+    // QA deep link to a screen (visual QA only; see onCreate).
+    LaunchedEffect(qaScreen) {
+        if (qaScreen == "search") screen = Screen.Search
+    }
     BackHandler(enabled = screen !is Screen.Home) {
-        screen = when (screen) {
-            is Screen.Player -> Screen.Home
-            else -> Screen.Home
-        }
+        railActive = "home"
+        screen = Screen.Home
     }
 
     LaunchedEffect(qaHls) {
@@ -389,11 +417,11 @@ private fun App(
             screen = Screen.Player(
                 PlayRequest(
                     tmdbId = 0,
-                    type = "movie",
-                    title = "qa stream",
-                    baseTitle = "qa stream",
-                    season = 0,
-                    episode = 0,
+                    type = qaType,
+                    title = qaTitle ?: "qa stream",
+                    baseTitle = qaTitle ?: "qa stream",
+                    season = qaSeason,
+                    episode = qaEpisode,
                     poster = null,
                     backdrop = null,
                     embedUrl = qaHls,
@@ -467,67 +495,105 @@ private fun App(
         }
     }
 
-    when (val s = screen) {
-        Screen.Home -> HomeScreen(
-            onOpen = { screen = Screen.Detail(it) },
-            onSearch = { screen = Screen.Search },
-            onResume = { entry ->
-                // Jump straight back into the episode: the picker is preselected and the player
-                // seeks to the saved position, so "continue" is one button press.
-                screen = Screen.Detail(
-                    item = EngineApi.RowItem(
-                        tmdbId = entry.tmdbId,
-                        title = entry.title,
-                        year = null,
-                        type = entry.type,
-                        rating = null,
-                        poster = entry.poster,
-                        backdrop = entry.backdrop,
-                        description = null,
-                    ),
-                    initialSeason = entry.season.coerceAtLeast(1),
-                    initialEpisode = entry.episode.coerceAtLeast(1),
-                    initialPositionMs = entry.positionMs,
-                    autoStart = true,
+    val railPage = when (screen) {
+        Screen.Home -> "HOME"
+        Screen.Search -> "SEARCH"
+        is Screen.Detail -> "DETAIL"
+        is Screen.Player -> ""
+    }
+    Row(Modifier.fillMaxSize()) {
+        Box(Modifier.weight(1f).fillMaxHeight()) {
+            when (val s = screen) {
+                Screen.Home -> HomeScreen(
+                    onOpen = { screen = Screen.Detail(it) },
+                    onSearch = { railActive = "search"; screen = Screen.Search },
+                    onResume = { entry ->
+                        // Jump straight back into the episode: the picker is preselected and the
+                        // player seeks to the saved position, so "continue" is one button press.
+                        screen = Screen.Detail(
+                            item = EngineApi.RowItem(
+                                tmdbId = entry.tmdbId,
+                                title = entry.title,
+                                year = null,
+                                type = entry.type,
+                                rating = null,
+                                poster = entry.poster,
+                                backdrop = entry.backdrop,
+                                description = null,
+                            ),
+                            initialSeason = entry.season.coerceAtLeast(1),
+                            initialEpisode = entry.episode.coerceAtLeast(1),
+                            initialPositionMs = entry.positionMs,
+                            autoStart = true,
+                        )
+                    },
+                    scrollTarget = homeTarget,
+                    onScrollDone = { homeTarget = null },
+                    railFocus = railEntryFocus,
                 )
-            },
-        )
-        Screen.Search -> SearchScreen(
-            state = search,
-            onPlay = { request -> screen = Screen.Player(request) },
-            onOpenDetail = { screen = Screen.Detail(it) },
-        )
-        is Screen.Detail -> DetailScreen(
-            item = s.item,
-            initialSeason = s.initialSeason,
-            initialEpisode = s.initialEpisode,
-            initialPositionMs = s.initialPositionMs,
-            autoStart = s.autoStart,
-            onPlay = { request -> screen = Screen.Player(request) },
-        )
-        is Screen.Player -> PlayerScreen(
-            request = s.request,
-            onExit = { screen = Screen.Home },
-            onNext = { next ->
-                // Auto-advance reuses the whole Detail path (engine cache -> device vixsrc ->
-                // queue -> fallback), so a new episode resolves exactly like a first play.
-                screen = Screen.Detail(
-                    item = EngineApi.RowItem(
-                        tmdbId = s.request.tmdbId,
-                        title = s.request.baseTitle,
-                        year = null,
-                        type = s.request.type,
-                        rating = null,
-                        poster = s.request.poster,
-                        backdrop = s.request.backdrop,
-                        description = null,
-                    ),
-                    initialSeason = next.season,
-                    initialEpisode = next.episode,
-                    autoStart = true,
+                Screen.Search -> SearchScreen(
+                    state = search,
+                    onPlay = { request -> screen = Screen.Player(request) },
+                    onOpenDetail = { screen = Screen.Detail(it) },
+                    onBack = { railActive = "home"; screen = Screen.Home },
+                    railFocus = railEntryFocus,
                 )
-            },
-        )
+                is Screen.Detail -> DetailScreen(
+                    item = s.item,
+                    initialSeason = s.initialSeason,
+                    initialEpisode = s.initialEpisode,
+                    initialPositionMs = s.initialPositionMs,
+                    autoStart = s.autoStart,
+                    onPlay = { request -> screen = Screen.Player(request) },
+                )
+                is Screen.Player -> PlayerScreen(
+                    request = s.request,
+                    onExit = { railActive = "home"; screen = Screen.Home },
+                    onNext = { next ->
+                        // Auto-advance reuses the whole Detail path (engine cache -> device vixsrc
+                        // -> queue -> fallback), so a new episode resolves exactly like a first play.
+                        screen = Screen.Detail(
+                            item = EngineApi.RowItem(
+                                tmdbId = s.request.tmdbId,
+                                title = s.request.baseTitle,
+                                year = null,
+                                type = s.request.type,
+                                rating = null,
+                                poster = s.request.poster,
+                                backdrop = s.request.backdrop,
+                                description = null,
+                            ),
+                            initialSeason = next.season,
+                            initialEpisode = next.episode,
+                            autoStart = true,
+                        )
+                    },
+                )
+            }
+        }
+        // Page B — Labelled Rail. Never mounted on the Player: the picture is full-bleed and the
+        // OSD owns the screen, so there is no hidden tab-stop to land on either.
+        if (screen !is Screen.Player) {
+            SgRail(
+                collapsed = railCollapsed,
+                page = railPage,
+                activeId = when (screen) {
+                    Screen.Search -> "search"
+                    Screen.Home -> railActive
+                    else -> null
+                },
+                onToggle = { railCollapsed = !railCollapsed },
+                onNavigate = { item ->
+                    railActive = item.id
+                    when (item.id) {
+                        "home" -> { homeTarget = "top"; screen = Screen.Home }
+                        "search" -> { homeTarget = null; screen = Screen.Search }
+                        else -> { homeTarget = item.target; screen = Screen.Home }
+                    }
+                },
+                entryFocus = railEntryFocus,
+            )
+        }
     }
 }
 
@@ -538,6 +604,11 @@ private fun HomeScreen(
     onOpen: (EngineApi.RowItem) -> Unit,
     onSearch: () -> Unit,
     onResume: (ContinueWatching.Entry) -> Unit,
+    /** Rail section jump: "top", "continue", or a catalogue row title. */
+    scrollTarget: String? = null,
+    onScrollDone: () -> Unit = {},
+    /** RIGHT from the hero/status SEARCH enters the rail here. */
+    railFocus: FocusRequester? = null,
 ) {
     val context = LocalContext.current
     var rows by remember { mutableStateOf<List<EngineApi.Row>>(emptyList()) }
@@ -547,6 +618,29 @@ private fun HomeScreen(
     val firstCard = remember { FocusRequester() }
     // Owned here so a row can scroll itself fully into view when it takes focus.
     val listState = rememberLazyListState()
+
+    // Rail section jumps. "top" returns to the hero; "continue" to the timetable; anything else
+    // matches a catalogue row title. The target is cleared once consumed so recomposition does
+    // not keep re-scrolling.
+    LaunchedEffect(scrollTarget, rows, resume) {
+        val target = scrollTarget ?: return@LaunchedEffect
+        if (target == "top") {
+            runCatching { listState.animateScrollToItem(0) }
+            onScrollDone()
+            return@LaunchedEffect
+        }
+        if (rows.isEmpty()) return@LaunchedEffect
+        val hasHero = rows.firstOrNull()?.items?.isNullOrEmpty() == false
+        val base = (if (hasHero) 1 else 0) + (if (resume.isNotEmpty()) 1 else 0)
+        val index = if (target == "continue") {
+            if (resume.isNotEmpty()) (if (hasHero) 1 else 0) else -1
+        } else {
+            val rowIndex = rows.indexOfFirst { it.title.equals(target, ignoreCase = true) }
+            if (rowIndex >= 0) base + rowIndex else -1
+        }
+        if (index >= 0) runCatching { listState.animateScrollToItem(index) }
+        onScrollDone()
+    }
 
     // ---- self-update ----
     val updateScope = rememberCoroutineScope()
@@ -615,6 +709,10 @@ private fun HomeScreen(
         resume = withContext(Dispatchers.IO) { ContinueWatching.list(context) }
         try {
             rows = withContext(Dispatchers.IO) { EngineApi.rows() }
+            android.util.Log.i(
+                "IvriirDiag",
+                "home rows=" + rows.joinToString { "${it.title}:${it.items.size}" },
+            )
         } catch (e: Exception) {
             error = e.message
         } finally {
@@ -633,29 +731,30 @@ private fun HomeScreen(
     LaunchedEffect(rows, resume) {
         if (!focusGranted && rows.isNotEmpty()) {
             kotlinx.coroutines.delay(120)
+            // The hero is item 0. Scroll there BEFORE asking for focus, otherwise the list can be
+            // parked on the Continue table and the hero's focus target is not composed yet, so the
+            // request fails and focus falls back to the status strip.
+            runCatching { listState.scrollToItem(0) }
             runCatching { firstCard.requestFocus() }
             focusGranted = true
         }
     }
 
-    Column(Modifier.fillMaxSize().background(Color(0xFF0B0B0F)).padding(top = 28.dp, bottom = 20.dp)) {
+    Column(Modifier.fillMaxSize().background(SG.bg).padding(top = 18.dp, bottom = 20.dp)) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 48.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("IVRIIR", style = MaterialTheme.typography.displaySmall, color = Color(0xFFE8E8F0))
-            Spacer(Modifier.width(24.dp))
-            Text(
-                if (loading) "loading..." else "Search once. It plays.",
-                color = Color(0xFF8A8AA0),
-                fontSize = 16.sp,
+            SgStatusStrip(
+                status = when {
+                    loading -> "LOADING"
+                    rows.isNotEmpty() -> "${rows.sumOf { it.items.size }} TITLES"
+                    else -> "IDLE"
+                },
+                onUpdate = { checkForUpdate(verbose = true) },
+                onSearch = onSearch,
+                railFocus = railFocus,
             )
-            Spacer(Modifier.weight(1f))
-            // Update first, then Search: the badge is only meaningful when there is one, and an
-            // explicit check is always available.
-            UpdateBadge(updateState, onCheck = { checkForUpdate(verbose = true) })
-            Spacer(Modifier.width(16.dp))
-            TvButton("Search") { onSearch() }
         }
         // Update prompt sits under the header, over the rows.
         prompt?.let { info ->
@@ -683,8 +782,10 @@ private fun HomeScreen(
         // 540 dp of screen, so 174 dp of every poster card was cut off and its title was never
         // fully visible. Making the page a single LazyColumn lets everything scroll, which is what
         // a TV grid needs: nothing may be permanently pinned if the content does not fit.
+        // The hero is item 0 of the list (see below): it scrolls away so the shelves get the
+        // full 540 dp viewport. It used to sit above the list and permanently eat ~half of it.
         LazyColumn(
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
             // Bottom padding must leave room for a WHOLE row beneath the last one.
             //
             // Without it the list runs out of scrollable content at the final row, so
@@ -692,29 +793,110 @@ private fun HomeScreen(
             // fixed header - measured: "Popular series" clipped while every earlier row was fine.
             // 300 dp is about one poster card, which is exactly the room the last row needs to
             // scroll clear of the header.
-            contentPadding = PaddingValues(bottom = 300.dp),
+            contentPadding = PaddingValues(bottom = 200.dp),
             state = listState,
         ) {
-            if (resume.isNotEmpty()) {
-                item(key = "resume-label") {
+            // NOW panel: the first catalog title as a 3-column instrument readout (art, info,
+            // specs), straight from the chosen Signal Guide home scene. It is the first ITEM so
+            // it scrolls away instead of pinning half the viewport.
+            rows.firstOrNull()?.items?.firstOrNull()?.let { now ->
+                item(key = "hero") {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 48.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp)
+                            .border(1.dp, SG.line).background(SG.panel).padding(14.dp),
+                        verticalAlignment = Alignment.Top,
                     ) {
-                        Text("Continue watching", color = Color(0xFFB9B9CC), fontSize = 19.sp)
+                        Box(Modifier.width(ST.artHero).aspectRatio(2f / 3f).border(1.dp, SG.line).background(SG.bg)) {
+                            now.poster?.let {
+                                AsyncImage(it, contentDescription = now.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                            }
+                        }
                         Spacer(Modifier.width(16.dp))
-                        Text("MENU = remove", color = Color(0xFF6F6F85), fontSize = 13.sp)
+                        Column(Modifier.weight(1f)) {
+                            SgLabel("NOW \u00b7 " + listOfNotNull(now.year, now.type.uppercase()).joinToString(" \u00b7 "), color = SG.amber, size = ST.meta)
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                now.title,
+                                color = SG.ink,
+                                fontSize = ST.display.sp,
+                                letterSpacing = (-0.5).sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            now.description?.let {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    it,
+                                    color = SG.muted,
+                                    fontSize = ST.body.sp,
+                                    lineHeight = 18.sp,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.fillMaxWidth(0.9f),
+                                )
+                            }
+                            Spacer(Modifier.height(12.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                SgPrimaryButton(
+                                    label = "\u25b6 OPEN",
+                                    onClick = { onOpen(now) },
+                                    focusRequester = firstCard,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                SgButton("SEARCH", onClick = onSearch, rightFocus = railFocus)
+                            }
+                        }
+                        Spacer(Modifier.width(16.dp))
+                        // The scene's readout is a stacked spec column, not a horizontal strip.
+                        Column(
+                            Modifier.width(150.dp).border(1.dp, SG.line).padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            listOf(
+                                "YEAR" to (now.year ?: "-"),
+                                "SCORE" to (now.rating?.let { "%.1f".format(it) } ?: "-"),
+                                "KIND" to now.type.uppercase(),
+                                "READY" to "YES",
+                            ).forEachIndexed { i, (k, v) ->
+                                if (i > 0) Spacer(Modifier.height(8.dp))
+                                SgLabel(k, size = ST.micro)
+                                Text(
+                                    v,
+                                    color = if (v == "YES") SG.signal else SG.ink,
+                                    fontSize = ST.value.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
+                        }
                     }
                 }
-                item(key = "resume-row") {
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        contentPadding = PaddingValues(horizontal = 48.dp),
-                    ) {
-                        itemsIndexed(resume) { index, entry ->
-                            ResumeCard(
+            }
+            if (resume.isNotEmpty()) {
+                // One full-width timetable, exactly as the chosen scene: header row, then the
+                // Continue rows stacked vertically. This used to be a horizontal LazyRow of
+                // full-width rows, so each item was ~152 dp wide and its title/episode/progress
+                // columns collapsed to nothing (measured: only "01" and the time survived).
+                item(key = "resume") {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            SgLabel("\u25B8", color = SG.signal, size = 12)
+                            Spacer(Modifier.width(6.dp))
+                            SgLabel("CONTINUE", color = SG.ink, size = ST.section)
+                            Spacer(Modifier.width(16.dp))
+                            SgLabel("MENU = REMOVE", size = 10)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(Modifier.fillMaxWidth().border(1.dp, SG.line).padding(horizontal = 12.dp, vertical = 6.dp)) {
+                            SgLabel("\u2116", size = 9, modifier = Modifier.width(40.dp))
+                            SgLabel("TITLE", size = 9, modifier = Modifier.weight(1.6f))
+                            SgLabel("EPISODE", size = 9, modifier = Modifier.weight(1.2f))
+                            SgLabel("PROGRESS", size = 9, modifier = Modifier.weight(1.2f))
+                            SgLabel("LEFT", size = 9, modifier = Modifier.width(90.dp))
+                        }
+                        resume.forEachIndexed { index, entry ->
+                            ResumeLine(
+                                index = index,
                                 entry = entry,
-                                focusRequester = if (index == 0) firstCard else null,
+                                focusRequester = null,
                                 onClick = { onResume(entry) },
                                 onRemove = { forget(entry) },
                             )
@@ -734,10 +916,15 @@ private fun HomeScreen(
                 // index, which is exactly the unit that must fit.
                 var rowFocused by remember { mutableStateOf(false) }
                 LaunchedEffect(rowFocused) {
-                    if (rowFocused) {
+                    // Only after entry focus has settled: the first focus must not yank the list
+                    // away from the hero before the user has moved.
+                    if (rowFocused && focusGranted) {
                         // -1 accounts for the optional Continue-watching entries above the rows, so
                         // the index matches what the LazyColumn actually holds.
-                        val offset = if (resume.isNotEmpty()) 2 else 0
+                        // The hero is item 0 and the Continue table item 1, so the row index must
+                        // account for both before pointing at the first catalogue row.
+                        val hasHero = rows.firstOrNull()?.items?.isNullOrEmpty() == false
+                        val offset = (if (hasHero) 1 else 0) + (if (resume.isNotEmpty()) 1 else 0)
                         // scrollOffset must leave room for the fixed header (title + Search), or
                         // aligning to the top tucks the row's own label underneath it. Measured:
                         // "Popular series" was clipped at the top with offset 0. 96 px is the
@@ -750,33 +937,45 @@ private fun HomeScreen(
                         .fillMaxWidth()
                         .onFocusChanged { rowFocused = it.hasFocus },
                 ) {
-                    Text(
-                        row.title,
-                        color = Color(0xFFB9B9CC),
-                        fontSize = 19.sp,
-                        modifier = Modifier.padding(horizontal = 48.dp, vertical = 4.dp),
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SgLabel("\u25B8", color = SG.signal, size = 12)
+                        Spacer(Modifier.width(6.dp))
+                        SgLabel(row.title.uppercase(), color = SG.ink, size = ST.section)
+                        Spacer(Modifier.width(8.dp))
+                        Box(Modifier.border(1.dp, SG.line).padding(horizontal = 5.dp)) {
+                            SgLabel(row.items.size.toString(), size = 10)
+                        }
+                    }
                     LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         // Vertical inset so a focused card's scale-up does not paint over the row
                         // label. tv-material3 scales a focused Card by 1.1, so the card grows ~5%
                         // beyond its layout bounds on every side: on a ~341 dp card that is ~17 dp.
                         // Measured before this: "Popular series" was fully on screen (uiautomator
                         // y=278..322) yet looked clipped, because the focused poster was drawn on
                         // top of it. This padding gives the scale somewhere to go.
-                        contentPadding = PaddingValues(horizontal = 48.dp, vertical = 20.dp),
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
                     ) {
                         itemsIndexed(row.items) { itemIndex, item ->
                             PosterCard(
                                 item = item,
-                                focusRequester = if (resume.isEmpty() && rowIndex == 0 && itemIndex == 0 && !focusGranted) {
-                                    firstCard
-                                } else {
-                                    null
-                                },
+                                focusRequester = null,
                                 onClick = { onOpen(item) },
                             )
                         }
+                    }
+                }
+            }
+            if (!loading && rows.isEmpty()) {
+                item(key = "empty") {
+                    Box(
+                        Modifier.fillMaxWidth().padding(horizontal = 18.dp)
+                            .border(1.dp, SG.line).padding(16.dp),
+                    ) {
+                        SgLabel("NO CATALOG ROWS - THE ENGINE RETURNED NOTHING", size = 11)
                     }
                 }
             }
@@ -785,6 +984,54 @@ private fun HomeScreen(
 }
 
 /** "Continue watching" card: artwork, episode label, remaining time and a progress bar. */
+/** One row of the Continue timetable: number, title, episode, meter+percent, time left. */
+@Composable
+private fun ResumeLine(
+    index: Int,
+    entry: ContinueWatching.Entry,
+    focusRequester: FocusRequester?,
+    onClick: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    // 2dp transparent ring always: the table's hairlines stay 1dp, and focus adds a signal ring
+    // without changing the row's size (a D-pad table must not reflow when focus moves).
+    Box(Modifier.fillMaxWidth().border(2.dp, if (focused) SG.signal else Color.Transparent)) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .onFocusChanged { focused = it.isFocused }
+                .border(1.dp, SG.line)
+                .background(SG.panel)
+                .onPreviewKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown && event.key == Key.Menu) { onRemove(); true } else false
+                }
+                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+                .clickable(onClick = onClick)
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SgLabel((index + 1).toString().padStart(2, '0'), size = 11, modifier = Modifier.width(40.dp))
+            Row(Modifier.weight(1.6f), verticalAlignment = Alignment.CenterVertically) {
+                Text(entry.title, color = SG.ink, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            SgLabel(
+                if (entry.isTv) "S${entry.season} E${entry.episode}" else "FILM",
+                size = 12, modifier = Modifier.weight(1.2f),
+            )
+            Row(Modifier.weight(1.2f), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f).height(5.dp).background(SG.line)) {
+                    Box(Modifier.fillMaxWidth(entry.progress).height(5.dp).background(SG.signal))
+                }
+                Spacer(Modifier.width(8.dp))
+                SgLabel("${(entry.progress * 100).toInt()}%", size = 11)
+            }
+            Spacer(Modifier.width(12.dp))
+            SgLabel(fmt(entry.remainingMs), size = 12, modifier = Modifier.width(90.dp))
+        }
+    }
+}
+
 @Composable
 private fun ResumeCard(
     entry: ContinueWatching.Entry,
@@ -794,7 +1041,7 @@ private fun ResumeCard(
 ) {
     Card(
         onClick = onClick,
-        colors = CardDefaults.colors(containerColor = Color(0xFF14141C)),
+        colors = CardDefaults.colors(containerColor = SG.panel),
         modifier = Modifier
             .width(260.dp)
             // Fire TV remote MENU key. Long-press on a tv-material3 Card is not exposed, and a
@@ -832,13 +1079,13 @@ private fun ResumeCard(
                         Modifier
                             .fillMaxWidth(entry.progress)
                             .height(5.dp)
-                            .background(Color(0xFF7BD88F)),
+                            .background(SG.signal),
                     )
                 }
             }
             Text(
                 entry.title,
-                color = Color(0xFFF2F2F8),
+                color = SG.ink,
                 fontSize = 15.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -849,8 +1096,9 @@ private fun ResumeCard(
                     if (entry.isTv) append("S${entry.season} E${entry.episode}  -  ")
                     append("${fmt(entry.remainingMs)} left")
                 },
-                color = Color(0xFF8A8AA0),
+                color = SG.muted,
                 fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = 10.dp).padding(bottom = 8.dp),
@@ -865,24 +1113,28 @@ private fun PosterCard(
     focusRequester: FocusRequester?,
     onClick: () -> Unit,
 ) {
-    Card(
-        onClick = onClick,
-        colors = CardDefaults.colors(containerColor = Color(0xFF14141C)),
-        modifier = Modifier
-            .width(190.dp)
+    var focused by remember { mutableStateOf(false) }
+    // 2dp transparent ring always, so focus never changes the card's size. The scene's tiles
+    // have a 1px frame and no focus scale; this keeps the same geometry on a D-pad.
+    Box(
+        Modifier
+            .width(ST.artTile)
+            .border(2.dp, if (focused) SG.signal else Color.Transparent)
+            .onFocusChanged { focused = it.isFocused }
             // A stable handle for automated tests.
             //
             // uiautomator reports the FOCUSED Compose node as the header, so a harness had to open
             // cards one by one and read the Detail screen to learn what it had selected - a ~7 min
             // walk with blind BACK -> sleep -> RIGHT steps. This tag makes the card addressable
             // directly: "card:<tmdbId>". contentDescription carries the title for the same reason.
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .clickable(onClick = onClick)
             .semantics(mergeDescendants = true) {
                 testTag = "card:${item.tmdbId}"
                 contentDescription = item.title
-            }
-            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
+            },
     ) {
-        Column {
+        Column(Modifier.fillMaxWidth().border(1.dp, SG.line).background(SG.panel)) {
             // Poster artwork at a true 2:3 ratio (190 x 285) rather than a fixed 270 dp height.
             //
             // The old 270 dp image + 2-line title + padding came to ~326 dp per card. With the
@@ -893,18 +1145,28 @@ private fun PosterCard(
                 model = item.poster,
                 contentDescription = item.title,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(2f / 3f),
+                modifier = Modifier.fillMaxWidth().aspectRatio(2f / 3f),
             )
-            Text(
-                item.title,
-                color = Color(0xFFF2F2F8),
-                fontSize = 15.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            )
+            Column(Modifier.padding(horizontal = 6.dp, vertical = 5.dp)) {
+                Text(
+                    item.title,
+                    color = SG.ink,
+                    fontSize = ST.label.sp,
+                    lineHeight = 14.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(3.dp))
+                // The scene's tile meta: year, quality, rating. A catalogue row carries no quality,
+                // so year + rating fill the same slot honestly.
+                SgLabel(
+                    listOfNotNull(
+                        item.year,
+                        item.rating?.let { "\u2605${"%.1f".format(it)}" },
+                    ).joinToString("  "),
+                    size = ST.micro,
+                )
+            }
         }
     }
 }
@@ -921,6 +1183,7 @@ private fun DetailScreen(
     onPlay: (PlayRequest) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val ctx = LocalContext.current
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var queued by remember { mutableStateOf<String?>(null) }
@@ -934,6 +1197,12 @@ private fun DetailScreen(
     var tvError by remember(item.tmdbId) { mutableStateOf<String?>(null) }
     var seasonIdx by remember(item.tmdbId) { mutableStateOf(0) }
     var episode by remember(item.tmdbId) { mutableStateOf(1) }
+    // The selected season's episodes (real names/runtimes) and local progress entries for the
+    // shelf's NEXT / WATCHED states.
+    var seasonList by remember(item.tmdbId) { mutableStateOf<List<EngineApi.Episode>>(emptyList()) }
+    var episodesLoading by remember(item.tmdbId) { mutableStateOf(false) }
+    var episodesError by remember(item.tmdbId) { mutableStateOf<String?>(null) }
+    var resumeEntries by remember(item.tmdbId) { mutableStateOf<List<ContinueWatching.Entry>>(emptyList()) }
 
     LaunchedEffect(item.tmdbId) {
         if (isTv) {
@@ -949,7 +1218,27 @@ private fun DetailScreen(
                     }
                 }
                 .onFailure { tvError = it.message }
+            runCatching { withContext(Dispatchers.IO) { ContinueWatching.list(ctx) } }
+                .onSuccess { all ->
+                    resumeEntries = all.filter { it.tmdbId == item.tmdbId && it.type == item.type }
+                }
         }
+    }
+
+    // The selected season's episode names. Keyed on tvInfo too, because the first pass can run
+    // before the season metadata arrives and has no season number to ask for.
+    LaunchedEffect(item.tmdbId, seasonIdx, tvInfo) {
+        if (!isTv) return@LaunchedEffect
+        val season = tvInfo?.seasons?.getOrNull(seasonIdx) ?: return@LaunchedEffect
+        episodesLoading = true
+        episodesError = null
+        runCatching { withContext(Dispatchers.IO) { EngineApi.seasonEpisodes(item.tmdbId, season.number) } }
+            .onSuccess { seasonList = it.episodes }
+            .onFailure {
+                episodesError = it.message
+                seasonList = emptyList()
+            }
+        episodesLoading = false
     }
 
     LaunchedEffect(Unit) { runCatching { playFocus.requestFocus() } }
@@ -960,7 +1249,6 @@ private fun DetailScreen(
     // across the gap that matters (Detail -> PLAY); Android reaps an idle empty webview_service,
     // so a launch-time warm-up could be gone by the time anyone presses PLAY.
     // An Auto/1080p user never reaches this branch and never initialises a WebView at all.
-    val ctx = LocalContext.current
     LaunchedEffect(Unit) {
         val activity = ctx.findActivity()
         val hasPrefs = ctx.getSharedPreferences("ivriir_player", android.content.Context.MODE_PRIVATE)
@@ -977,10 +1265,13 @@ private fun DetailScreen(
         }
     }
 
-    fun start() {
+    fun start(epOverride: Int? = null) {
         val seasonNumber = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
-        val episodeNumber = if (isTv) episode else 1
+        val episodeNumber = if (isTv) (epOverride ?: episode) else 1
         val label = if (isTv) "${item.title}  S$seasonNumber E$episodeNumber" else item.title
+        // Resume only the episode the Detail was opened for. Selecting a different episode must
+        // not inherit the saved position of the first one.
+        val startAt = if (seasonNumber == initialSeason && episodeNumber == initialEpisode) initialPositionMs else 0L
         // "Up next" is computed here because this is the only place that has the whole season
         // list; the player then needs no network call when the episode ends.
         val nextEpisode = if (isTv) {
@@ -1076,7 +1367,7 @@ private fun DetailScreen(
                             candidates = candidates,
                             subtitles = pb.subtitles,
                             provider = provider,
-                            startPositionMs = initialPositionMs,
+                            startPositionMs = startAt,
                             next = nextEpisode,
                         ),
                     )
@@ -1098,159 +1389,279 @@ private fun DetailScreen(
         }
     }
 
-    Box(Modifier.fillMaxSize().background(Color(0xFF0B0B0F))) {
-        item.backdrop?.let {
-            AsyncImage(
-                model = it,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                // Dimmer than before: the text below is the content, and at 0.35 the artwork was
-                // bright enough that the description, the stepper labels and the hint all had to
-                // compete with it (measured on Breaking Bad: every line sat on a lit desert).
-                alpha = 0.22f,
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-        // Scrim behind the text column.
-        //
-        // WHY: the detail screen had NO scrim, so all copy rendered straight onto the backdrop.
-        // On a bright image (Breaking Bad's desert, Shawshank's poster) the description, the
-        // SEASON/EPISODE labels and "UP = episodes - BACK = home" were all low-contrast, and the
-        // hint next to PLAY read as clutter rather than a hint. A left-to-right gradient is the
-        // standard TV pattern: the text side is opaque enough for legibility while the right side
-        // still shows the artwork.
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.horizontalGradient(
-                        // Wide solid-to-transparent ramp so long descriptions stay readable all the
-                        // way to the 0.75f width they are constrained to.
-                        0f to Color(0xF20B0B0F),
-                        0.55f to Color(0xD90B0B0F),
-                        0.78f to Color(0x000B0B0F),
-                    ),
-                ),
-        )
-        // Scrollable so a long synopsis plus the episode picker can never crowd PLAY out of reach.
-        Column(
-            Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(56.dp),
+    // Signal Guide (language C) Detail - "A Poster + Spec": artwork anchored left, the spec
+    // column beside it, season/episode steppers under the description, PLAY as the one
+    // signal-coloured action, and the season shelf beneath with real episode names.
+    Column(
+        Modifier.fillMaxSize().background(SG.bg).verticalScroll(rememberScrollState()),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 20.dp),
+            verticalAlignment = Alignment.Top,
         ) {
-            Text(item.title, color = Color(0xFFF5F5FA), fontSize = 40.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.height(8.dp))
-            Text(
-                listOfNotNull(item.year, item.type.uppercase(), item.rating?.let { "rated $it" }).joinToString("   -   "),
-                color = Color(0xFFB9B9CC),
-                fontSize = 17.sp,
-            )
-            Spacer(Modifier.height(18.dp))
-            item.description?.let {
-                Text(it, color = Color(0xFFD6D6E2), fontSize = 17.sp, maxLines = 5, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.fillMaxWidth(0.75f))
-                Spacer(Modifier.height(20.dp))
-            }
-            if (isTv) {
-                val seasons = tvInfo?.seasons ?: emptyList()
-                val season = seasons.getOrNull(seasonIdx)
-                when {
-                    tvInfo == null && tvError == null -> {
-                        Text("loading episodes...", color = Color(0xFF8A8AA0), fontSize = 15.sp)
-                    }
-                    season == null -> {
-                        Text(
-                            "no episode list for this show" + (tvError?.let { " ($it)" } ?: ""),
-                            color = Color(0xFFFF8A80),
-                            fontSize = 15.sp,
+            Column(Modifier.width(ST.artPoster)) {
+                Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).border(1.dp, SG.line).background(SG.panel)) {
+                    item.poster?.let {
+                        AsyncImage(
+                            model = it,
+                            contentDescription = item.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
                         )
                     }
-                    else -> {
-                        val s = season
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Stepper(
-                                label = "SEASON",
-                                value = "S${s.number}",
-                                canPrev = seasonIdx > 0,
-                                canNext = seasonIdx + 1 < seasons.size,
-                                onPrev = { seasonIdx -= 1; episode = 1 },
-                                onNext = { seasonIdx += 1; episode = 1 },
-                            )
-                            Spacer(Modifier.width(24.dp))
-                            Stepper(
-                                label = "EPISODE",
-                                value = "E$episode",
-                                canPrev = episode > 1,
-                                canNext = episode < s.episodes,
-                                onPrev = { episode -= 1 },
-                                onNext = { episode += 1 },
-                            )
-                            Spacer(Modifier.width(20.dp))
-                            Text(
-                                if (s.episodes > 0) "${s.episodes} episodes in season ${s.number}" else "",
-                                color = Color(0xFF8A8AA0),
-                                fontSize = 15.sp,
+                }
+                Spacer(Modifier.height(8.dp))
+                SgLabel("TMDB ${item.tmdbId}", size = ST.meta)
+            }
+            Spacer(Modifier.width(24.dp))
+            Column(Modifier.weight(1f)) {
+                SgLabel(
+                    listOfNotNull(item.year, item.type.uppercase(), item.rating?.let { "\u2605 $it" }).joinToString("   \u00b7   "),
+                    color = SG.signal,
+                    size = ST.meta,
+                )
+                Spacer(Modifier.height(5.dp))
+                Text(
+                    item.title,
+                    color = SG.ink,
+                    fontSize = ST.display.sp,
+                    lineHeight = (ST.display + 2).sp,
+                    letterSpacing = (-0.5).sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(7.dp))
+                item.description?.let {
+                    Text(
+                        it,
+                        color = SG.muted,
+                        fontSize = ST.body.sp,
+                        lineHeight = 18.sp,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth(0.92f),
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+                if (isTv) {
+                    val seasons = tvInfo?.seasons ?: emptyList()
+                    val season = seasons.getOrNull(seasonIdx)
+                    when {
+                        tvInfo == null && tvError == null -> SgLabel("LOADING EPISODES...", size = ST.meta)
+                        season == null -> SgLabel(
+                            "NO EPISODE LIST" + (tvError?.let { " ($it)" } ?: ""),
+                            color = SG.amber,
+                        )
+                        else -> {
+                            val sn = season
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Stepper(
+                                    label = "SEASON",
+                                    value = "S${sn.number}",
+                                    count = seasons.size,
+                                    canPrev = seasonIdx > 0,
+                                    canNext = seasonIdx + 1 < seasons.size,
+                                    onPrev = { seasonIdx -= 1; episode = 1 },
+                                    onNext = { seasonIdx += 1; episode = 1 },
+                                )
+                                Stepper(
+                                    label = "EPISODE",
+                                    value = "E$episode",
+                                    count = sn.episodes,
+                                    canPrev = episode > 1,
+                                    canNext = episode < sn.episodes,
+                                    onPrev = { episode -= 1 },
+                                    onNext = { episode += 1 },
+                                )
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            SgLabel(
+                                "${sn.episodes} EPISODES IN SEASON ${sn.number}  \u00b7  SEASON ${seasonIdx + 1}/${seasons.size}",
+                                size = ST.micro,
                             )
                         }
                     }
+                    Spacer(Modifier.height(14.dp))
                 }
-                Spacer(Modifier.height(26.dp))
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Card(
-                    onClick = { start() },
-                    colors = CardDefaults.colors(containerColor = Color(0xFF7BD88F)),
-                    modifier = Modifier.focusRequester(playFocus),
-                ) {
-                    Box(Modifier.padding(horizontal = 40.dp, vertical = 18.dp)) {
-                        Text(if (loading) "WORKING..." else "PLAY", color = Color(0xFF0B0B0F), fontSize = 20.sp)
-                    }
+                val playSeason = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SgPrimaryButton(
+                        label = when {
+                            loading -> "WORKING..."
+                            isTv -> "\u25b6 PLAY S$playSeason E$episode"
+                            else -> "\u25b6 PLAY"
+                        },
+                        onClick = { start() },
+                        focusRequester = playFocus,
+                    )
+                    Spacer(Modifier.width(16.dp))
+                    SgLabel(if (isTv) "DOWN = EPISODES   \u00b7   BACK = HOME" else "BACK = HOME", size = 10)
                 }
+                error?.let { Spacer(Modifier.height(12.dp)); SgLabel("ENGINE: $it", color = SG.amber, size = 11) }
+                queued?.let { Spacer(Modifier.height(12.dp)); SgLabel(it.uppercase(), color = SG.signal, size = 11) }
             }
-            // Hint moved out of the PLAY row and onto its own line.
-            //
-            // It used to sit directly beside the button, where it read as clutter crowding PLAY and
-            // shared the same line as the primary action. As a quiet line underneath it is legible
-            // without competing: on a TV the D-pad hints belong below the action, not next to it.
-            Spacer(Modifier.height(14.dp))
-            Text(
-                if (isTv) "UP = episodes   -   BACK = home" else "BACK = home",
-                color = Color(0xFF8A8AA0),
-                fontSize = 14.sp,
-            )
-            error?.let {
-                Spacer(Modifier.height(12.dp))
-                Text("Engine: $it", color = Color(0xFFFF8A80), fontSize = 15.sp)
+        }
+
+        if (isTv) {
+            val seasons = tvInfo?.seasons ?: emptyList()
+            val season = seasons.getOrNull(seasonIdx)
+            if (season != null) {
+                EpisodeShelf(
+                    season = season.number,
+                    episodes = seasonList,
+                    selected = episode,
+                    resume = resumeEntries,
+                    loading = episodesLoading,
+                    error = episodesError,
+                    onPlay = { ep ->
+                        episode = ep.number
+                        start(ep.number)
+                    },
+                )
             }
-            queued?.let {
-                Spacer(Modifier.height(12.dp))
-                Text(it, color = Color(0xFF7BD88F), fontSize = 15.sp)
+        }
+        Spacer(Modifier.height(24.dp))
+    }
+}
+
+/** Season shelf: the selected season's episodes with names, runtimes and local progress. */
+@Composable
+private fun EpisodeShelf(
+    season: Int,
+    episodes: List<EngineApi.Episode>,
+    selected: Int,
+    resume: List<ContinueWatching.Entry>,
+    loading: Boolean,
+    error: String?,
+    onPlay: (EngineApi.Episode) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SgLabel("\u25b8", color = SG.signal, size = 12)
+            Spacer(Modifier.width(6.dp))
+            SgLabel("SEASON $season", color = SG.ink, size = ST.section)
+            Spacer(Modifier.width(10.dp))
+            if (episodes.isNotEmpty()) SgLabel("${episodes.size} EPISODES", size = ST.micro)
+            Spacer(Modifier.weight(1f))
+            SgLabel("OK = PLAY EPISODE", size = ST.micro)
+        }
+        Spacer(Modifier.height(6.dp))
+        when {
+            loading -> Box(Modifier.fillMaxWidth().border(1.dp, SG.line).padding(14.dp)) {
+                SgLabel("LOADING EPISODES...", size = ST.label)
+            }
+            error != null -> Box(Modifier.fillMaxWidth().border(1.dp, SG.line).padding(14.dp)) {
+                SgLabel("EPISODE LIST UNAVAILABLE (${error})".uppercase(), color = SG.amber, size = ST.meta)
+            }
+            episodes.isEmpty() -> Box(Modifier.fillMaxWidth().border(1.dp, SG.line).padding(14.dp)) {
+                SgLabel("NO EPISODES IN THIS SEASON", size = ST.meta)
+            }
+            else -> episodes.forEach { ep ->
+                val saved = resume.firstOrNull { it.season == season && it.episode == ep.number }
+                val progress = saved?.progress ?: 0f
+                EpisodeRow(
+                    ep = ep,
+                    selected = ep.number == selected,
+                    progress = progress,
+                    watched = progress >= 0.9f,
+                    next = progress > 0f && progress < 0.9f,
+                    onClick = { onPlay(ep) },
+                )
             }
         }
     }
 }
 
-/** A labelled -/<value>/- stepper that is fully reachable with the D-pad. */
+/** One episode row: number, name, progress, runtime, state. OK plays that episode. */
+@Composable
+private fun EpisodeRow(
+    ep: EngineApi.Episode,
+    selected: Boolean,
+    progress: Float,
+    watched: Boolean,
+    next: Boolean,
+    onClick: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().height(ST.row)
+                .onFocusChanged { focused = it.isFocused }
+                .clickable(onClick = onClick)
+                .background(if (focused) SG.panel else Color.Transparent)
+                // Constant 2dp ring: focus never reflows the shelf.
+                .border(2.dp, if (focused) SG.signal else Color.Transparent)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier.width(2.dp).height(16.dp)
+                    .background(if (selected) SG.signal else Color.Transparent),
+            )
+            Spacer(Modifier.width(8.dp))
+            SgLabel(
+                ep.number.toString().padStart(2, '0'),
+                color = if (selected) SG.signal else SG.muted,
+                size = ST.meta,
+                modifier = Modifier.width(30.dp),
+            )
+            Text(
+                ep.name.ifBlank { "Episode ${ep.number}" },
+                color = if (watched) SG.muted else SG.ink,
+                fontSize = ST.body.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (progress > 0f) {
+                Box(Modifier.width(72.dp).height(4.dp).background(SG.line)) {
+                    Box(
+                        Modifier.fillMaxWidth(progress.coerceIn(0f, 1f)).height(4.dp)
+                            .background(SG.signal),
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+            }
+            SgLabel(if (ep.runtime > 0) "${ep.runtime}M" else "", size = ST.micro, modifier = Modifier.width(42.dp))
+            SgLabel(
+                when {
+                    next -> "NEXT"
+                    watched -> "WATCHED"
+                    else -> ""
+                },
+                color = if (next) SG.signal else SG.muted,
+                size = ST.micro,
+                modifier = Modifier.width(60.dp),
+            )
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(SG.line))
+    }
+}
+
+/** A labelled stepper box: label, ‹ value ›, "of N". Fully reachable with the D-pad. */
 @Composable
 private fun Stepper(
     label: String,
     value: String,
+    count: Int,
     canPrev: Boolean,
     canNext: Boolean,
     onPrev: () -> Unit,
     onNext: () -> Unit,
 ) {
-    Column {
-        Text(label, color = Color(0xFF7A7A90), fontSize = 12.sp)
-        Spacer(Modifier.height(6.dp))
+    Column(
+        Modifier.width(120.dp).border(1.dp, SG.line).padding(horizontal = 8.dp, vertical = 6.dp),
+    ) {
+        SgLabel(label, size = ST.micro)
+        Spacer(Modifier.height(2.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            StepButton("<", enabled = canPrev, onClick = onPrev)
-            Box(Modifier.width(76.dp), contentAlignment = Alignment.Center) {
-                Text(value, color = Color(0xFFF2F2F8), fontSize = 21.sp)
+            StepButton("\u2039", enabled = canPrev, onClick = onPrev)
+            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                Text(value, color = SG.ink, fontSize = ST.value.sp, fontFamily = FontFamily.Monospace)
             }
-            StepButton(">", enabled = canNext, onClick = onNext)
+            StepButton("\u203a", enabled = canNext, onClick = onNext)
         }
+        SgLabel("OF $count", size = ST.micro)
     }
 }
 
@@ -1260,19 +1671,26 @@ private fun Stepper(
  */
 @Composable
 private fun StepButton(glyph: String, enabled: Boolean, onClick: () -> Unit) {
-    if (enabled) {
-        Card(
-            onClick = onClick,
-            colors = CardDefaults.colors(containerColor = Color(0xFF1E1E2A)),
-        ) {
-            Box(Modifier.padding(horizontal = 18.dp, vertical = 10.dp)) {
-                Text(glyph, color = Color(0xFFE8E8F0), fontSize = 19.sp)
-            }
+    if (!enabled) {
+        Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+            Text(glyph, color = SG.line, fontSize = 16.sp)
         }
-    } else {
-        Box(Modifier.padding(horizontal = 18.dp, vertical = 10.dp)) {
-            Text(glyph, color = Color(0xFF45454F), fontSize = 19.sp)
-        }
+        return
+    }
+    var focused by remember { mutableStateOf(false) }
+    Box(
+        Modifier.size(ST.controlSmall)
+            .onFocusChanged { focused = it.isFocused }
+            .clickable(onClick = onClick)
+            .background(if (focused) SG.signal else Color.Transparent)
+            .border(1.dp, if (focused) SG.signal else SG.line),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            glyph,
+            color = if (focused) SG.signalInk else SG.ink,
+            fontSize = 16.sp,
+        )
     }
 }
 
@@ -1281,6 +1699,9 @@ private fun SearchScreen(
     state: SearchState,
     onPlay: (PlayRequest) -> Unit,
     onOpenDetail: (EngineApi.RowItem) -> Unit,
+    onBack: () -> Unit,
+    /** RIGHT from HOME enters the rail here. */
+    railFocus: FocusRequester? = null,
 ) {
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
@@ -1384,10 +1805,15 @@ private fun SearchScreen(
     }
 
     // Only fetch the default list on a genuinely fresh screen; returning from the player keeps
-    // the previous query and results.
+    // the previous query and results. The default query is written INTO the field: the scene's
+    // field is a value with a caret, and an empty field showing 16 results for "dune" would lie.
     LaunchedEffect(Unit) {
-        if (!state.loaded && state.query.isBlank()) doSearch("dune")
-        else if (state.results.isEmpty() && state.query.isNotBlank()) doSearch(state.query)
+        if (!state.loaded && state.query.isBlank()) {
+            query = "dune"
+            doSearch("dune")
+        } else if (state.results.isEmpty() && state.query.isNotBlank()) {
+            doSearch(state.query)
+        }
     }
 
     // Search as you type. Relying on the IME "search" action is fragile with a TV remote
@@ -1400,115 +1826,252 @@ private fun SearchScreen(
         }
     }
 
-    Column(
-        modifier = Modifier.fillMaxSize().background(Color(0xFF0B0B0F)).padding(48.dp)
-    ) {
-        Text("IVRIIR", style = MaterialTheme.typography.displaySmall, color = Color(0xFFE8E8F0))
-        Spacer(Modifier.height(4.dp))
-        Text(
-            "Search once. It plays. No provider lists.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = Color(0xFF8A8AA0),
-        )
-        Spacer(Modifier.height(28.dp))
+    // ---- Signal Guide (C), Search page B "Oversized Query" ----
+    // The field is the unmistakable hero; results stay quiet beneath it in a two-up grid.
+    // The query owns the screen because typing is the expensive action on a TV remote.
+    val fieldFocus = remember { FocusRequester() }
+    val firstResultFocus = remember { FocusRequester() }
+    var fieldFocused by remember { mutableStateOf(false) }
+    // On a TV the leanback keyboard is modal and swallows DOWN. After the user dismisses it with
+    // BACK the field loses focus; hand focus to the first result so the next action is a choice,
+    // not a hunt. An explicit UP out of the field opts out of the handoff.
+    var fieldWasFocused by remember { mutableStateOf(false) }
+    var suppressResultFocus by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { runCatching { fieldFocus.requestFocus() } }
+    LaunchedEffect(fieldFocused) {
+        if (fieldFocused) {
+            fieldWasFocused = true
+            suppressResultFocus = false
+        } else if (fieldWasFocused && !suppressResultFocus && results.isNotEmpty()) {
+            runCatching { firstResultFocus.requestFocus() }
+            fieldWasFocused = false
+        }
+    }
 
-        BasicTextField(
-            value = query,
-            onValueChange = { query = it },
-            singleLine = true,
-            textStyle = TextStyle(color = Color.White, fontSize = 22.sp),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { doSearch(query) }),
-            modifier = Modifier
-                .fillMaxWidth()
-                // A plain text field traps D-pad focus on TV: pressing Down moves the caret,
-                // not the selection, so the user can never reach the results. Hand Down/Up
-                // back to the focus system instead.
-                .onPreviewKeyEvent { event ->
-                    if (event.type == KeyEventType.KeyDown
-                        && (event.key == Key.DirectionDown || event.key == Key.DirectionUp)
-                    ) {
-                        focusManager.moveFocus(
-                            if (event.key == Key.DirectionDown) FocusDirection.Down else FocusDirection.Up,
+    Column(Modifier.fillMaxSize().background(SG.bg)) {
+        // Top bar: mark + crumb, live count, HOME. Same grammar as Home's status strip.
+        Row(
+            Modifier.fillMaxWidth().height(ST.strip).background(SG.panel)
+                .border(BorderStroke(1.dp, SG.line)).padding(horizontal = 18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SgLabel("IVRIIR", color = SG.ink, size = 13, weight = FontWeight.Bold)
+            Spacer(Modifier.width(18.dp))
+            SgLabel("SEARCH", color = SG.muted, size = 10)
+            Spacer(Modifier.weight(1f))
+            SgLabel(
+                when {
+                    loading -> "SEARCHING"
+                    results.isNotEmpty() -> "${results.size} RESULTS"
+                    else -> "NO RESULTS"
+                },
+                size = 10,
+            )
+            Spacer(Modifier.width(14.dp))
+            SgButton("HOME", onClick = onBack, rightFocus = railFocus, downFocus = fieldFocus)
+        }
+
+        Column(
+            Modifier.fillMaxSize().padding(horizontal = 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Spacer(Modifier.height(26.dp))
+            Column(Modifier.widthIn(max = 630.dp).fillMaxWidth()) {
+                SgLabel("SEARCH ONCE. IT PLAYS.", color = SG.signal, size = 10)
+                Spacer(Modifier.height(10.dp))
+
+                // The oversized field: bordered surface, mono value, blinking signal caret.
+                Row(
+                    Modifier.fillMaxWidth()
+                        .border(1.dp, if (fieldFocused) SG.signal else SG.line)
+                        .background(SG.panel)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("\u2315", color = SG.muted, fontSize = 18.sp)
+                    Spacer(Modifier.width(10.dp))
+                    Box(Modifier.weight(1f)) {
+                        if (query.isEmpty()) {
+                            SgLabel("TYPE A TITLE", color = SG.muted, size = 12)
+                        }
+                        BasicTextField(
+                            value = query,
+                            onValueChange = { query = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = SG.ink, fontSize = ST.display.sp, letterSpacing = 0.2.sp),
+                            // The scene's blinking signal caret.
+                            cursorBrush = SolidColor(SG.signal),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = { doSearch(query) }),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(fieldFocus)
+                                .onFocusChanged { fieldFocused = it.isFocused }
+                                // A plain text field traps D-pad focus on TV: pressing Down moves
+                                // the caret, not the selection, so the user can never reach the
+                                // results. Hand Down/Up back to the focus system instead.
+                                .onPreviewKeyEvent { event ->
+                                    if (event.type == KeyEventType.KeyDown
+                                        && (event.key == Key.DirectionDown || event.key == Key.DirectionUp)
+                                    ) {
+                                        if (event.key == Key.DirectionDown) {
+                                            // Deterministic: DOWN enters the grid at the FIRST
+                                            // result, not whichever column happens to be nearer
+                                            // the field's centre (measured: it picked column 2).
+                                            runCatching { firstResultFocus.requestFocus() }
+                                        } else {
+                                            suppressResultFocus = true
+                                            focusManager.moveFocus(FocusDirection.Up)
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                },
                         )
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                error?.let {
+                    SgLabel("ENGINE: $it".uppercase(), color = SG.amber, size = 10)
+                    Spacer(Modifier.height(4.dp))
+                }
+                queuedHint?.let {
+                    SgLabel(it.uppercase(), color = SG.signal, size = 10)
+                    Spacer(Modifier.height(4.dp))
+                }
+
+                if (results.isEmpty()) {
+                    Spacer(Modifier.height(16.dp))
+                    Box(Modifier.fillMaxWidth().border(1.dp, SG.line).padding(16.dp)) {
+                        SgLabel(
+                            if (loading) "SEARCHING..." else "NO MATCHES FOR \u201c${query.uppercase()}\u201d",
+                            size = 11,
+                        )
+                    }
+                } else {
+                    Spacer(Modifier.height(14.dp))
+                    LazyColumn(
+                        Modifier.weight(1f),
+                        contentPadding = PaddingValues(bottom = 6.dp),
+                    ) {
+                        itemsIndexed(results.chunked(2)) { chunkIndex, pair ->
+                            Row(Modifier.fillMaxWidth()) {
+                                pair.forEachIndexed { i, item ->
+                                    Box(Modifier.weight(1f)) {
+                                        SgResultRow(
+                                            item = item,
+                                            focusRequester = if (chunkIndex == 0 && i == 0) firstResultFocus else null,
+                                        ) {
+                                            // A series needs a season/episode choice first; a
+                                            // movie still plays instantly.
+                                            if (item.type == "tv") onOpenDetail(item.asRowItem()) else play(item)
+                                        }
+                                    }
+                                    if (i == 0) Spacer(Modifier.width(16.dp))
+                                }
+                                if (pair.size == 1) Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+
+                Row(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 12.dp), horizontalArrangement = Arrangement.End) {
+                    SgLabel(
+                        if (fieldFocused) {
+                            "OK = TYPE   \u00b7   DOWN = RESULTS   \u00b7   BACK = HOME"
+                        } else {
+                            "OK = PLAY   \u00b7   UP = QUERY   \u00b7   BACK = HOME"
+                        },
+                        size = 9,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * One compact result line from Search B: 32px-class art, title + mono meta, a right-hand tag.
+ * A custom focusable Row rather than a tv-material3 Card: Card's 1.1 focus scale on a full-width
+ * grid cell paints over its neighbour, and this row's only focus affordance is the signal border.
+ */
+@Composable
+private fun SgResultRow(
+    item: EngineApi.Item,
+    focusRequester: FocusRequester? = null,
+    onClick: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .onFocusChanged { focused = it.isFocused }
+                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+                .focusable()
+                .onPreviewKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown &&
+                        (event.key == Key.DirectionCenter || event.key == Key.Enter)
+                    ) {
+                        onClick()
                         true
                     } else {
                         false
                     }
                 }
-                .background(Color(0xFF16161F))
-                .padding(horizontal = 20.dp, vertical = 16.dp),
-        )
-        Spacer(Modifier.height(12.dp))
-
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            TvButton("Search") { doSearch(query) }
-            TvButton(if (loading) "Working..." else "Refresh") { doSearch(query) }
-        }
-
-        Spacer(Modifier.height(20.dp))
-        error?.let {
-            Text("Engine: $it", color = Color(0xFFFF8A80), fontSize = 16.sp)
-            Spacer(Modifier.height(12.dp))
-        }
-        queuedHint?.let {
-            Text(it, color = Color(0xFF7BD88F), fontSize = 15.sp)
-            Spacer(Modifier.height(12.dp))
-        }
-
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(results) { item ->
-                ResultRow(item) {
-                    // A series needs a season/episode choice first; a movie still plays instantly.
-                    if (item.type == "tv") onOpenDetail(item.asRowItem()) else play(item)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun TvButton(label: String, onClick: () -> Unit) {
-    Card(
-        onClick = onClick,
-        colors = CardDefaults.colors(containerColor = Color(0xFF1E1E2A)),
-        modifier = Modifier.width(180.dp),
-    ) {
-        Box(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
-            Text(label, color = Color(0xFFE8E8F0), fontSize = 18.sp)
-        }
-    }
-}
-
-@Composable
-private fun ResultRow(item: EngineApi.Item, onClick: () -> Unit) {
-    Card(
-        onClick = onClick,
-        colors = CardDefaults.colors(containerColor = Color(0xFF14141C)),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
+                .background(if (focused) SG.panel else Color.Transparent)
+                // Constant 2dp so focusing never shifts the row by a pixel.
+                .border(2.dp, if (focused) SG.signal else Color.Transparent)
+                .padding(horizontal = 4.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            Box(Modifier.width(22.dp).aspectRatio(2f / 3f).background(SG.line)) {
+                item.poster?.let {
+                    AsyncImage(
+                        model = it,
+                        contentDescription = item.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+            Spacer(Modifier.width(9.dp))
             Column(Modifier.weight(1f)) {
                 Text(
                     item.title,
-                    color = Color(0xFFF2F2F8),
-                    fontSize = 22.sp,
+                    color = SG.ink,
+                    fontSize = 13.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                listOfNotNull(item.year, item.type.uppercase(), item.rating?.let { "rated $it" })
-                    .joinToString("  -  "),
-                    color = Color(0xFF8A8AA0),
-                    fontSize = 15.sp,
+                Spacer(Modifier.height(1.dp))
+                SgLabel(
+                    listOfNotNull(
+                        item.year,
+                        item.rating?.let { "\u2605 ${"%.1f".format(it)}" },
+                    ).joinToString("  \u00b7  "),
+                    size = 10,
                 )
             }
-            Text(if (item.type == "tv") "EPISODES" else "PLAY", color = Color(0xFF7BD88F), fontSize = 16.sp)
+            Spacer(Modifier.width(8.dp))
+            // The scene tags quality, which a search result does not know until playback is
+            // resolved. Show the honest equivalent (kind) in the same slot and grammar.
+            SgTag(if (item.type == "tv") "SERIES" else "FILM")
         }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(SG.line))
+    }
+}
+
+/** Small hairline tag, mono: the right-hand slot on a result row. */
+@Composable
+private fun SgTag(text: String, signal: Boolean = false) {
+    Box(
+        Modifier.border(1.dp, if (signal) SG.signal else SG.line)
+            .padding(horizontal = 5.dp, vertical = 2.dp),
+    ) {
+        SgLabel(text, color = if (signal) SG.signal else SG.muted, size = 9)
     }
 }
 
@@ -1964,32 +2527,30 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // wins: the first BACK closes a menu, the next one exits the player.
     BackHandler { onExit() }
 
-    Column(Modifier.fillMaxSize().background(Color.Black)) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(request.title, color = Color(0xFFE8E8F0), fontSize = 18.sp)
-            Spacer(Modifier.weight(1f))
-            Text(status, color = Color(0xFF8A8AA0), fontSize = 14.sp)
-            Spacer(Modifier.width(16.dp))
-            Text(
-                // The provider shown must be the one ACTUALLY playing, so it is read from the
-                // Candidate that is on screen right now.
-                //
-                // This used to be inferred: anything resolving to `extraCandidate` was labelled
-                // "vidfast-direct", which mislabelled every vixsrc rescue - measured on the
-                // emulator, the OSD read "via vidfast-direct / vixsrc.to" while vixsrc was clearly
-                // the source. A Candidate already carries its real backend, so use it.
-                "via " + (allAttempts.getOrNull(attempt)?.backend ?: request.provider) +
-                    (allAttempts.getOrNull(attempt)?.url?.let { u ->
-                        runCatching { android.net.Uri.parse(u).host }.getOrNull()?.let { " / $it" }
-                    } ?: ""),
-                color = Color(0xFF6F6F85),
-                fontSize = 14.sp,
-            )
-            Spacer(Modifier.width(16.dp))
-            Text("BACK = exit", color = Color(0xFF6F6F85), fontSize = 14.sp)
+    Column(Modifier.fillMaxSize().background(SG.bg)) {
+        // Native playback is full-bleed and the OSD owns all chrome. Only the WebView fallback
+        // keeps a strip, because the vendor page has no way back and no status of its own.
+        if (fallbackToWeb) {
+            Row(
+                modifier = Modifier.fillMaxWidth().height(40.dp).background(SG.panel)
+                    .border(BorderStroke(1.dp, SG.line)).padding(horizontal = 18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SgLabel("IVRIIR", color = SG.ink, size = 12, weight = FontWeight.Bold)
+                Spacer(Modifier.width(14.dp))
+                SgLabel(request.title, color = SG.ink, size = 10)
+                Spacer(Modifier.weight(1f))
+                SgLabel(status.uppercase(), size = 9)
+                Spacer(Modifier.width(14.dp))
+                SgLabel(
+                    // The provider shown must be the one ACTUALLY playing, so it is read from the
+                    // Candidate that is on screen right now.
+                    "VIA " + (allAttempts.getOrNull(attempt)?.backend ?: request.provider).uppercase(),
+                    size = 9,
+                )
+                Spacer(Modifier.width(14.dp))
+                SgLabel("BACK = EXIT", size = 9)
+            }
         }
 
         // The player fills the rest of the screen; the up-next card sits on top of it.
@@ -2000,6 +2561,8 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 hlsUrl = current.url,
                 referer = current.referer,
                 mimeType = current.mimeType,
+                title = request.baseTitle,
+                subtitle = if (request.type == "tv") "S${request.season} E${request.episode}" else "FILM",
                 extraHeaders = current.headers,
                 adoptedPlayer = adoptedPlayer,
                 standbyPlayer = standbyPlayerState,
@@ -2282,7 +2845,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                 fontSize = 15.sp,
                             )
                         }
-                        PlayerButton("Play now") {
+                        OnVideoPill("PLAY NOW") {
                             ended = false
                             onNext(next)
                         }
@@ -2306,13 +2869,324 @@ private const val AUTO_MAX_BITRATE = 4_500_000
 /** Seconds the "up next" card waits before rolling on to the following episode. */
 private const val UP_NEXT_SECONDS = 10
 
+// ------------------------------------------------ Signal Guide (design language C)
+// The locked Ivriir language (Ivriir/design/design-decision.md): instrument board, mono labels,
+// one phosphor-green signal, hairline frames, 0 radius. Values are the DARK theme from
+// utility/design-chooser/apps/ivriir/language/tokens.css - the 10-foot TV surface.
+internal object SG {
+    val bg = Color(0xFF080B0A)
+    val panel = Color(0xFF0E1310)
+    val ink = Color(0xFFD8E6DF)
+    val muted = Color(0xFF6F857B)
+    val line = Color(0xFF1D2A24)
+    val signal = Color(0xFF3DDC84)
+    val signalInk = Color(0xFF04150C)
+    val amber = Color(0xFFE3A63C)
+}
+
+/**
+ * Shared Signal Guide scale. **Home is the reference**: every page uses these values instead of
+ * inventing its own type or control sizes. `display` is the biggest text on any page (hero,
+ * page title, search field); `title` is the over-video title; the rest are the board's levels.
+ */
+internal object ST {
+    const val display = 24
+    const val title = 20
+    const val body = 13
+    const val value = 14
+    const val section = 12
+    const val label = 11
+    const val meta = 10
+    const val micro = 9
+    val strip = 46.dp
+    val control = 34.dp
+    val controlSmall = 30.dp
+    val row = 40.dp
+    val artHero = 100.dp
+    val artTile = 96.dp
+    val artPoster = 120.dp
+}
+
+/** Mono label: every status, count and metadata line in this language is monospace. */
+@Composable
+internal fun SgLabel(
+    text: String,
+    color: Color = SG.muted,
+    size: Int = 11,
+    weight: FontWeight = FontWeight.Normal,
+    modifier: Modifier = Modifier,
+) {
+    Text(
+        text,
+        modifier = modifier,
+        color = color,
+        fontSize = size.sp,
+        letterSpacing = 1.1.sp,
+        fontWeight = weight,
+        fontFamily = FontFamily.Monospace,
+    )
+}
+
+/** Hairline frame with the instrument-panel surface and no radius. */
+@Composable
+private fun SgFrame(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    Box(modifier.border(1.dp, SG.line).background(SG.panel)) { content() }
+}
+
+/** The live status strip: mark, signal dot, count, and the two actions. */
+@Composable
+private fun SgStatusStrip(
+    status: String,
+    onUpdate: (() -> Unit)? = null,
+    onSearch: () -> Unit,
+    searchLabel: String = "SEARCH",
+    /** RIGHT from SEARCH enters the navigation rail here. */
+    railFocus: FocusRequester? = null,
+) {
+    Row(
+        Modifier.fillMaxWidth().height(ST.strip).background(SG.panel).border(1.dp, SG.line)
+            .padding(horizontal = 18.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SgLabel("IVRIIR", color = SG.ink, size = 13, weight = FontWeight.Bold)
+        Spacer(Modifier.width(18.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(7.dp).background(SG.signal, CircleShape))
+            Spacer(Modifier.width(7.dp))
+            SgLabel("ENGINE LIVE", color = SG.signal)
+        }
+        Spacer(Modifier.width(18.dp))
+        Box(Modifier.weight(1f, fill = false)) { SgLabel(status) }
+        Spacer(Modifier.weight(1f))
+        if (onUpdate != null) {
+            SgButton("UPDATE", onClick = onUpdate, go = false)
+            Spacer(Modifier.width(8.dp))
+        }
+        SgButton(searchLabel, onClick = onSearch, go = true, rightFocus = railFocus)
+    }
+}
+
+/** Solid signal primary action (OPEN / PLAY). Focus adds an ink ring inside the fill rather than
+ *  tv-material3's white rounded ring. */
+@Composable
+internal fun SgPrimaryButton(
+    label: String,
+    onClick: () -> Unit,
+    focusRequester: FocusRequester? = null,
+    onFocused: (Boolean) -> Unit = {},
+) {
+    var focused by remember { mutableStateOf(false) }
+    Box(
+        Modifier.height(ST.control)
+            .onFocusChanged { focused = it.isFocused; onFocused(it.isFocused) }
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .clickable(onClick = onClick)
+            .background(SG.signal)
+            .border(2.dp, if (focused) SG.ink else Color.Transparent)
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            color = SG.signalInk,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 1.2.sp,
+        )
+    }
+}
+
+/** Square, hairline-bordered button. `go` is the signal outline used for the primary action.
+ *  Focus is drawn here (signal fill) rather than left to tv-material3, whose default focus ring is
+ *  a white rounded outline that does not belong to this 0-radius language. */
+@Composable
+internal fun SgButton(
+    label: String,
+    onClick: () -> Unit,
+    go: Boolean = false,
+    /** Where RIGHT goes from this button: the navigation rail's entry item. */
+    rightFocus: FocusRequester? = null,
+    /** Where DOWN goes from this button (e.g. the search field). */
+    downFocus: FocusRequester? = null,
+) {
+    var focused by remember { mutableStateOf(false) }
+    Box(
+        Modifier.height(ST.controlSmall)
+            .onFocusChanged { focused = it.isFocused }
+            .then(
+                if (rightFocus != null || downFocus != null) {
+                    Modifier.focusProperties {
+                        if (rightFocus != null) right = rightFocus
+                        if (downFocus != null) down = downFocus
+                    }
+                } else {
+                    Modifier
+                },
+            )
+            .clickable(onClick = onClick)
+            .background(if (focused) SG.signal else Color.Transparent)
+            .border(1.dp, if (focused || go) SG.signal else SG.line)
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        SgLabel(
+            label,
+            color = if (focused) SG.signalInk else if (go) SG.signal else SG.ink,
+        )
+    }
+}
+
 /** Set by the `forceFallback` QA extra: skip the standby handoff so the PixelCopy path runs. */
 private var qaForceFallback = false
+
+// ------------------------------------------------ navigation rail (page B — Labelled Rail)
+
+private data class RailItem(
+    val id: String,
+    val label: String,
+    val glyph: String,
+    /** Home section this item jumps to; null for a real destination. */
+    val target: String? = null,
+)
+
+private val RAIL_ITEMS = listOf(
+    RailItem("home", "Home", "\u2302"),
+    RailItem("search", "Search", "\u2315"),
+    RailItem("continue", "Continue", "\u25b6", "continue"),
+    RailItem("trending", "Trending", "\u25b8", "Trending this week"),
+    RailItem("popular", "Popular", "\u25a4", "Popular movies"),
+    RailItem("toprated", "Top rated", "\u25c9", "Top rated"),
+    RailItem("series", "Series", "\u25a6", "Popular series"),
+)
+
+/** Page B — Labelled Rail: 188dp expanded, 62dp collapsed, right side, 0 radius. */
+@Composable
+private fun SgRail(
+    collapsed: Boolean,
+    page: String,
+    activeId: String?,
+    onToggle: () -> Unit,
+    onNavigate: (RailItem) -> Unit,
+    /** RIGHT from the content's SEARCH/HOME lands on the rail's Home item. */
+    entryFocus: FocusRequester? = null,
+) {
+    val context = LocalContext.current
+    val version = remember {
+        runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull() ?: "-"
+    }
+    Row(Modifier.width(if (collapsed) 50.dp else 150.dp).fillMaxHeight()) {
+        Box(Modifier.width(1.dp).fillMaxHeight().background(SG.line))
+        Column(Modifier.weight(1f).fillMaxHeight().background(SG.panel)) {
+            Row(
+                Modifier.fillMaxWidth().height(42.dp)
+                    .padding(horizontal = if (collapsed) 5.dp else 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = if (collapsed) Arrangement.Center else Arrangement.Start,
+            ) {
+                if (collapsed) {
+                    SgLabel("I", color = SG.ink, size = 12, weight = FontWeight.Bold)
+                    Spacer(Modifier.width(3.dp))
+                } else {
+                    SgLabel("IVRIIR", color = SG.ink, size = ST.section, weight = FontWeight.Bold)
+                    Spacer(Modifier.width(7.dp))
+                    SgLabel(page, size = ST.micro)
+                    Spacer(Modifier.weight(1f))
+                }
+                SgRailToggle(collapsed = collapsed, onClick = onToggle)
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(SG.line))
+            RAIL_ITEMS.forEach { item ->
+                SgRailItem(
+                    item = item,
+                    collapsed = collapsed,
+                    active = activeId == item.id,
+                    onClick = { onNavigate(item) },
+                    focusRequester = if (item.id == "home") entryFocus else null,
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            if (!collapsed) {
+                Box(Modifier.fillMaxWidth().height(1.dp).background(SG.line))
+                SgLabel(
+                    "v$version",
+                    size = ST.micro,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SgRailToggle(collapsed: Boolean, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    Box(
+        Modifier.size(ST.controlSmall)
+            .onFocusChanged { focused = it.isFocused }
+            .clickable(onClick = onClick)
+            .border(1.dp, if (focused) SG.signal else SG.line)
+            .background(if (focused) SG.signal else Color.Transparent),
+        contentAlignment = Alignment.Center,
+    ) {
+        SgLabel(
+            if (collapsed) "\u00ab" else "\u00bb",
+            color = if (focused) SG.signalInk else SG.muted,
+            size = ST.section,
+        )
+    }
+}
+
+@Composable
+private fun SgRailItem(
+    item: RailItem,
+    collapsed: Boolean,
+    active: Boolean,
+    onClick: () -> Unit,
+    focusRequester: FocusRequester? = null,
+) {
+    var focused by remember { mutableStateOf(false) }
+    Row(
+        Modifier.fillMaxWidth().height(36.dp)
+            .onFocusChanged { focused = it.isFocused }
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .clickable(onClick = onClick)
+            .background(if (focused) Color(0x143DDC84) else Color.Transparent),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // Active and focused share the 2dp signal rule, so the rail reads like the scene.
+        Box(
+            Modifier.width(2.dp).fillMaxHeight()
+                .background(if (active || focused) SG.signal else Color.Transparent),
+        )
+        Row(
+            Modifier.weight(1f).padding(horizontal = if (collapsed) 0.dp else 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = if (collapsed) Arrangement.Center else Arrangement.Start,
+        ) {
+            SgLabel(
+                item.glyph,
+                color = if (active || focused) SG.signal else SG.muted,
+                size = 13,
+            )
+            if (!collapsed) {
+                Spacer(Modifier.width(8.dp))
+                SgLabel(
+                    item.label,
+                    color = if (active || focused) SG.signal else SG.muted,
+                    size = ST.label,
+                )
+            }
+        }
+    }
+}
 
 /** Which in-player menu is open. */
 private sealed interface PlayerMenu {
     data object Quality : PlayerMenu
     data object Subtitles : PlayerMenu
+    data object Audio : PlayerMenu
 }
 
 /** One quality choice: a rendition height, or null for "Auto" (adaptive, 1080p cap). */
@@ -2328,10 +3202,13 @@ private data class QualityChoice(
 )
 
 private const val LABEL_SWITCH_1080 = "1080p - switch source (~12s)"
-private const val LABEL_SWITCH_2160 = "2160p - experimental (switch source, ~12s)"
+private const val LABEL_SWITCH_2160 = "2160p - experimental (~12s)"
 
 /** One subtitle choice: a text track, indexable back into `Tracks.groups`. */
 private data class SubtitleChoice(val groupIndex: Int, val trackIndex: Int, val label: String, val selected: Boolean)
+
+/** One audio choice: an audio track, indexable back into `Tracks.groups`. */
+private data class AudioChoice(val groupIndex: Int, val trackIndex: Int, val label: String, val selected: Boolean)
 
 private fun heightLabel(h: Int): String = when (h) {
     2160 -> "2160p (4K)"
@@ -2372,6 +3249,10 @@ private fun NativePlayer(
     hlsUrl: String,
     referer: String,
     mimeType: String?,
+    /** Title shown in the lower-third OSD (the film, or the series name). */
+    title: String = "",
+    /** Episode / kind line under the title ("S2 E7" or "FILM"). */
+    subtitle: String = "",
     /** Extra request headers a device-minted source needs, verbatim (vidfast). */
     extraHeaders: Map<String, String> = emptyMap(),
     /** The stream's real max rendition height, reported once known (0 when unknown). */
@@ -2629,6 +3510,7 @@ private fun NativePlayer(
     var releasedStart by remember(attemptKey) { mutableStateOf(false) }
     var qualityChoices by remember { mutableStateOf<List<QualityChoice>>(emptyList()) }
     var subtitleChoices by remember { mutableStateOf<List<SubtitleChoice>>(emptyList()) }
+    var audioChoices by remember { mutableStateOf<List<AudioChoice>>(emptyList()) }
     val menuListState = rememberLazyListState()
 
     // Keep the highlighted option on screen while the D-pad walks a long subtitle list.
@@ -2926,6 +3808,19 @@ private fun NativePlayer(
         bump()
     }
 
+    /** OK on the video / on the first OSD pill. Decided on playWhenReady, not isPlaying: isPlaying
+     *  is false while buffering, so one OK during a stall used to look like "playing" and PAUSE a
+     *  stream that was already filling. */
+    fun togglePlayPause() {
+        if (exoPlayer.playWhenReady) {
+            exoPlayer.pause(); userPaused = true
+            lastUserPauseAt = System.currentTimeMillis()
+        } else {
+            exoPlayer.play(); userPaused = false
+        }
+        bump()
+    }
+
     fun openQualityMenu() {
         // Show what the STREAM actually has, parsed from its master playlist. A fixed ladder
         // advertised 4K on sources that top out at 1080p, and selecting it silently played
@@ -3029,8 +3924,29 @@ private fun NativePlayer(
         }
         subtitleChoices = choices
         qualityChoices = emptyList()
+        audioChoices = emptyList()
         menuIndex = 0
         menu = PlayerMenu.Subtitles
+        bump()
+    }
+
+    fun openAudioMenu() {
+        val choices = ArrayList<AudioChoice>()
+        val groups = exoPlayer.currentTracks.groups
+        for ((g, group) in groups.withIndex()) {
+            if (group.type != C.TRACK_TYPE_AUDIO) continue
+            for (i in 0 until group.length) {
+                val f = group.getTrackFormat(i)
+                val lang = if (f.language.isNullOrEmpty() || f.language == "und") "" else " (${f.language})"
+                val label = (f.label ?: "Track ${i + 1}") + lang
+                choices.add(AudioChoice(g, i, label, group.isTrackSelected(i)))
+            }
+        }
+        audioChoices = choices
+        qualityChoices = emptyList()
+        subtitleChoices = emptyList()
+        menuIndex = 0
+        menu = PlayerMenu.Audio
         bump()
     }
 
@@ -3199,17 +4115,25 @@ private fun NativePlayer(
         closeMenus()
     }
 
+    /** Select an audio track (the OSD's AUDIO pill opens this list). */
+    fun applyAudio(choice: AudioChoice) {
+        val params = exoPlayer.trackSelectionParameters.buildUpon()
+        val group = exoPlayer.currentTracks.groups[choice.groupIndex]
+        params.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+        params.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, choice.trackIndex))
+        exoPlayer.trackSelectionParameters = params.build()
+        closeMenus()
+    }
 
-    // Controls sit BELOW the video surface in the layout (not drawn over it): a full-screen
-    // focusable Box swallows direction keys, so DOWN could never reach the buttons. The controls
-    // auto-hide and the video reclaims the space.
-    Column(Modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .focusRequester(focusRequester)
-                .focusable()
+
+    // Full-bleed picture with the OSD drawn OVER it (page A "Bottom OSD"), not in a second row
+    // that shrinks the video. The surface Box stays the single focus owner; the OSD is not a
+    // focus target, so it cannot swallow direction keys - the key handler below owns them.
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .focusRequester(focusRequester)
+            .focusable()
                 .onPreviewKeyEvent { event ->
                     if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                     val open = menu
@@ -3232,32 +4156,31 @@ private fun NativePlayer(
                                     } else {
                                         applySubtitle(null)  // "Off" row
                                     }
-                                controlsActive ->
-                                    if (controlIndex == 0) openSubtitleMenu() else openQualityMenu()
-                                else -> {
-                                    // Decided on playWhenReady, not isPlaying: isPlaying is false
-                                    // while buffering, so one OK during a stall used to look like
-                                    // "playing" and PAUSE a stream that was already filling.
-                                    if (exoPlayer.playWhenReady) {
-                                        exoPlayer.pause(); userPaused = true
-                                        lastUserPauseAt = System.currentTimeMillis()
-                                    } else { exoPlayer.play(); userPaused = false }
-                                    bump()
+                                open == PlayerMenu.Audio ->
+                                    audioChoices.getOrNull(menuIndex)?.let { applyAudio(it) }
+                                controlsActive -> when (controlIndex) {
+                                    0 -> togglePlayPause()
+                                    1 -> seekBy(-10_000)
+                                    2 -> seekBy(10_000)
+                                    3 -> openSubtitleMenu()
+                                    4 -> openAudioMenu()
+                                    else -> openQualityMenu()
                                 }
+                                else -> togglePlayPause()
                             }
                             true
                         }
                         Key.DirectionLeft -> {
                             when {
                                 open != null -> true
-                                controlsActive -> { controlIndex = 0; true }
+                                controlsActive -> { controlIndex = (controlIndex - 1).coerceIn(0, 5); true }
                                 else -> { seekBy(-10_000); true }
                             }
                         }
                         Key.DirectionRight -> {
                             when {
                                 open != null -> true
-                                controlsActive -> { controlIndex = 1; true }
+                                controlsActive -> { controlIndex = (controlIndex + 1).coerceIn(0, 5); true }
                                 else -> { seekBy(10_000); true }
                             }
                         }
@@ -3270,6 +4193,10 @@ private fun NativePlayer(
                                 open == PlayerMenu.Subtitles -> {
                                     // Last row is always "Off".
                                     menuIndex = (menuIndex + 1).coerceAtMost(subtitleChoices.size)
+                                    true
+                                }
+                                open == PlayerMenu.Audio -> {
+                                    menuIndex = (menuIndex + 1).coerceAtMost(audioChoices.lastIndex.coerceAtLeast(0))
                                     true
                                 }
                                 controlsActive -> true
@@ -3288,6 +4215,8 @@ private fun NativePlayer(
                                 open == PlayerMenu.Quality ->
                                     menuIndex = (menuIndex - 1).coerceAtLeast(0)
                                 open == PlayerMenu.Subtitles ->
+                                    menuIndex = (menuIndex - 1).coerceAtLeast(0)
+                                open == PlayerMenu.Audio ->
                                     menuIndex = (menuIndex - 1).coerceAtLeast(0)
                                 controlsActive -> controlsActive = false
                                 else -> Unit
@@ -3385,116 +4314,172 @@ private fun NativePlayer(
                     modifier = Modifier.fillMaxSize(),
                 )
             }
-        }
 
+        // ---- OSD: Signal Guide page A "Bottom OSD" ----
+        // Lower third over the full-frame picture: title/episode, scrubber, transport pills,
+        // status + hint. Over-video text is light on dark in both themes (never inverted).
         if (showControls) {
+            // Scrim: clear at the top, near-black at the bottom. Keeps the lower third readable
+            // on a bright frame without dimming the whole picture.
+            Box(
+                Modifier.fillMaxSize().background(
+                    Brush.verticalGradient(
+                        0.42f to Color.Transparent,
+                        0.70f to Color(0x99040806),
+                        1f to Color(0xE6040806),
+                    ),
+                ),
+            )
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Color(0xCC000000))
-                    .padding(horizontal = 40.dp, vertical = 16.dp),
+                Modifier.align(Alignment.BottomStart).fillMaxWidth()
+                    .padding(start = 28.dp, end = 28.dp, top = 18.dp, bottom = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(9.dp),
             ) {
-                Text(
-                    (warming ?: "") + (if (warming != null) "  -  " else "") +
-                        // Three distinct states, because "PAUSED" covered two of them wrongly:
-                        //   * isPlaying           -> genuinely rendering frames
-                        //   * playWhenReady, idle -> wants to play but has nothing buffered yet
-                        //                            (measured after a source swap: the OSD said
-                        //                            PAUSED while the next frame was loading)
-                        //   * otherwise           -> actually paused
-                        "${if (isPlaying) "PLAYING" else if (exoPlayer.playWhenReady) "LOADING" else "PAUSED"}  -  subs: ${if (subsOn) "on" else "off"}" +
-                        "  -  audio: $audioLang  -  quality: ${currentQuality?.let(::heightLabel) ?: "auto"}" +
-                        "  -  left/right = 10s  -  OK = play/pause  -  down = controls",
-                    color = Color(0xFFE8E8F0),
-                    fontSize = 15.sp,
-                )
-                Spacer(Modifier.height(10.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(fmt(position), color = Color(0xFFB9B9CC), fontSize = 14.sp)
-                    Spacer(Modifier.width(12.dp))
-                    Box(
-                        Modifier
-                            .weight(1f)
-                            .height(6.dp)
-                            .background(Color(0xFF33333F)),
-                    ) {
-                        val played = if (duration > 0) (position.toFloat() / duration) else 0f
-                        val ahead = if (duration > 0) (buffered.toFloat() / duration) else 0f
-                        // Buffered-but-not-played shows dim, so a starving buffer is visible.
-                        Box(
-                            Modifier
-                                .fillMaxWidth(ahead.coerceIn(0f, 1f))
-                                .height(6.dp)
-                                .background(Color(0xFF2F5A3C)),
-                        )
-                        Box(
-                            Modifier
-                                .fillMaxWidth(played.coerceIn(0f, 1f))
-                                .height(6.dp)
-                                .background(Color(0xFF7BD88F)),
-                        )
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Text(fmt(duration), color = Color(0xFFB9B9CC), fontSize = 14.sp)
-                }
-
-                // Option list for the open menu (quality or subtitles), above the buttons.
+                // Menu rail (quality / subtitles / audio) above the transport row.
                 menu?.let { open ->
-                    Spacer(Modifier.height(14.dp))
-                    Text(
-                        if (open == PlayerMenu.Quality) "QUALITY" else "SUBTITLES",
-                        color = Color(0xFF8A8AA0),
-                        fontSize = 13.sp,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    LazyColumn(
-                        state = menuListState,
-                        modifier = Modifier.heightIn(max = 280.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (open == PlayerMenu.Quality) {
-                            itemsIndexed(qualityChoices) { index, choice ->
-                                MenuRow(
-                                    label = choice.label,
-                                    selected = choice.selected,
-                                    highlighted = menuIndex == index,
-                                ) { if (choice.vidfast) onRequestVidfast(choice.height ?: 1080) else applyQuality(choice.height) }
-                            }
-                        } else {
-                            itemsIndexed(subtitleChoices) { index, choice ->
-                                MenuRow(
-                                    label = choice.label,
-                                    selected = choice.selected,
-                                    highlighted = menuIndex == index,
-                                ) { applySubtitle(choice) }
-                            }
-                            item {
-                                MenuRow(
-                                    label = "Off",
-                                    selected = !subsOn,
-                                    highlighted = menuIndex == subtitleChoices.size,
-                                ) { applySubtitle(null) }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        Column(
+                            Modifier.width(300.dp)
+                                .background(Color(0xF20A0E0C))
+                                .border(1.dp, Color(0x47FFFFFF))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            SgLabel(
+                                when (open) {
+                                    PlayerMenu.Quality -> "QUALITY"
+                                    PlayerMenu.Subtitles -> "SUBTITLES"
+                                    PlayerMenu.Audio -> "AUDIO"
+                                },
+                                color = SG.signal,
+                                size = 9,
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            LazyColumn(
+                                state = menuListState,
+                                modifier = Modifier.heightIn(max = 240.dp),
+                            ) {
+                                if (open == PlayerMenu.Quality) {
+                                    itemsIndexed(qualityChoices) { index, choice ->
+                                        OnVideoMenuRow(
+                                            label = choice.label,
+                                            selected = choice.selected,
+                                            highlighted = menuIndex == index,
+                                        ) { if (choice.vidfast) onRequestVidfast(choice.height ?: 1080) else applyQuality(choice.height) }
+                                    }
+                                } else if (open == PlayerMenu.Subtitles) {
+                                    itemsIndexed(subtitleChoices) { index, choice ->
+                                        OnVideoMenuRow(
+                                            label = choice.label,
+                                            selected = choice.selected,
+                                            highlighted = menuIndex == index,
+                                        ) { applySubtitle(choice) }
+                                    }
+                                    item {
+                                        OnVideoMenuRow(
+                                            label = "Off",
+                                            selected = !subsOn,
+                                            highlighted = menuIndex == subtitleChoices.size,
+                                        ) { applySubtitle(null) }
+                                    }
+                                } else {
+                                    itemsIndexed(audioChoices) { index, choice ->
+                                        OnVideoMenuRow(
+                                            label = choice.label,
+                                            selected = choice.selected,
+                                            highlighted = menuIndex == index,
+                                        ) { applyAudio(choice) }
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
-                Spacer(Modifier.height(14.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    PlayerButton(
-                        label = "Subtitles: ${if (subsOn) "on" else "off"}",
-                        highlighted = controlsActive && controlIndex == 0,
-                    ) { openSubtitleMenu() }
-                    Spacer(Modifier.width(12.dp))
-                    PlayerButton(
-                        label = "Quality: ${currentQuality?.let(::heightLabel) ?: "auto"}",
-                        highlighted = controlsActive && controlIndex == 1,
-                    ) { openQualityMenu() }
-                    Spacer(Modifier.width(20.dp))
+                // Title + episode line: the one place the picture names itself.
+                Column {
                     Text(
-                        "UP = video   -   BACK = exit   -   1080p/4K can re-buffer on WiFi",
-                        color = Color(0xFF7A7A90),
-                        fontSize = 13.sp,
+                        title,
+                        color = Color.White,
+                        fontSize = ST.title.sp,
+                        letterSpacing = (-0.4).sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    SgLabel(
+                        subtitle,
+                        color = Color(0xFFB9D3C6),
+                        size = ST.micro,
+                    )
+                }
+
+                // Scrubber: buffered-but-unplayed is dim, the played span is signal.
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SgLabel(fmt(position), color = Color(0xFFE7EFE9), size = ST.micro)
+                    Spacer(Modifier.width(10.dp))
+                    Box(Modifier.weight(1f).height(3.dp).background(Color(0x47FFFFFF))) {
+                        val played = if (duration > 0) (position.toFloat() / duration) else 0f
+                        val ahead = if (duration > 0) (buffered.toFloat() / duration) else 0f
+                        Box(
+                            Modifier.fillMaxWidth(ahead.coerceIn(0f, 1f)).height(3.dp)
+                                .background(Color(0x663DDC84)),
+                        )
+                        Box(
+                            Modifier.fillMaxWidth(played.coerceIn(0f, 1f)).height(3.dp)
+                                .background(SG.signal),
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    SgLabel(fmt(duration), color = Color(0xFFE7EFE9), size = ST.micro)
+                }
+
+                // Transport row: six bordered pills, D-pad walks left/right, OK activates.
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OnVideoPill(
+                        if (exoPlayer.playWhenReady) "\u2016  PAUSE" else "\u25b6  PLAY",
+                        focused = controlsActive && controlIndex == 0,
+                    ) { togglePlayPause() }
+                    OnVideoPill("\u25c0  10S", focused = controlsActive && controlIndex == 1) { seekBy(-10_000) }
+                    OnVideoPill("10S  \u25b6", focused = controlsActive && controlIndex == 2) { seekBy(10_000) }
+                    OnVideoPill(
+                        "SUBTITLES" + if (subsOn) "  ON" else "",
+                        focused = controlsActive && controlIndex == 3,
+                    ) { openSubtitleMenu() }
+                    OnVideoPill(
+                        "AUDIO  ${audioLang.uppercase()}",
+                        focused = controlsActive && controlIndex == 4,
+                    ) { openAudioMenu() }
+                    OnVideoPill(
+                        "QUALITY  ${currentQuality?.let(::heightLabel) ?: "AUTO"}",
+                        focused = controlsActive && controlIndex == 5,
+                    ) { openQualityMenu() }
+                }
+
+                // Footer: live status on the left, the remote legend on the right.
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(7.dp).background(SG.signal, CircleShape))
+                        Spacer(Modifier.width(7.dp))
+                        SgLabel(
+                            buildString {
+                                warming?.let { append("$it  \u00b7  ") }
+                                append(if (isPlaying) "PLAYING" else if (exoPlayer.playWhenReady) "LOADING" else "PAUSED")
+                                append("  \u00b7  ")
+                                append(currentQuality?.let(::heightLabel) ?: "AUTO")
+                                append("  \u00b7  ")
+                                append(diagBackend)
+                                append("  \u00b7  BUF ")
+                                val aheadSec = ((buffered - position) / 1000).coerceAtLeast(0)
+                                append(if (aheadSec >= 10) "HEALTHY" else "${aheadSec}S")
+                            },
+                            color = Color(0xFFE7EFE9),
+                            size = ST.micro,
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    SgLabel(
+                        "UP = VIDEO   \u00b7   BACK = EXIT   \u00b7   1080P/4K CAN RE-BUFFER ON WIFI",
+                        color = Color(0xFF93A89B),
+                        size = ST.micro,
                     )
                 }
             }
@@ -3509,44 +4494,48 @@ private fun NativePlayer(
     }
 }
 
-/** Small pill button in the player's control bar. */
+/** One transport pill on the player's lower third: hairline border, signal when D-pad-focused. */
 @Composable
-private fun PlayerButton(label: String, highlighted: Boolean = false, onClick: () -> Unit) {
-    Card(
-        onClick = onClick,
-        colors = CardDefaults.colors(
-            containerColor = if (highlighted) Color(0xFF3C5A46) else Color(0xFF2A2A36),
-        ),
+private fun OnVideoPill(label: String, focused: Boolean = false, onClick: () -> Unit) {
+    Box(
+        Modifier.height(ST.controlSmall)
+            .background(if (focused) SG.signal else Color(0x990A0E0C))
+            .border(1.dp, if (focused) SG.signal else Color(0x47FFFFFF))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.padding(horizontal = 18.dp, vertical = 10.dp)) {
-            Text(label, color = Color(0xFFE8E8F0), fontSize = 15.sp)
-        }
+        SgLabel(label, color = if (focused) SG.signalInk else Color(0xFFEEF5F0), size = ST.label)
     }
 }
 
-/** One row in a player menu: label plus a marker for the current choice. */
+/** One row in the player's menu rail: signal marker on the current choice. */
 @Composable
-private fun MenuRow(
+private fun OnVideoMenuRow(
     label: String,
     selected: Boolean,
     highlighted: Boolean,
     onClick: () -> Unit,
 ) {
-    Card(
-        onClick = onClick,
-        colors = CardDefaults.colors(
-            containerColor = if (highlighted) Color(0xFF3C5A46) else if (selected) Color(0xFF26402E) else Color(0xFF1A1A24),
-        ),
-        modifier = Modifier.fillMaxWidth(),
+    Row(
+        Modifier.fillMaxWidth()
+            .clickable(onClick = onClick)
+            .background(if (highlighted) Color(0x333DDC84) else Color.Transparent)
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(label, color = if (selected) Color(0xFF7BD88F) else Color(0xFFE8E8F0), fontSize = 15.sp)
-            Spacer(Modifier.weight(1f))
-            if (selected) Text("selected", color = Color(0xFF7BD88F), fontSize = 13.sp)
-        }
+        Box(
+            Modifier.width(2.dp).height(14.dp)
+                .background(if (highlighted) SG.signal else Color.Transparent),
+        )
+        Spacer(Modifier.width(8.dp))
+        SgLabel(
+            label,
+            color = if (highlighted) SG.signal else Color(0xFFE7EFE9),
+            size = 10,
+            modifier = Modifier.weight(1f),
+        )
+        if (selected) SgLabel("\u25cf", color = SG.signal, size = 9)
     }
 }
 

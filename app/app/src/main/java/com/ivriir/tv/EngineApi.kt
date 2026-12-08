@@ -303,6 +303,41 @@ object EngineApi {
         return TvInfo(json.optString("name"), out)
     }
 
+    /** One episode of a season (TMDB metadata; the detail shelf renders these). */
+    data class Episode(
+        val number: Int,
+        val name: String,
+        val runtime: Int,
+        val airDate: String,
+        val overview: String,
+        val still: String?,
+    )
+
+    data class SeasonEpisodes(val season: Int, val name: String, val episodes: List<Episode>)
+
+    /** Episode names/runtimes for one season; the detail picker uses it. */
+    fun seasonEpisodes(tmdbId: Int, season: Int): SeasonEpisodes {
+        val json = getJson("/v1/season?id=$tmdbId&season=$season")
+        val arr = json.optJSONArray("episodes") ?: return SeasonEpisodes(season, "", emptyList())
+        val out = ArrayList<Episode>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val n = o.optInt("n", 0)
+            if (n <= 0) continue
+            out.add(
+                Episode(
+                    number = n,
+                    name = o.optString("name"),
+                    runtime = o.optInt("runtime", 0),
+                    airDate = o.optString("airDate"),
+                    overview = o.optString("overview"),
+                    still = if (o.isNull("still")) null else o.optString("still"),
+                ),
+            )
+        }
+        return SeasonEpisodes(season, json.optString("name"), out)
+    }
+
     /** Ranked play options for a title; the first playable one is what we auto-play. */
     fun playback(tmdbId: Int, type: String, season: Int = 1, episode: Int = 1): Playback {
         val json = getJson("/v1/play?id=$tmdbId&type=$type&season=$season&episode=$episode")

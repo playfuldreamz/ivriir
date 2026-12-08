@@ -856,6 +856,50 @@ export default {
       }
     }
 
+    // Season episodes for the detail shelf: names, runtimes and air dates from TMDB. The TV
+    // shape above only carries season counts; the detail page needs the actual episodes.
+    if (pathname === '/v1/season') {
+      const key = env.TMDB_API_KEY
+      if (!key) return json({ error: 'TMDB_API_KEY not configured' }, 500)
+      const params = new URL(request.url).searchParams
+      const id = Number(params.get('id'))
+      const season = Number(params.get('season'))
+      if (!Number.isFinite(id) || id <= 0 || !Number.isFinite(season) || season < 0) {
+        return json({ error: 'id and season required' }, 400)
+      }
+      try {
+        const res = await fetch(
+          `https://api.themoviedb.org/3/tv/${id}/season/${season}?api_key=${key}&language=en-US`,
+          { signal: AbortSignal.timeout(8000) },
+        )
+        if (!res.ok) return json({ error: `tmdb ${res.status}` }, 502)
+        const body = (await res.json()) as {
+          name?: string
+          episodes?: Array<{
+            episode_number?: number
+            name?: string
+            runtime?: number | null
+            air_date?: string | null
+            overview?: string
+            still_path?: string | null
+          }>
+        }
+        const episodes = (body.episodes ?? [])
+          .filter((e) => typeof e.episode_number === 'number')
+          .map((e) => ({
+            n: e.episode_number as number,
+            name: e.name ?? '',
+            runtime: e.runtime ?? 0,
+            airDate: e.air_date ?? '',
+            overview: (e.overview ?? '').slice(0, 400),
+            still: e.still_path ? `https://image.tmdb.org/t/p/w300${e.still_path}` : null,
+          }))
+        return json({ tmdbId: id, season, name: body.name ?? '', episodes })
+      } catch (err) {
+        return json({ error: String(err).slice(0, 120) }, 502)
+      }
+    }
+
     // Search: proxy the provider search that works from Workers (7movies).
     if (pathname === '/v1/search') {
       const q = new URL(request.url).searchParams.get('q')?.trim() ?? ''

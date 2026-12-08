@@ -34,6 +34,11 @@ scan speed.
 - Text: system sans, 13–15px body.
 - Mono: ui-monospace for all labels, status, counts, metadata, timestamps.
 - Scale: 11 / 12 / 13 / 14 / 20 / 30 / 34 (board, not magazine).
+- **TV mapping (implemented 2026-12-08):** the web scene scale is in px at 1440; Compose uses
+  the shared `ST` object — display **24sp**, over-video title **20sp**, value **14sp**, body
+  **13sp**, section **12sp**, label **11sp**, meta **10sp**, micro **9sp**. **Home is the
+  reference**; every page uses these values, and art sizes are role-based (`artHero` 100dp,
+  `artTile` 96dp, `artPoster` 120dp). Do not reintroduce per-screen sizes.
 
 ### Color — light
 
@@ -88,4 +93,7 @@ scan speed.
 - Scene: `studies/ivriir-home/directions/c.tsx` (+ `.css`)
 - Viewer state: verified 24/24 across all six; chosen 2026-12-07.
 - Screenshots: `studies/ivriir-home/evidence/c-{desktop,mobile}-{light,dark}.png`
-- Parity diff: pending implementation.
+- Parity diff: **all five pages implemented 2026-12-08** — Home (C), Search (B), Player (A),
+  Navbar (B, collapsible, never on Player), Detail (A, Poster + Spec + real episode shelf);
+  the Detail primary action also uses the signal button. Evidence in `qa/design-2026-12-08/`
+  and `design/polish-2026-12-08.md`.
