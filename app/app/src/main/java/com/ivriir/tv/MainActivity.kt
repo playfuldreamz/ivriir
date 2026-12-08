@@ -144,6 +144,8 @@ class MainActivity : ComponentActivity() {
         // player with its captured headers. The probe only proves the URL fetches; this proves the
         // segments decode, which is the thing that actually has to work.
         val qaVidfastPlay = intent?.getIntExtra("vidfastPlay", 0) ?: 0
+        // --ei swapAfterMs N: auto-trigger the menu swap N ms into playback (QA only).
+        val qaSwapAfterMs = intent?.getIntExtra("swapAfterMs", 0) ?: 0
         // --ei forceFallback 1: force the PixelCopy single-player swap so that path is exercised on
         // demand instead of only when a device happens to reject a second decoder.
         qaForceFallback = (intent?.getIntExtra("forceFallback", 0) ?: 0) > 0
@@ -160,7 +162,7 @@ class MainActivity : ComponentActivity() {
         SwapCache.install(this)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                App(qaTmdb, qaType, qaSeason, qaEpisode, qaStartMs, qaHls, qaRef)
+                App(qaTmdb, qaType, qaSeason, qaEpisode, qaStartMs, qaHls, qaRef, qaSwapAfterMs)
             }
         }
     }
@@ -331,6 +333,8 @@ private data class PlayRequest(
     val qaPinHeight: Int = 0,
     /** Resume point; 0 = start from the beginning. */
     val startPositionMs: Long = 0L,
+    /** QA only: auto-trigger a menu swap this many ms into playback. 0 = normal. */
+    val qaSwapAfterMs: Int = 0,
     /** Next episode to offer when this one ends (null = series finale or a movie). */
     val next: EpisodeRef? = null,
 )
@@ -369,6 +373,7 @@ private fun App(
     qaStartMs: Int = 0,
     qaHls: String? = null,
     qaRef: String? = null,
+    qaSwapAfterMs: Int = 0,
 ) {
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
     val search = remember { SearchState() }
@@ -399,6 +404,7 @@ private fun App(
                     candidates = listOf(EngineApi.Candidate("qa", qaHls, qaRef, "application/x-mpegURL")),
                     subtitles = emptyList(),
                     provider = "qa",
+                    qaSwapAfterMs = qaSwapAfterMs,
                 ),
             )
         }
@@ -450,6 +456,7 @@ private fun App(
                                 candidates = pb.candidates,
                                 subtitles = pb.subtitles,
                                 provider = best.provider,
+                                qaSwapAfterMs = qaSwapAfterMs,
                             ),
                         )
                     }
@@ -1765,6 +1772,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     // swap). The current source is still playing while this runs.
                     status = "source found (${got.elapsedMs / 1000}s) - buffering..."
                     val pfStart = android.os.SystemClock.elapsedRealtime()
+                    var prefetchFrom = 0
                     val variantUrl = EngineApi.renditionUrl(s.url, s.referer, height) ?: s.url
                     val pf = withContext(Dispatchers.IO) {
                         // fetchPlaylist resolves a master if it is handed one, so this is safe even
@@ -1779,20 +1787,30 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                 OkHttpDataSource.Factory(HttpEngine.client)
                                     .setDefaultRequestProperties(mapOf("Referer" to (s.referer ?: ""))),
                             )
-                            SegmentWarmer.prefetch(
-                                variantUrl, s.referer,
-                                fromSegment = w.first,
-                                count = w.last - w.first + 1,
-                                cacheFactory = cacheFactory,
-                            )
+                            // Fetch in the background and hand off as soon as B can start:
+                            // waiting for the whole window meant the user sat through every
+                            // segment before anything happened. The rest keeps filling behind it
+                            // through the same cache.
+                            val firstReady = kotlinx.coroutines.CompletableDeferred<Unit>()
+                            prefetchFrom = w.first
+                            val job = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                                SegmentWarmer.prefetch(
+                                    variantUrl, s.referer,
+                                    fromSegment = w.first,
+                                    count = w.last - w.first + 1,
+                                    cacheFactory = cacheFactory,
+                                    firstReady = firstReady,
+                                )
+                            }
+                            kotlinx.coroutines.withTimeoutOrNull(8_000) { firstReady.await() }
                         }
                     }
-                    timing.prefetched(android.os.SystemClock.elapsedRealtime() - pfStart, pf.bytes)
-                    val playheadSeg = pf.fromSegment
+                    timing.prefetched(android.os.SystemClock.elapsedRealtime() - pfStart, 0)
+                    val playheadSeg = prefetchFrom
                     android.util.Log.i(
                         SwapTiming.TAG,
-                        "swap-prefetch from=$playheadSeg segs=${pf.segments} bytes=${pf.bytes} " +
-                            "total=${pf.segmentsTotal} targetMs=$prefetchTargetMs",
+                        "swap-prefetch from=$playheadSeg (handed off at first segment) " +
+                            "targetMs=$prefetchTargetMs",
                     )
                     val cand = EngineApi.Candidate(
                         "vidfast-direct", s.url, s.referer,
@@ -1903,6 +1921,15 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
             } finally {
                 vidfastSwitching = false
             }
+        }
+    }
+
+    // QA hook: drive a menu swap without the D-pad, so both swap paths are measurable.
+    LaunchedEffect(Unit) {
+        if (request.qaSwapAfterMs > 0) {
+            kotlinx.coroutines.delay(request.qaSwapAfterMs.toLong())
+            android.util.Log.i("IvriirDiag", "qa: auto swap after ${request.qaSwapAfterMs} ms")
+            startVidfastSwitch(PlayerPrefs.quality(context) ?: 1080, "qa-auto")
         }
     }
 

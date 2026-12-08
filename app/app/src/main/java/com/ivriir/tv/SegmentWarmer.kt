@@ -87,6 +87,9 @@ object SegmentWarmer {
         fromSegment: Int = 0,
         count: Int = 4,
         cacheFactory: androidx.media3.datasource.DataSource.Factory? = null,
+        // Signalled once the init segment and the first media segment are cached, so a swap can
+        // hand off as soon as B can start instead of waiting for the whole window.
+        firstReady: kotlinx.coroutines.CompletableDeferred<Unit>? = null,
     ): PrefetchResult {
         val playlist = try {
             fetchPlaylist(variantUrl, referer)
@@ -107,6 +110,7 @@ object SegmentWarmer {
             if (n < 0) break
             bytes += n
             done++
+            if (done == 1) firstReady?.complete(Unit)
         }
         android.util.Log.i(
             TAG,
