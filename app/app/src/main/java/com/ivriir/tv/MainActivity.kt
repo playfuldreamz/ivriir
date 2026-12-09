@@ -3028,9 +3028,33 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             )
                             // A >=1080 contract must never rescue to vixsrc (720 ceiling).
                             if (asked >= 1080) {
-                                status = "source stalled - resolving ${heightLabel(asked)} source..."
-                                if (vidfastTry != 2) vidfastTry = 1
-                                startVidfastSwitch(asked, "watchdog")
+                                // Prefer a DIFFERENT native source before re-minting the one that
+                                // just stalled. Measured 2026-12-09 18:52: vidfast 4K stalled on a
+                                // 38.9 s segment (0.42 Mbps), the watchdog re-minted vidfast, the
+                                // mint timed out after 30 s, and the viewer was left on 720p while
+                                // cinesrc sat healthy in allAttempts. Re-minting a stalled origin is
+                                // the one rescue least likely to work.
+                                val alternate = allAttempts.indices.firstOrNull { i ->
+                                    i != attempt &&
+                                        allAttempts[i].backend !in setOf("vidfast-direct", "vixsrc-direct") &&
+                                        allAttempts[i].url.isNotBlank()
+                                }
+                                if (alternate != null) {
+                                    android.util.Log.i(
+                                        "IvriirDiag",
+                                        "watchdog alternate attempt=$alternate " +
+                                            "backend=${allAttempts[alternate].backend} from=${allAttempts.getOrNull(attempt)?.backend}",
+                                    )
+                                    status = "source stalled - switching source..."
+                                    stallPos = -1
+                                    stallSince = 0
+                                    vidfastTry = 2
+                                    attempt = alternate
+                                } else {
+                                    status = "source stalled - resolving ${heightLabel(asked)} source..."
+                                    if (vidfastTry != 2) vidfastTry = 1
+                                    startVidfastSwitch(asked, "watchdog")
+                                }
                             } else {
                                 status = "source stalled - trying vixsrc..."
                                 scope.launch {
