@@ -353,6 +353,8 @@ private data class PlayRequest(
     val contractRung: Int = 0,
     /** That rung's measured bitrate, for the badge and diagnostics (0 = unknown). */
     val contractKbps: Int = 0,
+    /** The engine's stored ladder; the menu/clamp read it instead of fetching a master. */
+    val ladderVariants: List<EngineApi.Variant> = emptyList(),
     /** Resume point; 0 = start from the beginning. */
     val startPositionMs: Long = 0L,
     /** QA only: auto-trigger a menu swap this many ms into playback. 0 = normal. */
@@ -491,6 +493,7 @@ private fun App(
                                 provider = best.provider,
                                 contractRung = contract.first,
                                 contractKbps = contract.second,
+                            ladderVariants = pb.variants,
                                 qaSwapAfterMs = qaSwapAfterMs,
                             ),
                         )
@@ -1259,7 +1262,30 @@ private fun DetailScreen(
         runCatching {
             withContext(Dispatchers.IO) {
                 val pb = EngineApi.playback(item.tmdbId, item.type, seasonNumber, episodeNumber)
-                contractFor(pb)
+                val contract = contractFor(pb)
+                // Prefetch the rung we are about to promise: master, variant playlist, init
+                // map and segment 0, all through SwapCache, so PLAY is a local HIT and the
+                // player's own master read is cached too.
+                val master = pb.hlsUrl
+                val prefetchKey = LadderPrefetch.key(
+                    item.tmdbId, item.type, seasonNumber, episodeNumber,
+                )
+                // Once per title/episode: the effect re-runs when tvInfo arrives, and a
+                // second 6 MB prefetch adds nothing (measured: two runs 66 ms apart).
+                if (master != null && contract.first > 0 && LadderPrefetch.get(
+                        item.tmdbId, item.type, seasonNumber, episodeNumber,
+                    ) == null
+                ) {
+                    LadderPrefetch.prefetch(
+                        context = ctx,
+                        cacheKey = prefetchKey,
+                        masterUrl = master,
+                        referer = pb.hlsReferer ?: "",
+                        extraHeaders = emptyMap(),
+                        rung = contract.first,
+                    )
+                }
+                contract
             }
         }.onSuccess { (r, k) ->
             contractRung = r
@@ -1370,7 +1396,20 @@ private fun DetailScreen(
                     val referer = direct?.referer ?: pb.hlsReferer
                     val mime = if (direct != null) "application/x-mpegURL" else pb.hlsMimeType
                     // Prefer the cached source that can deliver the best rendition.
-                    val ranked = withContext(Dispatchers.IO) { EngineApi.rankCandidates(pb.candidates) }
+                    val viaLadder = pb.candidates.any { it.variants.isNotEmpty() }
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "rank via=${if (viaLadder) "ladder" else "masters"} n=${pb.candidates.size}",
+                    )
+                    // Engine ladder first: ranking by stored rungs costs no master fetch at all.
+                    // The old path fetched every candidate's playlist on the PLAY path.
+                    val ranked = withContext(Dispatchers.IO) {
+                        if (pb.candidates.any { it.variants.isNotEmpty() }) {
+                            EngineApi.rankByLadder(pb.candidates)
+                        } else {
+                            EngineApi.rankCandidates(pb.candidates)
+                        }
+                    }
                     val candidates = buildList {
                         direct?.let {
                             // Try the device-minted stream first; the engine's cached backends are
@@ -1404,6 +1443,7 @@ private fun DetailScreen(
                             startPositionMs = startAt,
                             contractRung = contract.first,
                             contractKbps = contract.second,
+                            ladderVariants = pb.variants,
                             next = nextEpisode,
                         ),
                     )
@@ -2636,6 +2676,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 extraHeaders = current.headers,
                 contractRung = request.contractRung,
                 contractKbps = request.contractKbps,
+                ladderVariants = request.ladderVariants,
                 adoptedPlayer = adoptedPlayer,
                 standbyPlayer = standbyPlayerState,
                 standbyVisible = standbyVisible,
@@ -3372,6 +3413,8 @@ private fun NativePlayer(
     contractRung: Int = 0,
     /** That rung's measured bitrate, for the diagnostic line (0 = unknown). */
     contractKbps: Int = 0,
+    /** The engine's stored ladder; the menu and clamp read it instead of fetching a master. */
+    ladderVariants: List<EngineApi.Variant> = emptyList(),
     /** Shared with PlayerScreen so the quality menu / 4K switch can cancel a hung warm. */
     warmJob: MutableState<Job?> = remember { mutableStateOf(null) },
     /** Human-facing quality-switch state shared with PlayerScreen. */
@@ -3892,12 +3935,21 @@ private fun NativePlayer(
             // NOTE: must be off the main thread - a blocking fetch here throws
             // NetworkOnMainThreadException, which the helper swallows into an empty list, and
             // the clamp silently did nothing (measured: still flapping at 2160p bounds).
-            val rendered = withContext(Dispatchers.IO) {
-                EngineApi.renditions(hlsUrl, referer)
+            // The engine ladder is the whole point of P2: when it is present, the clamp
+            // must NOT fetch the master again (that fetch was one of the three PLAY-path
+            // round trips). Fall back to the master only for a title never laddered.
+            val rendered = if (ladderVariants.isEmpty()) {
+                withContext(Dispatchers.IO) { EngineApi.renditions(hlsUrl, referer) }
+            } else {
+                emptyList()
             }
-            val streamMax = rendered.maxOfOrNull {
-                PlaybackPolicy.standardRung(it.width, it.height) ?: it.height
-            } ?: 0
+            val streamMax = if (ladderVariants.isNotEmpty()) {
+                ladderVariants.maxOf { it.rung }
+            } else {
+                rendered.maxOfOrNull {
+                    PlaybackPolicy.standardRung(it.width, it.height) ?: it.height
+                } ?: 0
+            }
             // Logged because an empty list is otherwise invisible: it means the master carried no
             // STREAM-INF variants (a bare media playlist) and every pin decision is skipped.
             android.util.Log.i(
@@ -4086,6 +4138,9 @@ private fun NativePlayer(
         // advertised 4K on sources that top out at 1080p, and selecting it silently played
         // 1080p. Heights are still merged in from Tracks as a fallback.
         val present = sortedSetOf<Int>()
+        // Engine rungs first: they are known before playback, so the menu does not need
+        // the master round trip that used to gate it.
+        ladderVariants.forEach { v -> if (v.rung > 0) present.add(v.rung) }
         for (group in exoPlayer.currentTracks.groups) {
             if (group.type != C.TRACK_TYPE_VIDEO) continue
             for (i in 0 until group.length) {
@@ -4139,7 +4194,8 @@ private fun NativePlayer(
         menu = PlayerMenu.Quality
         bump()
         // Replace the provisional list with the parsed one as soon as the master arrives.
-        scope.launch {
+        // Skipped entirely when the engine ladder already provided it.
+        if (ladderVariants.isEmpty()) scope.launch {
             val parsed = withContext(Dispatchers.IO) {
                 EngineApi.renditions(hlsUrl, referer)
             }
@@ -4290,7 +4346,8 @@ private fun NativePlayer(
                 warmJob.value?.cancel()                  // a new choice supersedes the old warm
                 val job = currentCoroutineContext()[Job]
                 warmJob.value = job
-                val variant = withContext(Dispatchers.IO) {
+                val stored = ladderVariants.firstOrNull { it.rung == height }?.variantUrl
+                val variant = stored ?: withContext(Dispatchers.IO) {
                     EngineApi.renditionUrl(hlsUrl, referer, height!!)
                 }
                 if (variant != null) {

@@ -246,6 +246,19 @@ object EngineApi {
         ).map { it.first }
     }
 
+    /**
+     * Rank candidates by the ENGINE's ladder instead of fetching each master on the PLAY path.
+     *
+     * `rankCandidates` below is the fallback for a title the probe has never laddered: it
+     * fetches every candidate's master playlist, which is exactly the round trip P2 removes.
+     */
+    fun rankByLadder(candidates: List<Candidate>): List<Candidate> =
+        candidates.sortedWith(
+            compareByDescending<Candidate> { it.variants.maxOfOrNull { v -> v.rung } ?: 0 }
+                .thenByDescending { it.variants.maxOfOrNull { v -> v.kbps } ?: 0 }
+                .thenBy { it.backend },
+        )
+
     /** Full-text search across the engine's provider set. */
     fun search(query: String): List<Item> {
         val json = getJson("/v1/search?q=" + java.net.URLEncoder.encode(query, "UTF-8"))
@@ -278,6 +291,8 @@ object EngineApi {
          * (vidfast). Empty for engine-cached candidates, whose only need is [referer].
          */
         val headers: Map<String, String> = emptyMap(),
+        /** This backend's stored ladder, so a switch target's quality is known up front. */
+        val variants: List<Variant> = emptyList(),
     )
 
     data class Playback(
@@ -437,6 +452,21 @@ object EngineApi {
                                     url = u,
                                     referer = if (c.isNull("referer")) null else c.optString("referer"),
                                     mimeType = if (c.isNull("mimeType")) null else c.optString("mimeType"),
+                                    variants = c.optJSONArray("variants")?.let { va ->
+                                        (0 until va.length()).mapNotNull { vi ->
+                                            val v = va.optJSONObject(vi) ?: return@mapNotNull null
+                                            Variant(
+                                                rung = v.optInt("rung"),
+                                                width = v.optInt("width"),
+                                                height = v.optInt("height"),
+                                                kbps = v.optInt("kbps"),
+                                                codecs = v.optString("codecs"),
+                                                variantUrl = if (v.isNull("variantUrl")) null
+                                                    else v.optString("variantUrl").ifEmpty { null },
+                                                tier = v.optString("tier", "measured"),
+                                            )
+                                        }
+                                    } ?: emptyList(),
                                 )
                             )
                         }

@@ -134,4 +134,18 @@ class PlaybackPolicyTest {
         assertTrue(PlaybackPolicy.stalled(1000, 1000, stallSince = 1_000, now = 11_500))
         assertFalse(PlaybackPolicy.stalled(1000, 1000, stallSince = 1_000, now = 10_500))
     }
+
+    /**
+     * 2.39:1 encodes are 1920x800 / 3840x1608. The open pin must accept them without dropping a
+     * whole tier, which is why pinFloor carries a 4:3 width floor and a 720 height floor.
+     */
+    @Test
+    fun pinFloor_acceptsCinemaAspectRungs() {
+        val (fw, fh) = PlaybackPolicy.pinFloor(1080)
+        assertTrue("1920x800 should satisfy the 1080 floor", 1920 >= fw && 800 >= fh)
+        assertTrue("a 720 track must NOT satisfy the 1080 floor", !(1280 >= fw && 720 >= fh))
+        // 2160 deliberately has no floor: the measured 4K source serves 1080 first while it
+        // climbs, and a 3840-wide floor excluded that and left the frame at 1080 forever.
+        assertEquals(0 to 0, PlaybackPolicy.pinFloor(2160))
+    }
 }

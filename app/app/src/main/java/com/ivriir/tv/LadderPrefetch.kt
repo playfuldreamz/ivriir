@@ -1,0 +1,181 @@
+package com.ivriir.tv
+
+import android.content.Context
+import android.util.Log
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import java.io.ByteArrayOutputStream
+import java.net.URI
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Pre-resolves one rung on the Detail screen and writes the bytes the player will ask for into
+ * [SwapCache].
+ *
+ * WHY: the ladder used to be discovered at PLAY time - `rankCandidates`, the quality menu and the
+ * clamp each fetched a master - so a 1080p title paid a playlist round trip before its first frame
+ * and `HlsMediaSource` re-fetched the master the app had already read. Here the master, the chosen
+ * variant's playlist, its `#EXT-X-MAP` init segment and segment 0 are fetched ONCE through the
+ * cache: the playlist and the init/segment spans are then local HITs for the player.
+ *
+ * Everything goes through [CacheDataSource] rather than OkHttp directly, because a prefetch is only
+ * worth anything if it writes the same cache keys the player reads. `CacheDataSource` forwards the
+ * player's `TransferListener` to both its cache-read and upstream sources (1.5.1), so a network
+ * fetch still feeds the bandwidth meter and a cache read is correctly ignored by it.
+ */
+object LadderPrefetch {
+    private const val TAG = "IvriirDiag"
+    private const val UA =
+        "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+    /** One finished prefetch, kept for the menu and for diagnostics. */
+    data class Result(
+        val rung: Int,
+        val variantUrl: String,
+        val initUrl: String?,
+        val segmentUrl: String?,
+        val bytesRead: Long,
+        val cachedBytes: Long,
+        val ms: Long,
+    )
+
+    private val results = ConcurrentHashMap<String, Result>()
+
+    fun key(tmdbId: Int, type: String, season: Int, episode: Int) =
+        "$tmdbId|$type|$season|$episode"
+
+    fun get(tmdbId: Int, type: String, season: Int, episode: Int): Result? =
+        results[key(tmdbId, type, season, episode)]
+
+    /**
+     * Fetch master + chosen rung + init + segment 0 through the cache. Blocking: call on IO.
+     *
+     * @param rung the contract rung the client will open at (0 = nothing to do).
+     */
+    fun prefetch(
+        context: Context,
+        cacheKey: String,
+        masterUrl: String,
+        referer: String,
+        extraHeaders: Map<String, String>,
+        rung: Int,
+    ): Result? {
+        if (rung <= 0 || masterUrl.isEmpty()) return null
+        val cache = SwapCache.get() ?: return null
+        val started = System.currentTimeMillis()
+        var cachedBytes = 0L
+        val upstream = OkHttpDataSource.Factory(HttpEngine.client).apply {
+            val headers = LinkedHashMap<String, String>()
+            headers["User-Agent"] = UA
+            if (referer.isNotEmpty()) headers["Referer"] = referer
+            headers.putAll(extraHeaders)
+            setDefaultRequestProperties(headers)
+        }
+        val factory: DataSource.Factory = CacheDataSource.Factory()
+            .setCache(cache)
+            .setUpstreamDataSourceFactory(upstream)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            .setEventListener(object : CacheDataSource.EventListener {
+                override fun onCachedBytesRead(cacheSizeBytes: Long, read: Long) {
+                    cachedBytes += read
+                }
+
+                override fun onCacheIgnored(reason: Int) = Unit
+            })
+        return try {
+            val (master, masterBase) = readAll(factory, masterUrl) ?: return null
+            val variants = parseVariants(master)
+            if (variants.isEmpty()) {
+                Log.i(TAG, "prefetch rung=$rung skipped: no #EXT-X-STREAM-INF (media playlist)")
+                return null
+            }
+            // Nearest rung at or below the contract: a 1080 contract on a 2160 ladder picks 1080.
+            val target = variants
+                .filter { PlaybackPolicy.standardRung(it.width, it.height)?.let { r -> r <= rung } == true }
+                .maxByOrNull { PlaybackPolicy.standardRung(it.width, it.height) ?: 0 }
+                ?: variants.minByOrNull { PlaybackPolicy.standardRung(it.width, it.height) ?: 0 }
+                ?: return null
+            val variantUrl = resolve(masterBase, target.uri) ?: return null
+            val (playlist, variantBase) = readAll(factory, variantUrl) ?: return null
+            val initUri = Regex("#EXT-X-MAP:URI=\"([^\"]+)\"").find(playlist)?.groupValues?.get(1)
+            val segUri = playlist.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+            val initUrl = initUri?.let { resolve(variantBase, it) }
+            val segmentUrl = segUri?.let { resolve(variantBase, it) }
+            var bytes = 0L
+            // The init segment must be fully read or CacheDataSink leaves no usable span; segment 0
+            // is read whole because the player asks for it whole (5-6 MB at 1080p/4K).
+            initUrl?.let { bytes += readAll(factory, it)?.first?.length ?: 0 }
+            segmentUrl?.let { bytes += readAll(factory, it)?.first?.length ?: 0 }
+            val result = Result(
+                rung = PlaybackPolicy.standardRung(target.width, target.height) ?: rung,
+                variantUrl = variantUrl,
+                initUrl = initUrl,
+                segmentUrl = segmentUrl,
+                bytesRead = bytes,
+                cachedBytes = cachedBytes,
+                ms = System.currentTimeMillis() - started,
+            )
+            results[cacheKey] = result
+            Log.i(
+                TAG,
+                "prefetch rung=${result.rung} variant=${target.width}x${target.height} " +
+                    "bytes=$bytes cached=$cachedBytes ms=${result.ms}",
+            )
+            result
+        } catch (e: Exception) {
+            Log.w(TAG, "prefetch rung=$rung failed: ${e.javaClass.simpleName}: ${e.message}")
+            null
+        }
+    }
+
+    private data class Variant(val width: Int, val height: Int, val uri: String)
+
+    private fun parseVariants(body: String): List<Variant> {
+        val out = ArrayList<Variant>()
+        var pending: Pair<Int, Int>? = null
+        for (raw in body.lineSequence()) {
+            val line = raw.trim()
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                val m = Regex("RESOLUTION=(\\d+)x(\\d+)").find(line)
+                pending = m?.let { it.groupValues[1].toInt() to it.groupValues[2].toInt() }
+            } else if (pending != null && line.isNotEmpty() && !line.startsWith("#")) {
+                out.add(Variant(pending!!.first, pending!!.second, line))
+                pending = null
+            }
+        }
+        return out
+    }
+
+    /**
+     * Read [url] fully through [factory]. Returns (body, baseUri). The base URI comes from the
+     * data source after open(), so a redirected master resolves its children against the URL that
+     * actually served, not the one we asked for.
+     */
+    private fun readAll(factory: DataSource.Factory, url: String): Pair<String, String>? {
+        val ds = factory.createDataSource()
+        try {
+            val spec = DataSpec.Builder().setUri(android.net.Uri.parse(url)).build()
+            ds.open(spec)
+            val base = (ds as? BaseDataSource)?.uri?.toString() ?: url
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(32 * 1024)
+            while (true) {
+                val n = ds.read(buf, 0, buf.size)
+                if (n == -1) break
+                out.write(buf, 0, n)
+            }
+            return out.toString(Charsets.UTF_8.name()) to base
+        } finally {
+            runCatching { ds.close() }
+        }
+    }
+
+    private fun resolve(base: String, ref: String): String? =
+        runCatching { URI(base).resolve(ref).toString() }.getOrNull()
+}
