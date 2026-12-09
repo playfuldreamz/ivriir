@@ -56,7 +56,32 @@ object PlaybackPolicy {
         val h = savedHeight ?: return 0 to 0
         if (h >= 2160) return 0 to 0
         if (h <= 0) return 0 to 0
-        return (h * 16 / 9) to h
+        // Width floor is the 4:3 width of the class (1440 for 1080p) so a 1440x1080 or a wide
+        // 1920x800 encode qualifies; the height floor 720 excludes a 1280x720 track. The old
+        // (1920,1080) floor excluded every wide/4:3 1080 variant and left the player on 720
+        // (measured on the TV: 1728x720 after a 1080 source switch).
+        return (h * 4 / 3) to 720
+    }
+
+    /**
+     * The standard rung a decoded frame belongs to. Height is authoritative when it is close to a
+     * standard rung; otherwise use the width, which is how a 2.00:1 720 encode (1280x640) and a
+     * 2.39:1 1080 (1920x800) are classified. A 2592x1080 is 1080p, not 1440p.
+     */
+    fun standardRung(width: Int?, height: Int?): Int? {
+        val w = width ?: 0
+        val h = height ?: 0
+        val byHeight = listOf(2160, 1440, 1080, 720, 480)
+            .firstOrNull { h >= it * 9 / 10 && h <= it * 11 / 10 }
+        if (byHeight != null) return byHeight
+        return when {
+            w >= 3400 -> 2160
+            w >= 2300 -> 1440
+            w >= 1700 -> 1080
+            w >= 1100 -> 720
+            w >= 700 -> 480
+            else -> null
+        }
     }
 
     /**

@@ -79,8 +79,18 @@ class PlaybackPolicyTest {
     // --- pinFloor: a min floor for 1080p only, none at 4K ------------------------------------
 
     @Test
-    fun `1080p pin gets a full 16-9 floor`() {
-        assertEquals(1920 to 1080, PlaybackPolicy.pinFloor(1080))
+    fun `1080p pin gets a 1080-class width floor that admits wide encodes`() {
+        assertEquals(1440 to 720, PlaybackPolicy.pinFloor(1080))
+    }
+
+    @Test
+    fun `standard rung maps wide 1080 by height, 720 crops by width`() {
+        assertEquals(1080, PlaybackPolicy.standardRung(2592, 1080))
+        assertEquals(1080, PlaybackPolicy.standardRung(1920, 800))
+        assertEquals(720, PlaybackPolicy.standardRung(1280, 640))
+        assertEquals(720, PlaybackPolicy.standardRung(1728, 720))
+        assertEquals(480, PlaybackPolicy.standardRung(852, 480))
+        assertEquals(2160, PlaybackPolicy.standardRung(3840, 1600))
     }
 
     @Test
@@ -98,7 +108,7 @@ class PlaybackPolicyTest {
 
     @Test
     fun `720p pin gets a matching floor`() {
-        assertEquals(1280 to 720, PlaybackPolicy.pinFloor(720))
+        assertEquals(960 to 720, PlaybackPolicy.pinFloor(720))
     }
 
     // --- stalled ----------------------------------------------------------------------------

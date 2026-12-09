@@ -2166,6 +2166,9 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // The in-flight quality warm, owned HERE and shared with NativePlayer via a MutableState so the
     // 4K source switch can cancel a hung 1080p warm from this scope.
     val warmJob = remember { mutableStateOf<Job?>(null) }
+    // Human-facing quality-switch state, shared by the source switch (here) and the warm loop
+    // (inside NativePlayer). It is the only switch feedback the OSD renders.
+    val switchUi = remember { mutableStateOf<SwitchUi?>(null) }
     // Position to resume at after a source switch, so asking for 4K from the Quality Menu does not
     // restart the title (the player is recreated with a new attempt key).
     var resumeAfterSwitchMs by remember { mutableStateOf(0L) }
@@ -2212,7 +2215,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 type = t,
                 season = se,
                 episode = ep,
-                timeoutMs = 20_000L, // generous: measured 11-13 s on this box
+                timeoutMs = 30_000L, // cold WebView + provider protection can pass 20 s
             )
         }
     }
@@ -2314,6 +2317,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         // it, then clear the overlay so this swap starts from a clean surface.
         if (standbyVisible) { standbyVisible = false; standbyPlayerState = null; coordinator?.disown(); coordinator = null }
         vidfastPin = height
+        switchUi.value = SwitchUi(heightLabel(height), SwitchPhase.SWITCHING)
         status = if (height >= 2160) "Resolving 4K (~12s)..."
                  else "resolving ${heightLabel(height)} source (~12s)..."
         // Serialise: two separate callers (applyQuality's <6 Mbps check and the quality-drop
@@ -2330,6 +2334,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 timing.minted(android.os.SystemClock.elapsedRealtime() - mintStart)
                 val s = got.stream
                 if (s != null) {
+                    switchUi.value = SwitchUi(heightLabel(height), SwitchPhase.PREPARING)
                     // Warm a few segments BEFORE tearing the old player down, otherwise the new one
                     // opens onto cold origin pulls and sits black (measured ~45 s of LOADING on a 4K
                     // swap). The current source is still playing while this runs.
@@ -2422,9 +2427,14 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             b.volume = 1f
                             b.playWhenReady = true
                             if (height > 0) {
+                                // A max-only pin lets ABR start at 480 and never climb (measured:
+                                // a 1080p source switch stayed at 852x480 with max=1080). The floor
+                                // is what forces the requested rendition; 4K keeps (0,0) so the
+                                // 1080 segments it serves while climbing stay eligible.
+                                val (floorW, floorH) = PlaybackPolicy.pinFloor(height)
                                 b.trackSelectionParameters = b.trackSelectionParameters.buildUpon()
-                                    .setMaxVideoSize(height * 16 / 9, height)
-                                    .setMinVideoSize(0, 0)
+                                    .setMaxVideoSize(height * 8 / 3, height)
+                                    .setMinVideoSize(floorW, floorH)
                                     .setMaxVideoBitrate(Int.MAX_VALUE)
                                     .build()
                             }
@@ -2453,6 +2463,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             coldTried = true
                             timing.applied()
                             attempt = target
+                            switchUi.value = SwitchUi(heightLabel(height), SwitchPhase.READY, 1f)
                             status = "source found (${got.elapsedMs / 1000}s) - playing..."
                         },
                         onFallback = { reason -> runFallback(reason, cand, handoffPos) },
@@ -2477,6 +2488,16 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     }
                 } else {
                     // Nothing else to try: say so instead of leaving the viewer on a frozen picture.
+                    // The host/exception detail goes to the developer log, never the OSD.
+                    switchUi.value = SwitchUi(
+                        heightLabel(height),
+                        SwitchPhase.FAILED,
+                        message = "Couldn't switch to ${heightLabel(height)} - staying on this source",
+                    )
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "switch-failed target=$height detail=${got.detail.take(160)}",
+                    )
                     status = "no alternative source (${got.detail.take(40)})"
                     SwapTiming.emit(timing, "aborted")
                     swapTiming = null
@@ -2597,6 +2618,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             else if (allAttempts.getOrNull(attempt)?.url?.let { u -> u.contains("goldenkite.top") || u.contains("rapidbrook.top") } == true) 2160
                             else 0,
                 warmJob = warmJob,
+                switchUi = switchUi,
                 diagBackend = current.backend,
                 diagHost = (runCatching { android.net.Uri.parse(current.url).host }.getOrNull() ?: "-"),
                 onFirstFrame = { pos ->
@@ -3202,13 +3224,25 @@ private data class QualityChoice(
 )
 
 private const val LABEL_SWITCH_1080 = "1080p - switch source (~12s)"
-private const val LABEL_SWITCH_2160 = "2160p - experimental (~12s)"
+private const val LABEL_SWITCH_2160 = "2160p (4K) - switch source (~12s)"
 
 /** One subtitle choice: a text track, indexable back into `Tracks.groups`. */
 private data class SubtitleChoice(val groupIndex: Int, val trackIndex: Int, val label: String, val selected: Boolean)
 
 /** One audio choice: an audio track, indexable back into `Tracks.groups`. */
 private data class AudioChoice(val groupIndex: Int, val trackIndex: Int, val label: String, val selected: Boolean)
+
+/** Human-facing quality-switch state for the OSD. Technical detail stays in `IvriirDiag`. */
+private enum class SwitchPhase { SWITCHING, PREPARING, READY, FAILED }
+
+private data class SwitchUi(
+    val target: String,
+    val phase: SwitchPhase,
+    /** 0..1 for a determinate warm; null means indeterminate. */
+    val progress: Float? = null,
+    /** Human failure/success line; never a raw exception or host name. */
+    val message: String? = null,
+)
 
 private fun heightLabel(h: Int): String = when (h) {
     2160 -> "2160p (4K)"
@@ -3230,6 +3264,7 @@ private fun android.content.Context.findActivity(): android.app.Activity? {
     return null
 }
 
+/** The standard rung a decoded frame belongs to; see [PlaybackPolicy.standardRung]. */
 /**
  * One playable source attempt. Carries extra headers because a device-minted source (vidfast) needs
  * the WebView's own Referer/Origin/User-Agent on every request, not just a referer.
@@ -3261,6 +3296,8 @@ private fun NativePlayer(
     pinHeight: Int = 0,
     /** Shared with PlayerScreen so the quality menu / 4K switch can cancel a hung warm. */
     warmJob: MutableState<Job?> = remember { mutableStateOf(null) },
+    /** Human-facing quality-switch state shared with PlayerScreen. */
+    switchUi: MutableState<SwitchUi?> = remember { mutableStateOf(null) },
     /**
      * Called when this source cannot sustain the requested quality and a different CDN should be
      * tried. The parent mints vidfast and swaps; this player keeps running meanwhile.
@@ -3405,7 +3442,7 @@ private fun NativePlayer(
                 // 5.7 Mbps 1080p rendition through and the selector kept flapping to it.
                 // A 1280x720 ceiling is the only reliable way to stop that.
                 .setMaxVideoSize(
-                    if (savedQuality != null) savedQuality * 16 / 9 else 1280,
+                    if (savedQuality != null) savedQuality * 8 / 3 else 1920,
                     savedQuality ?: 720,
                 )
                 .setMaxVideoBitrate(savedQuality?.let { Int.MAX_VALUE } ?: AUTO_MAX_BITRATE)
@@ -3466,12 +3503,98 @@ private fun NativePlayer(
     var controlIndex by remember { mutableStateOf(0) }   // 0 = Subtitles, 1 = Quality
     var menuIndex by remember { mutableStateOf(0) }
     var currentQuality by remember(attemptKey) { mutableStateOf(savedQuality) }
+    // The rendition actually being decoded. `currentQuality` is the pin/target; the footer shows
+    // this, so "1080p requested" and "1080p playing" cannot be confused.
+    var activeHeight by remember(attemptKey) { mutableStateOf<Int?>(null) }
     // A rendition switch flushes/refills the buffer and can produce a single BUFFERING event
     // that is not a real stall. Ignore stalls shortly after a switch, otherwise picking 1080p
     // instantly "proves" 1080p is bad and steps itself back down (observed).
-    var lastQualityChangeMs by remember(attemptKey) { mutableStateOf(0L) }
+    var lastQualityChangeMs by remember(attemptKey) { mutableStateOf(System.currentTimeMillis()) }
     // Shown in the OSD while the edge cache is being warmed for a 1080p/4K promotion.
     var warming by remember(attemptKey) { mutableStateOf<String?>(null) }
+    // The warm loop still speaks in raw progress strings. Turn them into the same human banner;
+    // the raw string goes to the developer log and is never rendered.
+    val warmNotice: SwitchUi? = remember(warming, savedQuality) {
+        val w = warming
+        val target = savedQuality?.let(::heightLabel) ?: "QUALITY"
+        when {
+            w == null -> null
+            w.startsWith("warm ") -> {
+                val rest = w.removePrefix("warm ")
+                val parts = rest.split("/")
+                val n = parts.getOrNull(0)?.toIntOrNull()
+                val m = parts.getOrNull(1)?.toIntOrNull()
+                if (n != null && m != null && m > 0) {
+                    SwitchUi(target, SwitchPhase.PREPARING, n.toFloat() / m)
+                } else {
+                    SwitchUi(target, SwitchPhase.READY, 1f)
+                }
+            }
+            w.startsWith("warming") -> SwitchUi(target, SwitchPhase.PREPARING)
+            w.startsWith("origin") || w.contains("not ready") -> SwitchUi(
+                target,
+                SwitchPhase.FAILED,
+                message = "Couldn't switch to $target - staying on the current source",
+            )
+            else -> null
+        }
+    }
+    LaunchedEffect(warming) {
+        warming?.let { android.util.Log.i("IvriirDiag", "warm-ui: $it") }
+        val w = warming
+        if (w != null && (w.startsWith("origin") || w.contains("not ready"))) {
+            kotlinx.coroutines.delay(5_000)
+            if (warming == w) warming = null
+        }
+    }
+    LaunchedEffect(switchUi.value) {
+        val ui = switchUi.value ?: return@LaunchedEffect
+        if (ui.phase == SwitchPhase.READY || ui.phase == SwitchPhase.FAILED) {
+            kotlinx.coroutines.delay(if (ui.phase == SwitchPhase.FAILED) 8_000 else 3_000)
+            if (switchUi.value === ui) switchUi.value = null
+        }
+    }
+    // The result must be seen even if the user was not touching the remote: bring the OSD up on
+    // every switch phase, and let the auto-hide guard keep it there until the notice clears.
+    LaunchedEffect(switchUi.value?.phase) {
+        val phase = switchUi.value?.phase ?: return@LaunchedEffect
+        if (phase == SwitchPhase.SWITCHING || phase == SwitchPhase.PREPARING ||
+            phase == SwitchPhase.READY || phase == SwitchPhase.FAILED
+        ) {
+            showControls = true
+        }
+    }
+    // A pin is a request, not a result. If the source settles on a rung below the requested one,
+    // correct the pill to what is really decoding and say why once. Without this the OSD read
+    // "QUALITY 2160p (4K)" over a 1080p picture (measured on the TV, Dune: Prophecy), which is
+    // exactly what makes a 2160 selection look broken. `settleChecked` makes it one-shot per
+    // attempt so a later ABR step-down cannot re-announce and a manual retry still works.
+    var settleChecked by remember(attemptKey) { mutableStateOf(false) }
+    LaunchedEffect(activeHeight, currentQuality, attemptKey) {
+        val target = currentQuality ?: return@LaunchedEffect
+        val first = activeHeight ?: return@LaunchedEffect
+        if (settleChecked || first >= target) return@LaunchedEffect
+        var last = first
+        var held = 0
+        while (held < 12) {
+            kotlinx.coroutines.delay(1_000)
+            val now = activeHeight
+            if (now == null || now >= target) return@LaunchedEffect
+            // Only count healthy playback: a paused/buffering player cannot upshift.
+            if (now == last && isPlaying) held++ else { last = now; held = 0 }
+        }
+        settleChecked = true
+        currentQuality = last
+        switchUi.value = SwitchUi(
+            heightLabel(target),
+            SwitchPhase.FAILED,
+            message = "Playing ${heightLabel(last)} - ${heightLabel(target)} is not available on this source",
+        )
+        android.util.Log.i(
+            "IvriirDiag",
+            "switch-settle target=$target settled=${heightLabel(last)} held=${held}s",
+        )
+    }
     // Throughput of the most recent segment, in Mbps. Drives applyQuality's decision to warm or
     // pin immediately: a link delivering 91-126 Mbps has nothing to gain from a warm loop.
     var lastMbps by remember(attemptKey) { mutableStateOf(0.0) }
@@ -3665,13 +3788,17 @@ private fun NativePlayer(
             val rendered = withContext(Dispatchers.IO) {
                 EngineApi.renditions(hlsUrl, referer)
             }
-            val streamMax = rendered.maxOfOrNull { it.height } ?: 0
+            val streamMax = rendered.maxOfOrNull {
+                PlaybackPolicy.standardRung(it.width, it.height) ?: it.height
+            } ?: 0
             // Logged because an empty list is otherwise invisible: it means the master carried no
             // STREAM-INF variants (a bare media playlist) and every pin decision is skipped.
             android.util.Log.i(
                 "IvriirDiag",
                 "renditions attempt$attemptKey n=${rendered.size} " +
-                    "heights=${rendered.map { it.height }} streamMax=$streamMax saved=$savedQuality pin=$pinHeight",
+                    "heights=${rendered.map { it.height }} " +
+                    "rungs=${rendered.map { PlaybackPolicy.standardRung(it.width, it.height) }} " +
+                    "streamMax=$streamMax saved=$savedQuality pin=$pinHeight",
             )
             // Report the stream's real ceiling upward: PlayerScreen decides whether vidfast is
             // worth its ~11-13 s mint (only when 4K is wanted AND this stream cannot supply it).
@@ -3688,6 +3815,17 @@ private fun NativePlayer(
                             .setMaxVideoBitrate(AUTO_MAX_BITRATE)
                             .build()
                         currentQuality = null
+                        if (switchUi.value != null) {
+                            switchUi.value = SwitchUi(
+                                heightLabel(savedQuality),
+                                SwitchPhase.FAILED,
+                                message = "This source tops out at ${heightLabel(streamMax)} - playing ${heightLabel(streamMax)}",
+                            )
+                            android.util.Log.i(
+                                "IvriirDiag",
+                                "switch-clamp target=$savedQuality streamMax=$streamMax shown=${heightLabel(streamMax)}",
+                            )
+                        }
                         // NOTE: do NOT persist - the preference is the user's, the clamp is
                         // about this stream. Persisting it downgraded every later title
                         // (measured: a 1080p preference became a permanent 480p cap).
@@ -3696,9 +3834,20 @@ private fun NativePlayer(
                         val nearest = streamMax
                         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
                             .buildUpon()
-                            .setMaxVideoSize(nearest * 16 / 9, nearest)
+                            .setMaxVideoSize(nearest * 8 / 3, nearest)
                             .build()
                         currentQuality = nearest
+                        if (switchUi.value != null && switchUi.value?.phase != SwitchPhase.FAILED) {
+                            switchUi.value = SwitchUi(
+                                heightLabel(savedQuality),
+                                SwitchPhase.FAILED,
+                                message = "This source tops out at ${heightLabel(nearest)} - playing ${heightLabel(nearest)}",
+                            )
+                            android.util.Log.i(
+                                "IvriirDiag",
+                                "switch-clamp target=$savedQuality streamMax=$streamMax nearest=$nearest",
+                            )
+                        }
                         // Same: per-playback clamp only, the saved preference stays intact.
                     }
                 }
@@ -3781,6 +3930,7 @@ private fun NativePlayer(
             warmPosMs.set(position)
             audioLang = currentAudioLanguage(exoPlayer)
             subsOn = currentSubtitlesOn(exoPlayer)
+            activeHeight = PlaybackPolicy.standardRung(exoPlayer.videoFormat?.width, exoPlayer.videoFormat?.height)
             onProgress(position, duration)
             kotlinx.coroutines.delay(500)
         }
@@ -3788,8 +3938,11 @@ private fun NativePlayer(
 
     // Auto-hide the OSD, but never while the D-pad is inside it or a menu is open.
     var interaction by remember { mutableStateOf(0) }
-    LaunchedEffect(showControls, interaction, menu, controlsActive) {
-        if (showControls && menu == null && !controlsActive) {
+    val activeNotice: SwitchUi? = switchUi.value ?: warmNotice
+    LaunchedEffect(showControls, interaction, menu, controlsActive, activeNotice?.phase) {
+        // Keep the OSD up while a switch is in flight or its result is on screen. Hiding it after
+        // 4 s made a 20 s mint look like the menu simply did nothing.
+        if (showControls && menu == null && !controlsActive && activeNotice == null) {
             kotlinx.coroutines.delay(4000)
             showControls = false
         }
@@ -3830,7 +3983,9 @@ private fun NativePlayer(
             if (group.type != C.TRACK_TYPE_VIDEO) continue
             for (i in 0 until group.length) {
                 val f = group.getTrackFormat(i)
-                if (f.height > 0) present.add(f.height)
+                // Classify by WIDTH too: a 3840x1600 4K master reports height 1600, which is not a
+                // standard rung and used to be listed (and clamped) as "1600p". Same for 1920x960.
+                PlaybackPolicy.standardRung(f.width, f.height)?.let(present::add)
             }
         }
         val auto = QualityChoice(null, "Auto (720p - smoothest on WiFi)", currentQuality == null)
@@ -3851,7 +4006,7 @@ private fun NativePlayer(
             qualityChoices = qualityChoices + QualityChoice(
                 1080,
                 LABEL_SWITCH_1080,
-                false,
+                currentQuality == 1080,
                 vidfast = true,
             )
         }
@@ -3866,12 +4021,14 @@ private fun NativePlayer(
             qualityChoices = qualityChoices + QualityChoice(
                 2160,
                 LABEL_SWITCH_2160,
-                false,
+                currentQuality == 2160,
                 vidfast = true,
             )
         }
         subtitleChoices = emptyList()
-        menuIndex = 0
+        // Open on the current rung, not Auto: the user needs to see where they are and walk from
+        // there to the switch rows.
+        menuIndex = qualityChoices.indexOfFirst { it.selected }.coerceAtLeast(0)
         menu = PlayerMenu.Quality
         bump()
         // Replace the provisional list with the parsed one as soon as the master arrives.
@@ -3881,28 +4038,30 @@ private fun NativePlayer(
             }
             if (parsed.isNotEmpty()) {
                 val entries = parsed.map { r ->
+                    val rung = PlaybackPolicy.standardRung(r.width, r.height) ?: r.height
                     val tag = when {
                         r.codecs.contains("hvc1", true) || r.codecs.contains("hev1", true) -> " HEVC"
                         r.codecs.contains("av01", true) -> " AV1"
                         // A 2160p AVC rendition is the marginal path on this SoC: it decodes (measured
                         // 180 s, 0 rebuffers, 0 dropped frames) but it is the heaviest ladder entry
-                        // and there is no HEVC 4K in this pipeline, so say so rather than imply 4K
-                        // is free. Auto stays at 720p regardless.
-                        r.height >= 2160 -> " - experimental"
+                        // and there is no HEVC 4K in this pipeline, so name the codec ("AVC") rather
+                        // than imply 4K is free. Keeps the row on one line; the footer carries the
+                        // re-buffer warning.
+                        rung >= 2160 -> " AVC"
                         else -> ""
                     }
-                    QualityChoice(r.height, "${heightLabel(r.height)}$tag (${r.bitrateKbps} kbps)",
-                        currentQuality == r.height)
+                    QualityChoice(rung, "${heightLabel(rung)}$tag (${r.bitrateKbps} kbps)",
+                        currentQuality == rung)
                 }.toMutableList()
                 // Re-append the switch rows. They are source switches, not variants, so they stay
                 // available even when this stream tops out lower - and they must be re-added here
                 // because this block REPLACES the provisional list built above.
                 if (!alreadyVidfast && currentQuality != 2160) {
                     if (entries.none { (it.height ?: 0) >= 1080 }) {
-                        entries += QualityChoice(1080, LABEL_SWITCH_1080, false, vidfast = true)
+                        entries += QualityChoice(1080, LABEL_SWITCH_1080, currentQuality == 1080, vidfast = true)
                     }
                     if (entries.none { (it.height ?: 0) >= 2160 }) {
-                        entries += QualityChoice(2160, LABEL_SWITCH_2160, false, vidfast = true)
+                        entries += QualityChoice(2160, LABEL_SWITCH_2160, currentQuality == 2160, vidfast = true)
                     }
                 }
                 qualityChoices = listOf(auto) + entries
@@ -4088,7 +4247,7 @@ private fun NativePlayer(
             //
             // A small minimum keeps the intent (do not let the ABR drop to 480p mid-playback)
             // without demanding a size the stream cannot actually produce.
-            params.setMaxVideoSize(height * 16 / 9, height)
+            params.setMaxVideoSize(height * 8 / 3, height)
                 .setMinVideoSize(0, 0)
                 .setMaxVideoBitrate(Int.MAX_VALUE)
         }
@@ -4145,6 +4304,7 @@ private fun NativePlayer(
                                         // A switch entry is not a rendition of this stream: it asks
                                         // the parent to change the title's SOURCE and pin a height.
                                         if (choice.vidfast) {
+                                            closeMenus()
                                             onRequestVidfast(choice.height ?: 1080)
                                         } else {
                                             applyQuality(choice.height)
@@ -4335,6 +4495,51 @@ private fun NativePlayer(
                     .padding(start = 28.dp, end = 28.dp, top = 18.dp, bottom = 22.dp),
                 verticalArrangement = Arrangement.spacedBy(9.dp),
             ) {
+                // Quality-switch feedback: the only place a switch or failure is shown. Technical
+                // detail (host, exception, origin Mbps) stays in `IvriirDiag`.
+                val banner = switchUi.value ?: warmNotice
+                banner?.let { ui ->
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .background(Color(0xB30A0E0C))
+                            .border(1.dp, if (ui.phase == SwitchPhase.FAILED) SG.amber else Color(0x47FFFFFF))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier.size(7.dp).background(
+                                if (ui.phase == SwitchPhase.FAILED) SG.amber else SG.signal,
+                                CircleShape,
+                            ),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        SgLabel(
+                            when (ui.phase) {
+                                SwitchPhase.SWITCHING -> "SWITCHING TO ${ui.target.uppercase()}"
+                                SwitchPhase.PREPARING -> "PREPARING ${ui.target.uppercase()}"
+                                SwitchPhase.READY -> "${ui.target.uppercase()} SOURCE ACTIVE"
+                                SwitchPhase.FAILED -> (ui.message ?: "Couldn't switch to ${ui.target}").uppercase()
+                            },
+                            color = if (ui.phase == SwitchPhase.FAILED) SG.amber else SG.signal,
+                            size = ST.meta,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        when {
+                            ui.phase == SwitchPhase.PREPARING && ui.progress != null -> {
+                                Box(Modifier.width(140.dp).height(4.dp).background(Color(0x47FFFFFF))) {
+                                    Box(
+                                        Modifier.fillMaxWidth(ui.progress.coerceIn(0f, 1f))
+                                            .height(4.dp).background(SG.signal),
+                                    )
+                                }
+                            }
+                            ui.phase == SwitchPhase.SWITCHING ->
+                                SgLabel("RESOLVING SOURCE", color = Color(0xFF93A89B), size = ST.micro)
+                            else -> Unit
+                        }
+                    }
+                }
+
                 // Menu rail (quality / subtitles / audio) above the transport row.
                 menu?.let { open ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -4438,14 +4643,14 @@ private fun NativePlayer(
                         if (exoPlayer.playWhenReady) "\u2016  PAUSE" else "\u25b6  PLAY",
                         focused = controlsActive && controlIndex == 0,
                     ) { togglePlayPause() }
-                    OnVideoPill("\u25c0  10S", focused = controlsActive && controlIndex == 1) { seekBy(-10_000) }
-                    OnVideoPill("10S  \u25b6", focused = controlsActive && controlIndex == 2) { seekBy(10_000) }
+                    OnVideoPill("BACK 10s", focused = controlsActive && controlIndex == 1) { seekBy(-10_000) }
+                    OnVideoPill("FWD 10s", focused = controlsActive && controlIndex == 2) { seekBy(10_000) }
                     OnVideoPill(
                         "SUBTITLES" + if (subsOn) "  ON" else "",
                         focused = controlsActive && controlIndex == 3,
                     ) { openSubtitleMenu() }
                     OnVideoPill(
-                        "AUDIO  ${audioLang.uppercase()}",
+                        "AUDIO" + if (audioLang.isBlank() || audioLang == "?") "" else "  ${audioLang.uppercase()}",
                         focused = controlsActive && controlIndex == 4,
                     ) { openAudioMenu() }
                     OnVideoPill(
@@ -4461,10 +4666,9 @@ private fun NativePlayer(
                         Spacer(Modifier.width(7.dp))
                         SgLabel(
                             buildString {
-                                warming?.let { append("$it  \u00b7  ") }
                                 append(if (isPlaying) "PLAYING" else if (exoPlayer.playWhenReady) "LOADING" else "PAUSED")
                                 append("  \u00b7  ")
-                                append(currentQuality?.let(::heightLabel) ?: "AUTO")
+                                append(activeHeight?.let(::heightLabel) ?: currentQuality?.let(::heightLabel) ?: "AUTO")
                                 append("  \u00b7  ")
                                 append(diagBackend)
                                 append("  \u00b7  BUF ")
