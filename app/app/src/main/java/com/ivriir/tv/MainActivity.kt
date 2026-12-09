@@ -355,6 +355,8 @@ private data class PlayRequest(
     val contractKbps: Int = 0,
     /** The engine's stored ladder; the menu/clamp read it instead of fetching a master. */
     val ladderVariants: List<EngineApi.Variant> = emptyList(),
+    /** Highest rung the DEVICE can decode; the ceiling lets ABR climb to it naturally. */
+    val climbRung: Int = 0,
     /** Resume point; 0 = start from the beginning. */
     val startPositionMs: Long = 0L,
     /** QA only: auto-trigger a menu swap this many ms into playback. 0 = normal. */
@@ -472,6 +474,7 @@ private fun App(
                     }
                     val best = pb.options.firstOrNull { it.playable } ?: pb.options.firstOrNull()
                     val contract = contractFor(pb)
+                    val climb = climbRungFor(pb)
                     if (best != null) {
                         screen = Screen.Player(
                             PlayRequest(
@@ -494,6 +497,7 @@ private fun App(
                                 contractRung = contract.first,
                                 contractKbps = contract.second,
                             ladderVariants = pb.variants,
+                            climbRung = climb,
                                 qaSwapAfterMs = qaSwapAfterMs,
                             ),
                         )
@@ -1267,13 +1271,13 @@ private fun DetailScreen(
                 // map and segment 0, all through SwapCache, so PLAY is a local HIT and the
                 // player's own master read is cached too.
                 val master = pb.hlsUrl
-                val prefetchKey = LadderPrefetch.key(
-                    item.tmdbId, item.type, seasonNumber, episodeNumber,
-                )
+                val prefetchKey = master?.let { m ->
+                    LadderPrefetch.key(item.tmdbId, item.type, seasonNumber, episodeNumber, m)
+                } ?: ""
                 // Once per title/episode: the effect re-runs when tvInfo arrives, and a
                 // second 6 MB prefetch adds nothing (measured: two runs 66 ms apart).
                 if (master != null && contract.first > 0 && LadderPrefetch.get(
-                        item.tmdbId, item.type, seasonNumber, episodeNumber,
+                        item.tmdbId, item.type, seasonNumber, episodeNumber, master,
                     ) == null
                 ) {
                     LadderPrefetch.prefetch(
@@ -1393,6 +1397,7 @@ private fun DetailScreen(
                     // PLAY cannot race the Detail badge effect (measured: an auto-start path used
                     // to pass 0 because the effect had not finished).
                     val contract = contractFor(pb)
+                    val climb = climbRungFor(pb)
                     val referer = direct?.referer ?: pb.hlsReferer
                     val mime = if (direct != null) "application/x-mpegURL" else pb.hlsMimeType
                     // Prefer the cached source that can deliver the best rendition.
@@ -1444,6 +1449,7 @@ private fun DetailScreen(
                             contractRung = contract.first,
                             contractKbps = contract.second,
                             ladderVariants = pb.variants,
+                            climbRung = climb,
                             next = nextEpisode,
                         ),
                     )
@@ -2192,7 +2198,18 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     }
     // A cache key is just the segment URL, so a different title must not reuse the previous title's
     // objects. Clearing here keeps the 128 MiB bound per-title rather than across a whole session.
-    LaunchedEffect(request.tmdbId) { SwapCache.clear() }
+    // Clear stale spans on a title change - but NOT when Detail just prefetched this exact
+    // episode: the unconditional clear ran on player entry and wiped the master + segment 0
+    // the prefetch had written (measured: masterCachedBytes=0, playlists=0 right after a
+    // successful 6.26 MB prefetch). Keys are full URLs, so cross-title aliasing is not a
+    // reason to clear here.
+    LaunchedEffect(request.tmdbId, request.season, request.episode) {
+        val prefetched = LadderPrefetch.get(
+            request.tmdbId, request.type, request.season, request.episode,
+            request.hlsUrl ?: "",
+        )
+        if (prefetched == null) SwapCache.clear()
+    }
 
     // Continue Watching: the player owns the truth about position/duration. Write at most every
     // few seconds (not on every 500 ms poll) and once more on the way out.
@@ -2677,6 +2694,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 contractRung = request.contractRung,
                 contractKbps = request.contractKbps,
                 ladderVariants = request.ladderVariants,
+                climbRung = request.climbRung,
                 adoptedPlayer = adoptedPlayer,
                 standbyPlayer = standbyPlayerState,
                 standbyVisible = standbyVisible,
@@ -3359,6 +3377,21 @@ private fun contractFor(pb: EngineApi.Playback): Pair<Int, Int> {
     return rung to (pb.variants.firstOrNull { it.rung == rung }?.kbps ?: 0)
 }
 
+/** Highest rung this device can decode, so the ceiling can open above the contract and let
+ * ABR climb naturally. A mid-play repin forces a buffer reset: HlsSampleStreamWrapper
+ * compares the selection and sets forceReset=true (measured blip at the old 4 s release). */
+private fun climbRungFor(pb: EngineApi.Playback): Int {
+    val top = pb.variants.maxOfOrNull { it.rung } ?: 0
+    if (top <= 0) return 0
+    val codecs = pb.variants.firstOrNull { it.rung == top }?.codecs ?: ""
+    val avc = codecs.startsWith("avc", ignoreCase = true)
+    return when {
+        top < 2160 -> top
+        avc -> if (DeviceCapabilities.supportsUhd24("video/avc")) top else 1080
+        else -> if (DeviceCapabilities.supportsUhd24("video/hevc")) top else 1080
+    }
+}
+
 private fun heightLabel(h: Int): String = when (h) {
     2160 -> "2160p (4K)"
     1440 -> "1440p"
@@ -3415,6 +3448,8 @@ private fun NativePlayer(
     contractKbps: Int = 0,
     /** The engine's stored ladder; the menu and clamp read it instead of fetching a master. */
     ladderVariants: List<EngineApi.Variant> = emptyList(),
+    /** Highest rung the device can decode; the ceiling opens here so ABR can climb to it. */
+    climbRung: Int = 0,
     /** Shared with PlayerScreen so the quality menu / 4K switch can cancel a hung warm. */
     warmJob: MutableState<Job?> = remember { mutableStateOf(null) },
     /** Human-facing quality-switch state shared with PlayerScreen. */
@@ -3459,8 +3494,13 @@ private fun NativePlayer(
     // Opening at the contract is the whole point of P2 - discovering it after PLAY is what made
     // every 1080p title start at 720 and climb late (or never).
     val openRung: Int? = savedQuality ?: contractRung.takeIf { it > 0 }
+    // The ceiling is the highest rung the DEVICE can decode, not the contract rung: ABR then
+    // climbs 1080 -> 2160 on a segment boundary with no queue reset. A mid-play repin to
+    // promote would flush the buffer instead (HlsSampleStreamWrapper sets forceReset=true
+    // whenever the selected track list changes - measured as the old 4 s state=2 buf=0 blip).
+    val maxRung: Int? = maxOf(openRung ?: 0, climbRung).takeIf { it > 0 }
     // 2160p-class playback needs different buffer/decoder treatment than 720p.
-    val wantsUhd = (openRung ?: 0) >= 1440
+    val wantsUhd = (maxRung ?: 0) >= 1440
     val exoPlayer = remember(attemptKey) {
         // A standby commit already has a prepared, playing player - adopt it instead of building a
         // fresh one (which would drop the decoded frame the whole handoff exists to preserve).
@@ -3570,10 +3610,10 @@ private fun NativePlayer(
                 // rejects 1920x1088/2592x1080 encodes of the same class. Auto keeps the old
                 // 1280x720 default only when there is no contract to open at.
                 .setMaxVideoSize(
-                    openRung?.let { PlaybackPolicy.ceilingFor(it).first } ?: 1920,
-                    openRung?.let { PlaybackPolicy.ceilingFor(it).second } ?: 720,
+                    maxRung?.let { PlaybackPolicy.ceilingFor(it).first } ?: 1920,
+                    maxRung?.let { PlaybackPolicy.ceilingFor(it).second } ?: 720,
                 )
-                .setMaxVideoBitrate(openRung?.let { Int.MAX_VALUE } ?: AUTO_MAX_BITRATE)
+                .setMaxVideoBitrate(maxRung?.let { Int.MAX_VALUE } ?: AUTO_MAX_BITRATE)
                 // An explicit pin also sets a MIN floor. Without it ABR downshifted a pinned 1080p
                 // to 720p the instant the player re-buffered after a swap (measured on the TV: the
                 // standby rendered 1080, then a buffering blip left it on 720 for good).
@@ -3604,20 +3644,22 @@ private fun NativePlayer(
                 .build()
         }
     }
-    // Release the contract pin after the opening seconds so a weakening link can downshift
-    // instead of rebuffering. Deterministic, and independent of any bandwidth meter.
+    // The contract pin is NOT released on a timer any more: every selection change forces an
+    // HLS queue reset, which wiped the buffer at 4 s (state=2 buf=0). It is released only
+    // reactively, after ~1.5 s of real buffering, which is the case it was meant to protect.
+    var contractPinActive by remember(attemptKey) {
+        mutableStateOf(savedQuality == null && contractRung > 0)
+    }
+    var pinStallTicks by remember(attemptKey) { mutableStateOf(0) }
+    // Startup buffering is normal; the pin should only be dropped once playback has actually
+    // started and THEN starves (measured: a 1.5 s startup buffer released the pin at t=0.7 s).
+    var hasPlayed by remember(attemptKey) { mutableStateOf(false) }
     LaunchedEffect(attemptKey) {
         android.util.Log.i(
             "IvriirDiag",
-            "contract rung=$contractRung kbps=$contractKbps open=${openRung ?: 0} pin=${savedQuality ?: 0}",
+            "contract rung=$contractRung kbps=$contractKbps open=${openRung ?: 0} " +
+                "climb=$climbRung max=${maxRung ?: 0} pin=${savedQuality ?: 0}",
         )
-        if (savedQuality == null && contractRung > 0) {
-            kotlinx.coroutines.delay(4_000)
-            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
-                .setMinVideoSize(0, 0)
-                .build()
-            android.util.Log.i("IvriirDiag", "contract rung=$contractRung released=true")
-        }
     }
     var isPlaying by remember { mutableStateOf(true) }
     // Playback state, tracked separately from isPlaying.
@@ -3896,6 +3938,14 @@ private fun NativePlayer(
             // Adopted standby players already have their media source prepared and playing.
             exoPlayer.setMediaSource(sourceFactory.createMediaSource(buildMediaItem(hlsUrl, subtitles, mimeType)))
             exoPlayer.prepare()
+            // Direct proof that the master read is a local HIT (the prefetch wrote the same key).
+            android.util.Log.i(
+                "IvriirDiag",
+                "masterCachedBytes=${SwapCache.cachedBytes(hlsUrl)} " +
+                    "playlists=${SwapCache.playlistKeys().size} " +
+                    "first=${SwapCache.playlistKeys().firstOrNull()?.takeLast(38)} " +
+                    "tail=${hlsUrl.takeLast(38)}",
+            )
         }
 
         // A saved 1080p/4K preference starts on that rendition, which on a cold CDN is exactly
@@ -4086,6 +4136,27 @@ private fun NativePlayer(
             // Re-arm once playback has actually started, so a later stall is recovered too.
             if (exoPlayer.playWhenReady && exoPlayer.isPlaying) autoResumed = false
             buffered = exoPlayer.bufferedPosition.coerceAtLeast(0)
+            // Reactive contract release: only a REAL buffering episode while pinned drops the
+            // floor. Happy-path playback keeps a one-track selection, so no queue reset.
+            if (!hasPlayed && playerState == Player.STATE_READY && position > 0) hasPlayed = true
+            if (contractPinActive) {
+                pinStallTicks = if (hasPlayed && exoPlayer.playbackState == Player.STATE_BUFFERING) {
+                    pinStallTicks + 1
+                } else {
+                    0
+                }
+                if (pinStallTicks >= 3) {
+                    exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                        .buildUpon()
+                        .setMinVideoSize(0, 0)
+                        .build()
+                    contractPinActive = false
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "contract pin released reactive buf=${exoPlayer.bufferedPosition - position}ms",
+                    )
+                }
+            }
             warmPosMs.set(position)
             audioLang = currentAudioLanguage(exoPlayer)
             subsOn = currentSubtitlesOn(exoPlayer)

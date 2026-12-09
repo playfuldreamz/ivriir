@@ -65,6 +65,25 @@ object SwapCache {
     }
 
     /**
+     * True when [url] is fully cached: the direct proof that the player's master read is a
+     * local HIT rather than a re-fetch (logged once per player in `IvriirDiag`).
+     */
+    /** Diagnostic: every cached playlist key, so a key mismatch is visible instead of guessed. */
+    @Synchronized
+    fun playlistKeys(): List<String> = runCatching {
+        cache?.keys?.filter { it.contains(".m3u8") } ?: emptyList()
+    }.getOrDefault(emptyList())
+
+    @Synchronized
+    fun cachedBytes(url: String): Long {
+        val c = cache ?: return 0L
+        // Partial is enough to prove the prefetch wrote the key the player asks for:
+        // `isCached` with an unset length can read false on a span whose length the cache
+        // has not finalised, which is exactly the ambiguous case this probe exists to settle.
+        return runCatching { c.getCachedBytes(url, 0L, Long.MAX_VALUE) }.getOrDefault(0L)
+    }
+
+    /**
      * Drop every cached object. Called on a title change so a 4K from one title never aliases a
      * 1080p of the next. Keys are full segment URLs, which already encode backend+rendition.
      */

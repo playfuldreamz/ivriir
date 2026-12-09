@@ -44,12 +44,23 @@ object LadderPrefetch {
     )
 
     private val results = ConcurrentHashMap<String, Result>()
+    // Detail's effect can run twice while the first fetch is in flight (tvInfo arrives); a
+    // results-map check alone cannot stop that race (measured: two 6 MB prefetches 50 ms
+    // apart), so claims are made before any IO.
+    private val inFlight = ConcurrentHashMap.newKeySet<String>()
 
-    fun key(tmdbId: Int, type: String, season: Int, episode: Int) =
-        "$tmdbId|$type|$season|$episode"
+    /** The master URL is part of the key: a re-mint gets a new URL, and two episodes of the
+     * same show must never dedupe into one prefetch. */
+    fun key(tmdbId: Int, type: String, season: Int, episode: Int, masterUrl: String) =
+        "$tmdbId|$type|$season|$episode|${masterUrl.hashCode()}"
 
-    fun get(tmdbId: Int, type: String, season: Int, episode: Int): Result? =
-        results[key(tmdbId, type, season, episode)]
+    fun get(
+        tmdbId: Int,
+        type: String,
+        season: Int,
+        episode: Int,
+        masterUrl: String,
+    ): Result? = results[key(tmdbId, type, season, episode, masterUrl)]
 
     /**
      * Fetch master + chosen rung + init + segment 0 through the cache. Blocking: call on IO.
@@ -66,6 +77,7 @@ object LadderPrefetch {
     ): Result? {
         if (rung <= 0 || masterUrl.isEmpty()) return null
         val cache = SwapCache.get() ?: return null
+        if (!inFlight.add(cacheKey)) return null
         val started = System.currentTimeMillis()
         var cachedBytes = 0L
         val upstream = OkHttpDataSource.Factory(HttpEngine.client).apply {
@@ -131,6 +143,8 @@ object LadderPrefetch {
         } catch (e: Exception) {
             Log.w(TAG, "prefetch rung=$rung failed: ${e.javaClass.simpleName}: ${e.message}")
             null
+        } finally {
+            inFlight.remove(cacheKey)
         }
     }
 

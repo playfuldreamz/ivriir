@@ -279,8 +279,13 @@ contract(title, device) = highest rung R such that
   fresh `DefaultBandwidthMeter` per playback (or rely on the override, which is deterministic).
   Cache reads do not pollute the estimate: `CacheDataSource` reports `isNetwork = false` and
   `DefaultBandwidthMeter` ignores those (`isTransferAtFullNetworkSpeed`).
-- **Promote after first frame + 20 s buffer** if measured throughput clears the next rung:
-  repin (`min = pinFloor(target)`, `max = target`). Same source, same `MediaItem` = no blackout.
+- **Promote by CEILING, not by repin.** Open with `max = ceilingFor(climbRung)` (the highest
+  rung the device can decode) and `min = pinFloor(contract)`. `AdaptiveTrackSelection` then
+  climbs 1080 -> 2160 on a segment boundary once 10 s are buffered and bandwidth clears it.
+  A repin at t=20 s would **flush the buffer**: `HlsSampleStreamWrapper.selectTracks()` sets
+  `forceReset = true` whenever the selected track list changes (1.5.1 line 431/456), which
+  clears `mediaChunks` and re-seeks - measured as the `state=2 buf=0` blip at the old 4 s
+  release. Reserve `setTrackSelectionParameters` for explicit manual rail switches.
 - **Switch a rung without a source swap**: repin the master (above). `setMediaItem` is reserved for
   a true cross-source swap, or for a backend that only exposes per-rung masters (check at P1 — two
   of the current backends do not, one might).
@@ -430,3 +435,16 @@ budget is skipped on real data (first run: `ladders: SKIPPED (0s of the 420s bud
 and **an already-covered title is never re-resolved**, so its ladder can only come from the
 cached URL. Hence `GET /v1/ladders/pending` + a backfill that parses cached masters at ~1 s
 each. The backfill is now the primary fill path; stream-enrichment covers new resolutions.
+
+### Rev 5 - 2026-12-08, the 4 s blip explained and removed
+
+The `state=2 buf=0` blip at the old 4 s contract release was a **track-selection change**, not
+a CDN problem: `HlsSampleStreamWrapper.selectTracks()` compares the primary selection and sets
+`primarySampleQueueDirty -> forceReset = true` (1.5.1 lines 431-457), which clears
+`mediaChunks` and re-seeks at the current position. Fixes: the pin is no longer released on a
+timer - it is dropped reactively only after ~1.5 s of buffering **after playback has started**;
+and P3's climb is a ceiling (`max = climbRung`) rather than a mid-play repin. Also found and
+fixed: `LaunchedEffect(request.tmdbId) { SwapCache.clear() }` ran on player entry and wiped
+the prefetch Detail had just written - it now clears only when there is no prefetched ladder
+for this episode. Measured after the fix: `prefetch` count 1, `masterCachedBytes=200`,
+`playlists=1` with the key equal to the player's URL, and **0 rebuffers after first frame**.
