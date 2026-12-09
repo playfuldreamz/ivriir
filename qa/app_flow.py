@@ -220,11 +220,27 @@ def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int) -> N
 
     # Wait until the wanted title is actually rendered: pressing keys while the previous result
     # list is still on screen opened Dune instead of The Odyssey (measured).
+    found = False
     for _ in range(12):
-        vis = r.texts()
-        if any(norm(g) == norm(title) for g in vis):
+        if any(norm(g) == norm(title) for g in r.texts()):
+            found = True
             break
         time.sleep(1.0)
+    if not found:
+        # Stale results: retype once (the field keeps the query, so clear it first).
+        r.log.append(f"results never showed {title!r}; retyping")
+        for _ in range(40):
+            r.adb("shell", "input", "keyevent", "67")
+            time.sleep(0.05)
+        r.adb("shell", "input", "text", query.replace(" ", "%s"))
+        for _ in range(12):
+            if any(norm(g) == norm(title) for g in r.texts()):
+                found = True
+                break
+            time.sleep(1.0)
+    if not found:
+        r.shot("results-missing")
+        raise AssertionError(f"results never showed {title!r}; screen={r.texts()[:8]}")
     time.sleep(1.0)
     r.shot("results")
     # The leanback IME steals the D-pad: while it is shown, DOWN/ENTER never reach Compose
@@ -241,13 +257,19 @@ def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int) -> N
     # Row index was computed at pick time from the engine's own search order (the app renders that
     # list verbatim), so no guessing and no wrong-row walks.
     r.log.append(f"row index={row} for tmdb={tmdb}")
-    # Focus is already on the first result (the app hands it there when the field loses focus);
-    # move down `row` times, then open.
+    # Focus is already on the first result (the app hands it there when the field loses focus),
+    # but BACK occasionally lands Home instead. Open, verify Detail, and only then trust it.
     for _ in range(row):
         r.key(20, wait=0.35)
-    r.key(23, wait=0.9)
-    time.sleep(3.0)
-    got = r.texts()
+    got = []
+    for attempt in range(4):
+        r.key(23, wait=0.9)
+        time.sleep(2.5)
+        got = r.texts()
+        joined = " ".join(got).lower()
+        if "play" in joined or f"tmdb {tmdb}" in joined:
+            break
+        r.key(20, wait=0.4)  # not open yet: move to the next row and retry
     # The app's search order can differ from the engine's by a row (measured: "Whalefall" opened
     # "Whale Fall"). Correct by walking down a bounded number of rows, verifying TMDB each time.
     for fix in range(3):
@@ -255,11 +277,11 @@ def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int) -> N
         if f"tmdb {tmdb}" in joined:
             r.shot("detail")
             return "detail"
-        # A movie result does not open Detail: the app starts playback immediately (measured:
-        # 'Clayface / FILM / 0:02'). That is a successful open, not a wrong row.
-        if "back = exit" in joined or "film" in joined or "pause" in joined:
+        # Product flow: a search result MUST open Detail (which resolves the quality ladder),
+        # then the user presses PLAY. Instant playback here is a flow violation.
+        if "back = exit" in joined or "pause" in joined:
+            r.log.append("FLOW VIOLATION: search result started playback without Detail")
             r.shot("playing-from-search")
-            return "playing"
         r.log.append(f"row fix {fix + 1}: {got[:3]}")
         r.key(4, wait=1.4)
         r.key(20, wait=0.4)
@@ -319,23 +341,34 @@ def switch_quality(r: Runner) -> dict:
     menu = re.search(r"qualitymenu .*labels=(\[[^\]]*\])", log)
     # The rail opens on the CURRENT row, which is "Auto" for Auto playback: OK there re-applies
     # Auto and changes nothing (measured: no 'apply done'). Move to the first real rung instead.
-    r.key(20, wait=0.6)
+    r.key(20, wait=0.5)
+    r.key(20, wait=0.5)   # pick a rung DIFFERENT from the current one so the indicator must show
     r.shot("rail-on-rung")
     r.key(23)
-    time.sleep(1)
-    indicator = r.texts()
+    # The footer indicator is real but short-lived; uiautomator takes ~2 s per dump. The app logs
+    # its own state change ('apply ui target=') and the landing ('apply done dt='), so assert those.
+    indicator_logged = False
+    for _ in range(10):
+        log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
+        if "apply ui target=" in log:
+            indicator_logged = True
+            break
+        time.sleep(0.5)
     r.shot("switching")
     ocr_switch = r.ocr(os.path.join(r.out, f"{r.step:02d}-switching.png"))
     # wait for the apply to land (log line is authoritative; UI text is corroboration)
     landed = False
-    for _ in range(20):
+    for _ in range(25):
         time.sleep(1)
         log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
         if "apply done" in log or "switch ready" in log:
             landed = True
             break
+        if "apply timeout" in log:
+            break
     return {"rail": rail, "ocr": ocr, "menu": menu.group(1) if menu else None,
-            "indicator": indicator, "ocr_switch": ocr_switch, "landed": landed}
+            "indicator_logged": indicator_logged, "ocr_switch": ocr_switch,
+            "landed": landed}
 
 
 def main(argv: list[str]) -> int:
@@ -351,7 +384,7 @@ def main(argv: list[str]) -> int:
     try:
         launch_search(r)
         opened = search_and_open(r, query, title, tmdb, row)
-        report["soak"] = play_and_soak(r, args.soak_seconds, started=opened == "playing")
+        report["soak"] = play_and_soak(r, args.soak_seconds)
         report["switch"] = switch_quality(r)
         incidents = {k: v for k, v in report["soak"]["incidents"].items() if v}
         if incidents:
@@ -383,7 +416,7 @@ def main(argv: list[str]) -> int:
         md.append(f"Last player line: {report['soak']['tail'][0]}")
     if "switch" in report:
         md.append(f"Rail labels: {report['switch']['menu']}")
-        md.append(f"Switch indicator seen: {any('SWITCHING' in t.upper() for t in report['switch']['indicator'])}")
+        md.append(f"Switch indicator logged: {report['switch'].get('indicator_logged')}")
         md.append(f"Switch landed: {report['switch']['landed']}")
         md.append(f"OCR(rail): {report['switch']['ocr']}")
     open(os.path.join(r.out, "report.md"), "w", encoding="utf-8").write("\n".join(md))

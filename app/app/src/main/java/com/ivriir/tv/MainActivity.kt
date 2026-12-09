@@ -1956,6 +1956,11 @@ private fun SearchScreen(
                 val opts = withContext(Dispatchers.IO) {
                     EngineApi.playback(item.tmdbId, item.type)
                 }
+                // Resolve the measured contract HERE too: a search result plays instantly,
+                // bypassing Detail, and without this it fell back to the 720p Auto ceiling
+                // (measured: The Odyssey decoded 1280x720 while its ladder had 2160).
+                val contract = contractFor(opts)
+                val climb = climbRungFor(opts)
                 val best = opts.options.firstOrNull { it.playable } ?: opts.options.firstOrNull()
                 if (best != null) {
                     var nativeUrl = opts.hlsUrl ?: best.hlsUrl
@@ -2000,6 +2005,10 @@ private fun SearchScreen(
                             candidates = candidates,
                             subtitles = opts.subtitles,
                             provider = if (direct != null) "vixsrc (device)" else best.provider,
+                            contractRung = contract.first,
+                            contractKbps = contract.second,
+                            ladderVariants = opts.variants,
+                            climbRung = climb,
                         ),
                     )
                 } else {
@@ -2197,9 +2206,10 @@ private fun SearchScreen(
                                             item = item,
                                             focusRequester = if (chunkIndex == 0 && i == 0) firstResultFocus else null,
                                         ) {
-                                            // A series needs a season/episode choice first; a
-                                            // movie still plays instantly.
-                                            if (item.type == "tv") onOpenDetail(item.asRowItem()) else play(item)
+                                            // Product flow: a result ALWAYS opens Detail, which
+                                            // lazily resolves the measured quality ladder; the user
+                                            // presses PLAY there. Only Home's resume row skips Detail.
+                                            onOpenDetail(item.asRowItem())
                                         }
                                     }
                                     if (i == 0) Spacer(Modifier.width(16.dp))
@@ -4749,6 +4759,10 @@ private fun NativePlayer(
             applyStartMs = System.currentTimeMillis()
             showControls = true
             interaction++
+            android.util.Log.i(
+                "IvriirDiag",
+                "apply ui target=$height from=${activeHeight ?: 0}",
+            )
         }
         exoPlayer.trackSelectionParameters = params.build()
         currentQuality = height
