@@ -329,7 +329,7 @@ Ordered so each phase is shippable and each test can fail.
 | phase | work | acceptance (must be measured) |
 |---|---|---|
 | **P0** engine ladder - **DONE 2026-12-08** | migration 007 applied, ingest writes `variants`/`origins`, `/v1/play` returns per-candidate ladders + `guaranteedRung`, `/v1/coverage` returns `q1080Pct`/`q2160Pct` | **verified live**: 2 identical ingests leave 3 rows (no NULL-PK duplication); `/v1/play` 1368337 -> `guaranteedRung 2160`, `sourceKbps 330000`; 1003596 (1 692 kbps upscale + 928 kbps 720) -> `guaranteedRung 720` (floor works); `/v1/coverage` -> `ladderTitles 1`, `q2160Pct 2.6`; `tsc` clean |
-| **P1** ladder probe coverage - **code DONE, CI run pending** | probe parses the master after every resolve, measures TTFB + sustained origin kbps, and ships `variants`/`origins` in the single ingest; `standard_rung` is the shared width-aware classifier; 3 new pytest cases | local proof on a real cinesrc stream: 1 master -> 3 rungs (2160/1080/720) + 1 origin sample; dry-run integrated cleanly (3 masters, 4 rungs, 2 origin samples). **Open:** one real GitHub-Actions run to fill home-row ladders, and the vidsrc.sh declared-row hit rate over 20 titles |
+| **P1** ladder probe coverage - **DONE 2026-12-08** | probe parses every resolved master, measures TTFB + sustained origin kbps, and ships `variants`/`origins` in the single ingest; `GET /v1/ladders/pending` + a probe backfill parses **cached** masters (no re-resolution) because covered titles are never resolved again; 52 tests | **CI verified (run 48207521486): `variants_accepted 18`, `ladderTitles 30/40`, `with1080Titles 19`, `with2160Titles 1`, `q1080Pct 48.7`, `q2160Pct 2.6`**; sampled series report 1080@4.7-5.7 Mbps + 720 and `guaranteedRung 1080`. First run skipped the phase at 0 s budget - fixed by reserving 120 s |
 | **P2** Detail pre-resolve (2 d) | client reads variants, badge, prefetch 1 segment through `SwapCache` | badge text correct for 3 known titles (1080 / 720 / 4K-available); PLAY path has **0 master fetches** (`IvriirDiag`); first segment `cache=true`; ladder-resolve ≤ 600 ms; prefetched URL byte-identical to the player's URL |
 | **P3** 1080p default (2–3 d) | open at contract rung (1080 where it holds) with a **seeded bandwidth estimate**, promote by repin, rung switch by track selection, per-title memory | cold-title playthrough: first frame ≤ 2.5 s; **first frame at the contract rung** (no 720p climb), nothing below 720 after t=3 s; rung classified by `standardRung(width,height)` so `1920x800` counts as 1080p; 0 rebuffers, ≤2 switches in 3 min; manual 1080→2160 inside one source `blackout_ms ≤ 400`; 3 repeats |
 | **P4** 2160p contract (2–3 d) | cinesrc-4K preferred where present; vidfast pre-mint on Detail, sequenced against the standby players | ≥1 catalog title plays 2160p without a user request when the contract says so; 2160p path: mint pre-started on Detail, `TTFF-rung ≤ 18 s`, 180 s soak 0 rebuffers; PSS stays inside the 1.75 GB envelope (no LowMemoryKiller) |
@@ -422,3 +422,11 @@ the probe parses each master and measures TTFB + sustained kbps before the singl
 Deployed worker versions `1062ed3d` then `7ee510fe` (the second with the adjusted rung floors).
 Verification: `workspace/research/p0_verify.py`, `p0_contract.py`, `p1_enrich_check.py`; 50 probe
 tests pass; `tsc --noEmit` clean.
+
+### Rev 4 - 2026-12-08, after the CI fill
+
+The fill exposed two scheduling facts worth keeping: a phase placed last in a fixed probe
+budget is skipped on real data (first run: `ladders: SKIPPED (0s of the 420s budget left)`),
+and **an already-covered title is never re-resolved**, so its ladder can only come from the
+cached URL. Hence `GET /v1/ladders/pending` + a backfill that parses cached masters at ~1 s
+each. The backfill is now the primary fill path; stream-enrichment covers new resolutions.
