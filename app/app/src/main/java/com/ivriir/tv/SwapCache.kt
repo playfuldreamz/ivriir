@@ -24,7 +24,9 @@ object SwapCache {
     private const val TAG = "IvriirDiag"
 
     /** Hard ceiling. Two 4K segments are ~30 MB, so this holds a comfortable window either side. */
-    private const val MAX_BYTES = 128L * 1024 * 1024
+    // 192 MiB: a 4K title's Detail prefetch is up to ~19 MB (2160 init + 2 segments), and
+    // browsing 4-5 Detail pages must not evict the one the user is about to play.
+    private const val MAX_BYTES = 192L * 1024 * 1024
 
     private var cache: SimpleCache? = null
     private var upstream: DataSource.Factory? = null

@@ -433,10 +433,13 @@ object EngineApi {
         // for many titles, but for others it returns 404 and ExoPlayer retries six times during
         // startup - measured on AFTMM: 6 x 404 from embed.vidrift.net spanning ~12 s, which is
         // exactly the cold-start window a 4K open needs. Probe once, keep only 200s.
+        // 1.2 s per probe: a hanging subtitle host must never delay PLAY. The probe only runs
+        // for the handful of subtitle URLs the engine returns, and a 404 answers in ms.
+        val probeClient = http.newBuilder().callTimeout(1200, TimeUnit.MILLISECONDS).build()
         val liveSubs = subs.filter { s ->
             runCatching {
                 val req = Request.Builder().url(s.url).head().build()
-                http.newCall(req).execute().use { it.isSuccessful }
+                probeClient.newCall(req).execute().use { it.isSuccessful }
             }.getOrDefault(false)
         }
         return Playback(

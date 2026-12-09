@@ -160,6 +160,10 @@ class MainActivity : ComponentActivity() {
         val qaVidfastPlay = intent?.getIntExtra("vidfastPlay", 0) ?: 0
         // --ei swapAfterMs N: auto-trigger the menu swap N ms into playback (QA only).
         val qaSwapAfterMs = intent?.getIntExtra("swapAfterMs", 0) ?: 0
+        // --ei qualityAfterMs N: apply a rendition switch N ms into playback, through the same
+        // applyQuality() the quality rail calls. Exists because adb key injection cannot reliably
+        // open the rail on this build, and the 1080 -> 2160 blackout needs measuring.
+        val qaQualityAfterMs = intent?.getIntExtra("qualityAfterMs", 0) ?: 0
         // --ei forceFallback 1: force the PixelCopy single-player swap so that path is exercised on
         // demand instead of only when a device happens to reject a second decoder.
         qaForceFallback = (intent?.getIntExtra("forceFallback", 0) ?: 0) > 0
@@ -185,7 +189,10 @@ class MainActivity : ComponentActivity() {
         SwapCache.install(this)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                App(qaTmdb, qaType, qaSeason, qaEpisode, qaStartMs, qaHls, qaRef, qaSwapAfterMs, qaScreen, qaTitle, qaDetail)
+                App(
+                    qaTmdb, qaType, qaSeason, qaEpisode, qaStartMs, qaHls, qaRef, qaSwapAfterMs,
+                    qaScreen, qaTitle, qaDetail, qaQualityAfterMs,
+                )
             }
         }
     }
@@ -366,6 +373,9 @@ private data class PlayRequest(
     val startPositionMs: Long = 0L,
     /** QA only: auto-trigger a menu swap this many ms into playback. 0 = normal. */
     val qaSwapAfterMs: Int = 0,
+    /** QA only: apply this rendition switch N ms into playback (rail path, no UI). */
+    val qaQualityAfterMs: Int = 0,
+    val qaQualityHeight: Int = 2160,
     /** Next episode to offer when this one ends (null = series finale or a movie). */
     val next: EpisodeRef? = null,
 )
@@ -379,6 +389,8 @@ private sealed interface Screen {
         val initialEpisode: Int = 1,
         /** Resume point handed straight to the player (Continue Watching). */
         val initialPositionMs: Long = 0L,
+        /** QA only: apply a rendition switch N ms into playback. */
+        val qaQualityAfterMs: Int = 0,
         /** Start playing as soon as the stream resolves (Continue Watching skips the picker). */
         val autoStart: Boolean = false,
     ) : Screen
@@ -408,6 +420,7 @@ private fun App(
     qaScreen: String? = null,
     qaTitle: String? = null,
     qaDetail: Boolean = false,
+    qaQualityAfterMs: Int = 0,
 ) {
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
     val search = remember { SearchState() }
@@ -469,6 +482,7 @@ private fun App(
                 initialEpisode = qaEpisode,
                 initialPositionMs = qaStartMs.toLong(),
                 autoStart = qaStartMs > 0,
+                qaQualityAfterMs = qaQualityAfterMs,
             )
             return@LaunchedEffect
         }
@@ -1224,6 +1238,7 @@ private fun DetailScreen(
     initialEpisode: Int = 1,
     initialPositionMs: Long = 0L,
     autoStart: Boolean = false,
+    qaQualityAfterMs: Int = 0,
     onPlay: (PlayRequest) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -1315,6 +1330,7 @@ private fun DetailScreen(
                         item.tmdbId, item.type, seasonNumber, episodeNumber, master,
                     ) == null
                 ) {
+                    val job = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
                     LadderPrefetch.prefetch(
                         context = ctx,
                         cacheKey = prefetchKey,
@@ -1326,10 +1342,13 @@ private fun DetailScreen(
                         // so prefetching 1080 left the 4K init/segment cold -> TTFF 12.96 s,
                         // while a 1080-only title (prefetch matches open rung) hit 2.05 s.
                         rung = contract.first,
+                        shouldStop = { job?.isActive == false },
                     )
                 }
-                needsVidfast = (PlayerPrefs.quality(ctx) ?: 0) >= 2160 &&
-                    (pb.variants.maxOfOrNull { it.rung } ?: 0) < 2160
+                // `top in 1 until 2160`, not `top < 2160`: an UNPROBED title reports 0, and
+                // `0 < 2160` would pre-mint a vidfast WebView for a title we know nothing about.
+                val top = pb.variants.maxOfOrNull { it.rung } ?: 0
+                needsVidfast = (PlayerPrefs.quality(ctx) ?: 0) >= 2160 && top in 1 until 2160
                 contract
             }
         }.onSuccess { (r, k) ->
@@ -1492,6 +1511,7 @@ private fun DetailScreen(
                             subtitles = pb.subtitles,
                             provider = provider,
                             startPositionMs = startAt,
+                            qaQualityAfterMs = qaQualityAfterMs,
                             contractRung = contract.first,
                             contractKbps = contract.second,
                             ladderVariants = pb.variants,
@@ -2746,6 +2766,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 contractRung = request.contractRung,
                 contractKbps = request.contractKbps,
                 ladderVariants = request.ladderVariants,
+                qaQualityAfterMs = request.qaQualityAfterMs,
                 climbRung = request.climbRung,
                 adoptedPlayer = adoptedPlayer,
                 standbyPlayer = standbyPlayerState,
@@ -3493,6 +3514,8 @@ private fun NativePlayer(
     ladderVariants: List<EngineApi.Variant> = emptyList(),
     /** Highest rung the device can decode; the ceiling opens here so ABR can climb to it. */
     climbRung: Int = 0,
+    /** QA only: apply a 2160 switch N ms into playback, through applyQuality (rail path). */
+    qaQualityAfterMs: Int = 0,
     /** Shared with PlayerScreen so the quality menu / 4K switch can cancel a hung warm. */
     warmJob: MutableState<Job?> = remember { mutableStateOf(null) },
     /** Human-facing quality-switch state shared with PlayerScreen. */
@@ -4622,6 +4645,17 @@ private fun NativePlayer(
         switchClickMs = System.currentTimeMillis()
         PlayerPrefs.setQuality(context, height)
         closeMenus()
+    }
+
+    // QA: exercise the SAME path the quality rail calls (applyQuality -> track selection /
+    // stored variant URL), N ms in. adb cannot reliably open the rail, and the 1080 -> 2160
+    // blackout has to be measured.
+    LaunchedEffect(attemptKey) {
+        if (qaQualityAfterMs > 0) {
+            kotlinx.coroutines.delay(qaQualityAfterMs.toLong())
+            android.util.Log.i("IvriirDiag", "qa quality switch to=2160 from=${activeHeight ?: 0}")
+            applyQuality(2160, warmFirst = false)
+        }
     }
 
     fun applySubtitle(choice: SubtitleChoice?) {

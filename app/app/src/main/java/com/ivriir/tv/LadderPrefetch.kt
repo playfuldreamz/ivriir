@@ -74,6 +74,10 @@ object LadderPrefetch {
         referer: String,
         extraHeaders: Map<String, String>,
         rung: Int,
+        // Cooperative cancellation: a blocking cache read cannot be interrupted, so the caller
+        // passes the Detail screen's job state and the prefetch stops between reads. Backing out
+        // of Detail must not keep pulling a 6 MB segment in the background.
+        shouldStop: () -> Boolean = { false },
     ): Result? {
         if (rung <= 0 || masterUrl.isEmpty()) return null
         val cache = SwapCache.get() ?: return null
@@ -100,6 +104,7 @@ object LadderPrefetch {
             })
         return try {
             val (master, masterBase) = readAll(factory, masterUrl) ?: return null
+            if (shouldStop()) return null
             val variants = parseVariants(master)
             if (variants.isEmpty()) {
                 Log.i(TAG, "prefetch rung=$rung skipped: no #EXT-X-STREAM-INF (media playlist)")
@@ -113,6 +118,7 @@ object LadderPrefetch {
                 ?: return null
             val variantUrl = resolve(masterBase, target.uri) ?: return null
             val (playlist, variantBase) = readAll(factory, variantUrl) ?: return null
+            if (shouldStop()) return null
             val initUri = Regex("#EXT-X-MAP:URI=\"([^\"]+)\"").find(playlist)?.groupValues?.get(1)
             val segUris = playlist.lineSequence()
                 .map { it.trim() }
@@ -128,6 +134,7 @@ object LadderPrefetch {
             // 10 s stall -> the rescue ladder took over before cinesrc ever rendered).
             initUrl?.let { bytes += readAll(factory, it)?.first?.length ?: 0 }
             segUris.forEach { seg ->
+                if (shouldStop()) return@forEach
                 val url = resolve(variantBase, seg) ?: return@forEach
                 bytes += readAll(factory, url)?.first?.length ?: 0
             }
