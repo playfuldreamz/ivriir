@@ -2859,9 +2859,19 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             // a requested 1080p back down to 854x462. Go straight to vidfast at the
                             // asked height - it carries 1080p AND 2160p. Only an Auto request takes
                             // the quick vixsrc rescue (its whole point is speed at 720p).
-                            val asked = PlayerPrefs.quality(context) ?: 0
-                            if (PlaybackPolicy.coldRescue(asked) == PlaybackPolicy.ColdRescue.VIDFAST) {
+                            // Auto has NO saved preference, so `PlayerPrefs.quality ?: 0`
+                            // sent an Auto 2160 contract down the vixsrc branch - and vixsrc
+                            // tops out at 720p. Measured on AFTMM (The Odyssey): 4K contract,
+                            // stick stalled 10 s, rescued to vixsrc at 1280x720 despite
+                            // bw=63 Mbps. The CONTRACT is what Auto should rescue to.
+                            val asked = PlayerPrefs.quality(context)?.takeIf { it > 0 }
+                                ?: request.contractRung
+                            if (asked >= 1080) {
                                 status = "source stalled - resolving ${heightLabel(asked)} source..."
+                                android.util.Log.i(
+                                    "IvriirDiag",
+                                    "rescue watchdog quality-aware asked=$asked (auto=${PlayerPrefs.quality(context) == null})",
+                                )
                                 startVidfastSwitch(asked, "watchdog")
                             } else {
                                 status = "source stalled - trying vixsrc..."

@@ -114,16 +114,23 @@ object LadderPrefetch {
             val variantUrl = resolve(masterBase, target.uri) ?: return null
             val (playlist, variantBase) = readAll(factory, variantUrl) ?: return null
             val initUri = Regex("#EXT-X-MAP:URI=\"([^\"]+)\"").find(playlist)?.groupValues?.get(1)
-            val segUri = playlist.lineSequence()
+            val segUris = playlist.lineSequence()
                 .map { it.trim() }
-                .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                .filter { it.isNotEmpty() && !it.startsWith("#") }
+                .take(2)
+                .toList()
             val initUrl = initUri?.let { resolve(variantBase, it) }
-            val segmentUrl = segUri?.let { resolve(variantBase, it) }
+            val segmentUrl = segUris.firstOrNull()?.let { resolve(variantBase, it) }
             var bytes = 0L
-            // The init segment must be fully read or CacheDataSink leaves no usable span; segment 0
-            // is read whole because the player asks for it whole (5-6 MB at 1080p/4K).
+            // The init segment must be fully read or CacheDataSink leaves no usable span.
+            // TWO segments, not one: the contract path asks for a 10 s startup cushion, and one
+            // 8 s segment leaves frame 0 waiting on a cold origin pull (measured on AFTMM: a
+            // 10 s stall -> the rescue ladder took over before cinesrc ever rendered).
             initUrl?.let { bytes += readAll(factory, it)?.first?.length ?: 0 }
-            segmentUrl?.let { bytes += readAll(factory, it)?.first?.length ?: 0 }
+            segUris.forEach { seg ->
+                val url = resolve(variantBase, seg) ?: return@forEach
+                bytes += readAll(factory, url)?.first?.length ?: 0
+            }
             val result = Result(
                 rung = PlaybackPolicy.standardRung(target.width, target.height) ?: rung,
                 variantUrl = variantUrl,
