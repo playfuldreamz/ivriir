@@ -3794,9 +3794,22 @@ private fun NativePlayer(
     }
     LaunchedEffect(switchUi.value) {
         val ui = switchUi.value ?: return@LaunchedEffect
-        if (ui.phase == SwitchPhase.READY || ui.phase == SwitchPhase.FAILED) {
-            kotlinx.coroutines.delay(if (ui.phase == SwitchPhase.FAILED) 8_000 else 3_000)
-            if (switchUi.value === ui) switchUi.value = null
+        // Debugging lives here now, not in the UI: every phase change is one logcat line.
+        android.util.Log.i("IvriirDiag", "switch ui phase=${ui.phase} target=${ui.target}")
+        when (ui.phase) {
+            SwitchPhase.READY, SwitchPhase.FAILED -> {
+                kotlinx.coroutines.delay(if (ui.phase == SwitchPhase.FAILED) 8_000 else 3_000)
+                if (switchUi.value === ui) switchUi.value = null
+            }
+            SwitchPhase.SWITCHING, SwitchPhase.PREPARING -> {
+                // A phase that never resolves must not outlive the switch. 25 s is above the
+                // slowest measured 4K mint (~16 s) and below 'the user thinks it is broken'.
+                kotlinx.coroutines.delay(25_000)
+                if (switchUi.value === ui) {
+                    android.util.Log.i("IvriirDiag", "switch ui timeout ${ui.phase} target=${ui.target}")
+                    switchUi.value = null
+                }
+            }
         }
     }
     // The result must be seen even if the user was not touching the remote: bring the OSD up on
@@ -4243,16 +4256,28 @@ private fun NativePlayer(
 
     // Auto-hide the OSD, but never while the D-pad is inside it or a menu is open.
     var interaction by remember { mutableStateOf(0) }
-    val activeNotice: SwitchUi? = switchUi.value ?: warmNotice
-    LaunchedEffect(showControls, interaction, menu, controlsActive, activeNotice?.phase) {
+    // The OSD must hide on its own timer. It used to be gated on `activeNotice == null`, and a
+    // stuck PREPARING phase (no timeout) pinned the controls on screen forever (measured on the
+    // TV: 'PREPARING 2160P (4K)' stayed up after a committed switch).
+    LaunchedEffect(showControls, interaction, menu, controlsActive) {
         // Keep the OSD up while a switch is in flight or its result is on screen. Hiding it after
         // 4 s made a 20 s mint look like the menu simply did nothing.
-        if (showControls && menu == null && !controlsActive && activeNotice == null) {
+        // `controlsActive` used to block this: once the D-pad was on a pill, the OSD stayed up
+        // forever (measured on the TV after a DOWN press). Focus returns to the video instead,
+        // so the next key re-opens the OSD.
+        if (showControls && menu == null) {
             kotlinx.coroutines.delay(4000)
             showControls = false
+            controlsActive = false
+            runCatching { focusRequester.requestFocus() }
         }
     }
 
+    // The OSD's visibility is the thing being tuned, so it gets a logcat line: uiautomator
+    // reads across a transition are unreliable on this box, and `osd show=` is exact.
+    LaunchedEffect(showControls) {
+        android.util.Log.i("IvriirDiag", "osd show=$showControls")
+    }
     LaunchedEffect(Unit) { focusRequester.requestFocus() }
 
     fun bump() {
@@ -4806,9 +4831,11 @@ private fun NativePlayer(
                     .padding(start = 28.dp, end = 28.dp, top = 18.dp, bottom = 22.dp),
                 verticalArrangement = Arrangement.spacedBy(9.dp),
             ) {
-                // Quality-switch feedback: the only place a switch or failure is shown. Technical
-                // detail (host, exception, origin Mbps) stays in `IvriirDiag`.
-                val banner = switchUi.value ?: warmNotice
+                // Switch/warm feedback is DELIBERATELY not drawn here any more: a committed
+                // switch left 'PREPARING 2160P (4K)' on screen and (with the old hide gate) kept
+                // the whole OSD from hiding. It is still fully debuggable - `switch ui phase=`,
+                // `switch rend`, `switch ready` and `swap trigger=` all land in `IvriirDiag`.
+                val banner: SwitchUi? = null
                 banner?.let { ui ->
                     Row(
                         Modifier.fillMaxWidth()
