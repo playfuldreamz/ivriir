@@ -36,6 +36,7 @@ object PlaybackDiagnostics {
         // Last so a trailing lambda binds to onStall, not to onThroughput.
         onStall: () -> Unit = {},
     ): () -> Unit {
+        val startedAtMs = android.os.SystemClock.elapsedRealtime()
         val listener = object : AnalyticsListener {
             private var rebufferStartMs = 0L
             private var playingSinceMs = 0L
@@ -148,7 +149,11 @@ object PlaybackDiagnostics {
             ) {
                 // The only "pixels are actually on screen" signal. STATE_READY is not it: it fires
                 // with an empty surface, which is exactly the black window a swap has to close.
-                Log.i(TAG, "firstFrame label=$label posMs=${player.currentPosition}")
+                val ttff = android.os.SystemClock.elapsedRealtime() - startedAtMs
+                Log.i(
+                    TAG,
+                    "firstFrame label=$label posMs=${player.currentPosition} ttffMs=$ttff",
+                )
                 runCatching { onFirstFrame(player.currentPosition) }
             }
 

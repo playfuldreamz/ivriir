@@ -429,10 +429,20 @@ object EngineApi {
         }
         fun intOrNull(name: String): Int? =
             if (json.isNull(name)) null else json.optInt(name).takeIf { it > 0 }
+        // Drop subtitles that 404. vidrift's subtitle endpoint is TMDB-keyed and still works
+        // for many titles, but for others it returns 404 and ExoPlayer retries six times during
+        // startup - measured on AFTMM: 6 x 404 from embed.vidrift.net spanning ~12 s, which is
+        // exactly the cold-start window a 4K open needs. Probe once, keep only 200s.
+        val liveSubs = subs.filter { s ->
+            runCatching {
+                val req = Request.Builder().url(s.url).head().build()
+                http.newCall(req).execute().use { it.isSuccessful }
+            }.getOrDefault(false)
+        }
         return Playback(
             options = out,
             hlsUrl = if (json.isNull("hlsUrl")) null else json.optString("hlsUrl").ifEmpty { null },
-            subtitles = subs,
+            subtitles = liveSubs,
             watchUrl = if (json.isNull("watchUrl")) null else json.optString("watchUrl").ifEmpty { null },
             hlsReferer = if (json.isNull("hlsReferer")) null else json.optString("hlsReferer").ifEmpty { null },
             hlsMimeType = if (json.isNull("hlsMimeType")) null else json.optString("hlsMimeType").ifEmpty { null },
@@ -445,6 +455,10 @@ object EngineApi {
                     for (i in 0 until arr.length()) {
                         val c = arr.optJSONObject(i) ?: continue
                         val u = c.optString("url")
+                        // vidrift's resolver has been dead since 2026-12-05 (WAF 403 / 404 media).
+                        // Its cached rows still surface as candidates and cost six 404 retries during
+                        // startup on AFTMM, competing with the first segment.
+                        if (c.optString("backend").equals("vidrift", ignoreCase = true)) continue
                         if (u.isNotEmpty()) {
                             add(
                                 Candidate(

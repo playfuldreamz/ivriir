@@ -1251,6 +1251,11 @@ private fun DetailScreen(
     // source can actually hold, so PLAY opens there instead of discovering it afterwards.
     var contractRung by remember(item.tmdbId) { mutableStateOf(0) }
     var contractKbps by remember(item.tmdbId) { mutableStateOf(0) }
+    // True only when 4K is wanted AND this title's primary ladder cannot supply it, i.e. the
+    // case that needs a vidfast WebView mint. Now that cinesrc carries 2160 on AFTMM (measured
+    // 124 samples, 0 rebuffers), pre-minting on every 4K title would burn a 12-17 s WebView on
+    // a 1.75 GB/32-bit box for nothing.
+    var needsVidfast by remember(item.tmdbId) { mutableStateOf(false) }
 
     LaunchedEffect(item.tmdbId) {
         if (isTv) {
@@ -1316,12 +1321,15 @@ private fun DetailScreen(
                         masterUrl = master,
                         referer = pb.hlsReferer ?: "",
                         extraHeaders = emptyMap(),
-                        // First-frame rung: with a 2160 contract the player opens at 1080
-                        // (low estimate) and climbs, so 1080 seg 0 is the useful ~4 MB
-                        // prefetch; a 6.34 MB 4K seg 0 would be spent on a rung not shown yet.
-                        rung = if (contract.first >= 1080) 1080 else contract.first,
+                        // Prefetch the rung the player ACTUALLY opens at. Measured cold on
+                        // AFTMM: a 2160 contract opened at 3840x2160 (cinesrc lists 4K first),
+                        // so prefetching 1080 left the 4K init/segment cold -> TTFF 12.96 s,
+                        // while a 1080-only title (prefetch matches open rung) hit 2.05 s.
+                        rung = contract.first,
                     )
                 }
+                needsVidfast = (PlayerPrefs.quality(ctx) ?: 0) >= 2160 &&
+                    (pb.variants.maxOfOrNull { it.rung } ?: 0) < 2160
                 contract
             }
         }.onSuccess { (r, k) ->
@@ -1342,7 +1350,7 @@ private fun DetailScreen(
     // across the gap that matters (Detail -> PLAY); Android reaps an idle empty webview_service,
     // so a launch-time warm-up could be gone by the time anyone presses PLAY.
     // An Auto/1080p user never reaches this branch and never initialises a WebView at all.
-    LaunchedEffect(Unit) {
+    LaunchedEffect(needsVidfast) {
         val activity = ctx.findActivity()
         val hasPrefs = ctx.getSharedPreferences("ivriir_player", android.content.Context.MODE_PRIVATE)
             .getInt("quality_height", 0)
@@ -1350,7 +1358,7 @@ private fun DetailScreen(
             "IvriirDiag",
             "prewarm-gate: quality=${hasPrefs} wants4k=${WebViewPrewarm.wants4k(ctx)}",
         )
-        if (WebViewPrewarm.wants4k(ctx)) {
+        if (WebViewPrewarm.wants4k(ctx) && needsVidfast) {
             when (val a = activity) {
                 null -> android.util.Log.w("IvriirDiag", "prewarm-gate: no Activity, cannot warm")
                 else -> WebViewPrewarm.warm(a)
