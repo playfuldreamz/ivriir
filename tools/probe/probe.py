@@ -851,7 +851,9 @@ def main(argv: list[str]) -> int:
                 # Titles already in the cache get no PRIMARY budget (B); they are still eligible
                 # for the opportunistic second-source pass, which spends leftover budget only.
                 skip_primary=covered_keys,
-                deadline=started + args.budget_seconds - 45,
+                # Reserve 120 s: the ladder phase runs AFTER this and used to get 0 s on a
+                # real run (measured: rows consumed the whole 420 s budget).
+                deadline=started + args.budget_seconds - 120,
             )
             print(f"--- home rows: {len(rows)} titles, warmed {len(warm)} ---")
             streams.extend(warm)
@@ -890,7 +892,7 @@ def main(argv: list[str]) -> int:
     origin_rows: list[dict] = []
     if streams and phase("ladders"):
         variant_rows, origin_rows = enrich_ladders(
-            streams, limit=12, budget_seconds=min(90, max(20, remaining() - 60))
+            streams, limit=12, budget_seconds=min(100, max(20, remaining() - 30))
         )
     print("--- backends ---")
     for b in backend_results:
