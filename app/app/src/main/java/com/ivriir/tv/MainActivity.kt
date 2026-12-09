@@ -4249,6 +4249,19 @@ private fun NativePlayer(
             }
             prevPlaybackState = exoPlayer.playbackState
             activeHeight = nowRend
+            // One source of truth: once no switch is in flight, the rung actually decoding
+            // wins. Without this the footer (activeHeight) could read 2160p while the quality
+            // selector highlighted 1080p - the pin/target was set by the 1080 rescue and never
+            // updated when the 2160 switch landed (reported on AFTMM, The Odyssey).
+            if (switchUi.value == null && nowRend != null &&
+                currentQuality != null && currentQuality != nowRend
+            ) {
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "quality sync from=${currentQuality ?: 0} to=$nowRend",
+                )
+                currentQuality = nowRend
+            }
             onProgress(position, duration)
             kotlinx.coroutines.delay(500)
         }
