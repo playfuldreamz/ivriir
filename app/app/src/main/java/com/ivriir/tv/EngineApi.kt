@@ -140,6 +140,22 @@ object EngineApi {
      */
     data class Rendition(val width: Int, val height: Int, val bitrateKbps: Int, val codecs: String)
 
+    /**
+     * One rung of the ladder the ENGINE measured for this source (P0).
+     *
+     * Distinct from [Rendition], which is parsed from a master playlist on the device: this
+     * one is known BEFORE playback, which is what lets Detail promise a rung without a fetch.
+     */
+    data class Variant(
+        val rung: Int,
+        val width: Int,
+        val height: Int,
+        val kbps: Int,
+        val codecs: String,
+        val variantUrl: String?,
+        val tier: String,
+    )
+
     fun renditions(masterUrl: String, referer: String?): List<Rendition> {
         val body = try {
             val req = Request.Builder()
@@ -272,6 +288,14 @@ object EngineApi {
         val hlsReferer: String?,
         val hlsMimeType: String?,
         val candidates: List<Candidate>,
+        /** The engine's stored ladder for the primary source (empty when never probed). */
+        val variants: List<Variant> = emptyList(),
+        /** Highest rung the contract can hold (floor + origin applied); null = unknown. */
+        val guaranteedRung: Int? = null,
+        /** Highest rung a provider DECLARED (vidsrc.sh) without a measured ladder. */
+        val declaredRung: Int? = null,
+        /** Origin throughput measured by the probe machine (NOT the TV's link). */
+        val sourceKbps: Int? = null,
     )
 
     data class Subtitle(
@@ -370,6 +394,26 @@ object EngineApi {
                 )
             }
         }
+        val variants = ArrayList<Variant>()
+        json.optJSONArray("variants")?.let { va ->
+            for (i in 0 until va.length()) {
+                val v = va.optJSONObject(i) ?: continue
+                variants.add(
+                    Variant(
+                        rung = v.optInt("rung"),
+                        width = v.optInt("width"),
+                        height = v.optInt("height"),
+                        kbps = v.optInt("kbps"),
+                        codecs = v.optString("codecs"),
+                        variantUrl = if (v.isNull("variantUrl")) null
+                            else v.optString("variantUrl").ifEmpty { null },
+                        tier = v.optString("tier", "measured"),
+                    ),
+                )
+            }
+        }
+        fun intOrNull(name: String): Int? =
+            if (json.isNull(name)) null else json.optInt(name).takeIf { it > 0 }
         return Playback(
             options = out,
             hlsUrl = if (json.isNull("hlsUrl")) null else json.optString("hlsUrl").ifEmpty { null },
@@ -377,6 +421,10 @@ object EngineApi {
             watchUrl = if (json.isNull("watchUrl")) null else json.optString("watchUrl").ifEmpty { null },
             hlsReferer = if (json.isNull("hlsReferer")) null else json.optString("hlsReferer").ifEmpty { null },
             hlsMimeType = if (json.isNull("hlsMimeType")) null else json.optString("hlsMimeType").ifEmpty { null },
+            variants = variants,
+            guaranteedRung = intOrNull("guaranteedRung"),
+            declaredRung = intOrNull("declaredRung"),
+            sourceKbps = intOrNull("sourceKbps"),
             candidates = buildList {
                 json.optJSONArray("candidates")?.let { arr ->
                     for (i in 0 until arr.length()) {

@@ -64,6 +64,22 @@ object PlaybackPolicy {
     }
 
     /**
+     * The `maxVideoSize` ceiling for a rung, with macroblock slack.
+     *
+     * A strict (1920, 1080) max rejects a 1920x1088 or 3840x2176 encode even though both are
+     * the same class: H.264 dimensions are padded to 16-pixel macroblocks, and measured
+     * ladders already contain 2592x1080 and 3840x1600. The slack keeps those selectable
+     * while still excluding the next rung (a 1080 ceiling excludes 2160's 2176 height).
+     */
+    fun ceilingFor(height: Int): Pair<Int, Int> = when {
+        height >= 2160 -> 4096 to 2176
+        height >= 1440 -> 2880 to 1448
+        height >= 1080 -> 2048 to 1088
+        height >= 720 -> 1376 to 768
+        else -> height * 16 / 9 to height + 16
+    }
+
+    /**
      * The standard rung a decoded frame belongs to. Height is authoritative when it is close to a
      * standard rung; otherwise use the width, which is how a 2.00:1 720 encode (1280x640) and a
      * 2.39:1 1080 (1920x800) are classified. A 2592x1080 is 1080p, not 1440p.

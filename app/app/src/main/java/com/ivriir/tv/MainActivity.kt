@@ -349,6 +349,10 @@ private data class PlayRequest(
      * (the installed build is release, so `run-as` is unavailable).
      */
     val qaPinHeight: Int = 0,
+    /** The rung the engine's stored ladder can guarantee (0 = unknown / never probed). */
+    val contractRung: Int = 0,
+    /** That rung's measured bitrate, for the badge and diagnostics (0 = unknown). */
+    val contractKbps: Int = 0,
     /** Resume point; 0 = start from the beginning. */
     val startPositionMs: Long = 0L,
     /** QA only: auto-trigger a menu swap this many ms into playback. 0 = normal. */
@@ -465,6 +469,7 @@ private fun App(
                         EngineApi.playback(qaTmdb, qaType, qaSeason, qaEpisode)
                     }
                     val best = pb.options.firstOrNull { it.playable } ?: pb.options.firstOrNull()
+                    val contract = contractFor(pb)
                     if (best != null) {
                         screen = Screen.Player(
                             PlayRequest(
@@ -484,6 +489,8 @@ private fun App(
                                 candidates = pb.candidates,
                                 subtitles = pb.subtitles,
                                 provider = best.provider,
+                                contractRung = contract.first,
+                                contractKbps = contract.second,
                                 qaSwapAfterMs = qaSwapAfterMs,
                             ),
                         )
@@ -1203,6 +1210,10 @@ private fun DetailScreen(
     var episodesLoading by remember(item.tmdbId) { mutableStateOf(false) }
     var episodesError by remember(item.tmdbId) { mutableStateOf<String?>(null) }
     var resumeEntries by remember(item.tmdbId) { mutableStateOf<List<ContinueWatching.Entry>>(emptyList()) }
+    // Quality contract (P2): ONE engine call on Detail tells us the best rung this title's
+    // source can actually hold, so PLAY opens there instead of discovering it afterwards.
+    var contractRung by remember(item.tmdbId) { mutableStateOf(0) }
+    var contractKbps by remember(item.tmdbId) { mutableStateOf(0) }
 
     LaunchedEffect(item.tmdbId) {
         if (isTv) {
@@ -1239,6 +1250,25 @@ private fun DetailScreen(
                 seasonList = emptyList()
             }
         episodesLoading = false
+    }
+
+    // A series' ladder is per EPISODE, so the contract is keyed on the selection as well.
+    LaunchedEffect(item.tmdbId, item.type, seasonIdx, episode, tvInfo) {
+        val seasonNumber = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
+        val episodeNumber = if (isTv) episode else 1
+        runCatching {
+            withContext(Dispatchers.IO) {
+                val pb = EngineApi.playback(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                contractFor(pb)
+            }
+        }.onSuccess { (r, k) ->
+            contractRung = r
+            contractKbps = k
+            android.util.Log.i("IvriirDiag", "contract detail rung=$r kbps=$k season=$seasonNumber ep=$episodeNumber")
+        }.onFailure {
+            contractRung = 0
+            contractKbps = 0
+        }
     }
 
     LaunchedEffect(Unit) { runCatching { playFocus.requestFocus() } }
@@ -1333,6 +1363,10 @@ private fun DetailScreen(
                         }
                         best = pb.options.firstOrNull { it.playable } ?: best
                     }
+                    // The contract comes from the SAME playback response start() already has, so
+                    // PLAY cannot race the Detail badge effect (measured: an auto-start path used
+                    // to pass 0 because the effect had not finished).
+                    val contract = contractFor(pb)
                     val referer = direct?.referer ?: pb.hlsReferer
                     val mime = if (direct != null) "application/x-mpegURL" else pb.hlsMimeType
                     // Prefer the cached source that can deliver the best rendition.
@@ -1368,6 +1402,8 @@ private fun DetailScreen(
                             subtitles = pb.subtitles,
                             provider = provider,
                             startPositionMs = startAt,
+                            contractRung = contract.first,
+                            contractKbps = contract.second,
                             next = nextEpisode,
                         ),
                     )
@@ -1418,6 +1454,19 @@ private fun DetailScreen(
                 SgLabel(
                     listOfNotNull(item.year, item.type.uppercase(), item.rating?.let { "\u2605 $it" }).joinToString("   \u00b7   "),
                     color = SG.signal,
+                    size = ST.meta,
+                )
+                Spacer(Modifier.height(4.dp))
+                // The promise, before PLAY. Amber below 1080 means the source cannot hold a
+                // real 1080p rung, which is information the old UI only exposed after the fact.
+                SgLabel(
+                    when {
+                        contractRung <= 0 -> "QUALITY  MEASURING"
+                        contractKbps > 0 ->
+                            "QUALITY  ${heightLabel(contractRung).uppercase()}  ${contractKbps} KBPS"
+                        else -> "QUALITY  ${heightLabel(contractRung).uppercase()}"
+                    },
+                    color = if (contractRung >= 1080) SG.signal else SG.amber,
                     size = ST.meta,
                 )
                 Spacer(Modifier.height(5.dp))
@@ -2585,6 +2634,8 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 title = request.baseTitle,
                 subtitle = if (request.type == "tv") "S${request.season} E${request.episode}" else "FILM",
                 extraHeaders = current.headers,
+                contractRung = request.contractRung,
+                contractKbps = request.contractKbps,
                 adoptedPlayer = adoptedPlayer,
                 standbyPlayer = standbyPlayerState,
                 standbyVisible = standbyVisible,
@@ -3244,6 +3295,29 @@ private data class SwitchUi(
     val message: String? = null,
 )
 
+/**
+ * The rung this box can actually hold, from the engine's ladder and the local decoder.
+ *
+ * The engine's `guaranteedRung` already applies the measured bitrate floor and the origin
+ * check, but its `sourceKbps` is measured from the probe machine, so it may only raise
+ * confidence in the LADDER, never the local link. The decoder is the other cap: a 4K AVC
+ * rung needs a hardware AVC 4K decoder (the TV has one, the emulator does not).
+ * Returns (rung, kbps); (0, 0) when the title has no stored ladder.
+ */
+private fun contractFor(pb: EngineApi.Playback): Pair<Int, Int> {
+    val engineRung = pb.guaranteedRung ?: 0
+    if (engineRung <= 0) return 0 to 0
+    val top = pb.variants.maxByOrNull { it.rung }
+    val avc = top?.codecs?.startsWith("avc", ignoreCase = true) == true
+    val decoderCap = when {
+        engineRung < 2160 -> engineRung
+        avc -> if (DeviceCapabilities.supportsUhd24("video/avc")) engineRung else 1080
+        else -> if (DeviceCapabilities.supportsUhd24("video/hevc")) engineRung else 1080
+    }
+    val rung = minOf(engineRung, decoderCap)
+    return rung to (pb.variants.firstOrNull { it.rung == rung }?.kbps ?: 0)
+}
+
 private fun heightLabel(h: Int): String = when (h) {
     2160 -> "2160p (4K)"
     1440 -> "1440p"
@@ -3294,6 +3368,10 @@ private fun NativePlayer(
     onStreamMax: (Int) -> Unit = {},
     /** QA only: pin this rendition height for this playback, bypassing the saved preference. */
     pinHeight: Int = 0,
+    /** The engine's guaranteed rung for this source (0 = unknown). Opens playback here. */
+    contractRung: Int = 0,
+    /** That rung's measured bitrate, for the diagnostic line (0 = unknown). */
+    contractKbps: Int = 0,
     /** Shared with PlayerScreen so the quality menu / 4K switch can cancel a hung warm. */
     warmJob: MutableState<Job?> = remember { mutableStateOf(null) },
     /** Human-facing quality-switch state shared with PlayerScreen. */
@@ -3334,8 +3412,12 @@ private fun NativePlayer(
     // Read once per player instance; changes go through applyQuality().
     // A QA pin wins for this playback only and is never persisted.
     val savedQuality = remember(attemptKey) { if (pinHeight > 0) pinHeight else PlayerPrefs.quality(context) }
+    // The rung PLAY opens at: an explicit pin wins, then the engine contract, then Auto (720).
+    // Opening at the contract is the whole point of P2 - discovering it after PLAY is what made
+    // every 1080p title start at 720 and climb late (or never).
+    val openRung: Int? = savedQuality ?: contractRung.takeIf { it > 0 }
     // 2160p-class playback needs different buffer/decoder treatment than 720p.
-    val wantsUhd = (savedQuality ?: 0) >= 1440
+    val wantsUhd = (openRung ?: 0) >= 1440
     val exoPlayer = remember(attemptKey) {
         // A standby commit already has a prepared, playing player - adopt it instead of building a
         // fresh one (which would drop the decoded frame the whole handoff exists to preserve).
@@ -3441,11 +3523,14 @@ private fun NativePlayer(
                 // BANDWIDTH, and these CDNs under-declare it, so a bitrate cap alone let the
                 // 5.7 Mbps 1080p rendition through and the selector kept flapping to it.
                 // A 1280x720 ceiling is the only reliable way to stop that.
+                // A ceiling with macroblock slack (PlaybackPolicy.ceilingFor): strict 1920x1080
+                // rejects 1920x1088/2592x1080 encodes of the same class. Auto keeps the old
+                // 1280x720 default only when there is no contract to open at.
                 .setMaxVideoSize(
-                    if (savedQuality != null) savedQuality * 8 / 3 else 1920,
-                    savedQuality ?: 720,
+                    openRung?.let { PlaybackPolicy.ceilingFor(it).first } ?: 1920,
+                    openRung?.let { PlaybackPolicy.ceilingFor(it).second } ?: 720,
                 )
-                .setMaxVideoBitrate(savedQuality?.let { Int.MAX_VALUE } ?: AUTO_MAX_BITRATE)
+                .setMaxVideoBitrate(openRung?.let { Int.MAX_VALUE } ?: AUTO_MAX_BITRATE)
                 // An explicit pin also sets a MIN floor. Without it ABR downshifted a pinned 1080p
                 // to 720p the instant the player re-buffered after a swap (measured on the TV: the
                 // standby rendered 1080, then a buffering blip left it on 720 for good).
@@ -3454,6 +3539,13 @@ private fun NativePlayer(
                     // gets (0,0) so the 1080 segments it serves while climbing stay eligible.
                     if (savedQuality != null) {
                         val (fw, fh) = PlaybackPolicy.pinFloor(savedQuality)
+                        setMinVideoSize(fw, fh)
+                    } else if (contractRung > 0) {
+                        // A deterministic initial pin for the first ~4 s (released below).
+                        // Meter seeding is not an option: a standby player's bandwidth meter
+                        // is baked into its Builder, and the engine's sourceKbps is a
+                        // datacenter number - ABR would still open at estimate x 0.7.
+                        val (fw, fh) = PlaybackPolicy.pinFloor(contractRung)
                         setMinVideoSize(fw, fh)
                     }
                 }
@@ -3467,6 +3559,21 @@ private fun NativePlayer(
                 // buffer and edge-warming handle the first segments, and ABR can still downshift.
                 .setForceLowestBitrate(false)
                 .build()
+        }
+    }
+    // Release the contract pin after the opening seconds so a weakening link can downshift
+    // instead of rebuffering. Deterministic, and independent of any bandwidth meter.
+    LaunchedEffect(attemptKey) {
+        android.util.Log.i(
+            "IvriirDiag",
+            "contract rung=$contractRung kbps=$contractKbps open=${openRung ?: 0} pin=${savedQuality ?: 0}",
+        )
+        if (savedQuality == null && contractRung > 0) {
+            kotlinx.coroutines.delay(4_000)
+            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
+                .setMinVideoSize(0, 0)
+                .build()
+            android.util.Log.i("IvriirDiag", "contract rung=$contractRung released=true")
         }
     }
     var isPlaying by remember { mutableStateOf(true) }
