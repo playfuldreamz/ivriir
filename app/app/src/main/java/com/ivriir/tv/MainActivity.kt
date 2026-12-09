@@ -2309,6 +2309,9 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // Stall detector feeding the 4K trigger: last position and the moment it last advanced.
     var stallPos by remember { mutableStateOf(-1L) }
     var stallSince by remember { mutableStateOf(0L) }
+    // One watchdog decision per attempt: the old separate ladders could each fire once and
+    // fight over the same freeze clock. Reset with attemptKey so a new source gets a fresh run.
+    var watchdogFired by remember(attempt) { mutableStateOf(false) }
     // Timing for the in-flight swap, or null. Emitted exactly once when the swap resolves.
     var swapTiming by remember { mutableStateOf<SwapTiming?>(null) }
     // The attempt index the in-flight swap will install. Only a first frame from THIS attempt
@@ -2809,69 +2812,29 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                         lastSaveAt = now
                         saveProgress()
                     }
-                    // Stall-based 4K trigger.
-                    //
-                    // onStreamMax only fires once the player has parsed the master and reported the
-                    // max rendition. On a cold cinesrc title the stream can stall BEFORE that ever
-                    // happens, so the proactive 4K path never ran and 4K was unreachable exactly on
-                    // the worst titles. If the position has not moved for 12 s while the user wants
-                    // 4K, mint it now: a stalling 720p source is the strongest possible signal that
-                    // this title needs the other source.
-                    if (wants4k && vidfastTry == 0) {
+                    // ONE contract-aware watchdog (replaces the old 12 s stall4k path + the 10 s
+                    // cold ladder). A transient 824 ms hiccup used to buy a 17 s WebView mint and a
+                    // 1 360 ms blackout; the threshold is now a 3 s position freeze, and the target is
+                    // always what the user/contract actually wants. Measured rule: a healthy segment
+                    // fetch is well under 3 s even on a cold origin; a real freeze is not.
+                    if (!watchdogFired) {
                         if (pos > stallPos) {
                             stallPos = pos
                             stallSince = now
-                        } else if (PlaybackPolicy.stalled(pos, stallPos, stallSince, now, 12_000)) {
-                            vidfastTry = 1
-                            // Shared path owns status, timing, prefetch and swap.
-                            startVidfastSwitch(2160, "stall4k")
-                        }
-                    } else if (!coldTried && !vidfastSwitching &&
-                               !(allAttempts.getOrNull(attempt)?.backend == "vidfast-direct") &&
-                               attempt + 1 >= allAttempts.size) {
-                        // Cold-source rescue, at whatever quality is in force.
-                        //
-                        // A starving cinesrc stream (0.01-2.1 Mbps) leaves a frozen picture while a
-                        // working alternative exists. Try the FAST rescue first - vixsrc on the
-                        // device's own IP, ~2-3 s, 720p - because it is quick and needs no WebView.
-                        // If that fails, vidfast (a different CDN, 96-150 Mbps measured) carrying the
-                        // quality the user actually asked for.
-                        //
-                        // Gated on `coldTried`, NOT `vidfastTry`: the 4K paths set vidfastTry=1, so
-                        // keying the ladder on it silently disabled the Auto rescue for every title
-                        // where 4K had been considered. `coldTried` bounds it to one ladder run, so
-                        // it cannot ping-pong between sources.
-                        //
-                        // 15 s was too slow on a genuinely cold origin - measured on the TV, a
-                        // cinesrc title sat state=1 buf=0 well past that. 10 s while the position
-                        // is frozen is still far beyond a healthy segment fetch.
-                        if (pos > stallPos) {
-                            stallPos = pos
-                            stallSince = now
-                        } else if (PlaybackPolicy.stalled(pos, stallPos, stallSince, now)) {
-                            coldTried = true
-                            // Do not clobber an explicit user 4K request (2); only mark the auto
-                            // attempt when nothing better is pending.
-                            if (vidfastTry != 2) vidfastTry = 1
-                            resumeAfterSwitchMs = pos
-                            // An EXPLICIT 1080p+ ask must not be downgraded to vixsrc, which tops out
-                            // at 720p (measured ladder: Auto/720p/480p only). On the TV that walked
-                            // a requested 1080p back down to 854x462. Go straight to vidfast at the
-                            // asked height - it carries 1080p AND 2160p. Only an Auto request takes
-                            // the quick vixsrc rescue (its whole point is speed at 720p).
-                            // Auto has NO saved preference, so `PlayerPrefs.quality ?: 0`
-                            // sent an Auto 2160 contract down the vixsrc branch - and vixsrc
-                            // tops out at 720p. Measured on AFTMM (The Odyssey): 4K contract,
-                            // stick stalled 10 s, rescued to vixsrc at 1280x720 despite
-                            // bw=63 Mbps. The CONTRACT is what Auto should rescue to.
+                        } else if (PlaybackPolicy.stalled(pos, stallPos, stallSince, now, 3_000)) {
+                            watchdogFired = true
                             val asked = PlayerPrefs.quality(context)?.takeIf { it > 0 }
                                 ?: request.contractRung
+                            resumeAfterSwitchMs = pos
+                            android.util.Log.i(
+                                "IvriirDiag",
+                                "watchdog trigger frozen=3s asked=$asked attempt=$attempt " +
+                                    "backend=${allAttempts.getOrNull(attempt)?.backend}",
+                            )
+                            // A >=1080 contract must never rescue to vixsrc (720 ceiling).
                             if (asked >= 1080) {
                                 status = "source stalled - resolving ${heightLabel(asked)} source..."
-                                android.util.Log.i(
-                                    "IvriirDiag",
-                                    "rescue watchdog quality-aware asked=$asked (auto=${PlayerPrefs.quality(context) == null})",
-                                )
+                                if (vidfastTry != 2) vidfastTry = 1
                                 startVidfastSwitch(asked, "watchdog")
                             } else {
                                 status = "source stalled - trying vixsrc..."
@@ -2882,14 +2845,14 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                         )
                                     }
                                     if (direct != null) {
-                                        attempt = pushCandidate(EngineApi.Candidate(
-                                            "vixsrc-direct", direct.url, direct.referer,
-                                            "application/x-mpegURL",
-                                        ))
+                                        attempt = pushCandidate(
+                                            EngineApi.Candidate(
+                                                "vixsrc-direct", direct.url, direct.referer,
+                                                "application/x-mpegURL",
+                                            ),
+                                        )
                                         status = "switched to vixsrc - playing..."
                                     } else {
-                                        // vixsrc has nothing: fall back to the vidfast CDN at the
-                                        // requested quality rather than leaving it frozen.
                                         startVidfastSwitch(if (asked > 0) asked else 1080, "watchdog")
                                     }
                                 }
