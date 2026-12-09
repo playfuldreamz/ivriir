@@ -729,3 +729,23 @@ b/1080.m3u8
     assert len(got) == 1 and got[0]["kbps"] == 5000, "same rung+codecs must keep the best bitrate"
     media = "#EXTM3U\n#EXT-X-TARGETDURATION:8\n#EXTINF:8,\nseg0.jpg\n"
     assert _b.parse_master_ladder(media, "https://x/y/v/720p.jpg") == []
+
+def test_parse_master_ladder_resolves_nested_relative_uris():
+    body = ('#EXTM3U\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n'
+            '720/index.m3u8\n')
+    got = _b.parse_master_ladder(body, "https://cdn.example/hls/abc/master.m3u8")
+    assert got[0]["url"] == "https://cdn.example/hls/abc/720/index.m3u8"
+
+
+def test_parse_master_ladder_keeps_audio_only_entries_at_rung_zero():
+    # A master can carry an audio-only #EXT-X-STREAM-INF with no RESOLUTION. It must parse to
+    # rung 0 (and the engine's contract skips rung 0) rather than throwing or being counted.
+    body = ("#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS=\"mp4a.40.2\"\n"
+            "audio/index.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=5692000,RESOLUTION=1920x1080\n"
+            "1080p/index.m3u8\n")
+    got = _b.parse_master_ladder(body, "https://cdn.example/hls/abc/master.m3u8")
+    assert [v["rung"] for v in got] == [1080, 0]
+    assert _b.standard_rung(0, 0) == 0

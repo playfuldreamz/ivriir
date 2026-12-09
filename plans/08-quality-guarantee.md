@@ -186,7 +186,7 @@ A per-title record, computed by the engine and shown on Detail:
 ```
 contract(title, device) = highest rung R such that
     ladder(R).exists                      (from probe, per backend)
-  AND ladder(R).kbps >= floor(R)          (1080 >= 3000, 2160 >= 10000)   -- no fake rungs
+  AND ladder(R).kbps >= floor(R)          (1080 >= 2500, 720 >= 800, 2160 >= 10000)
   AND originMbps(backend, host) * 0.85 >= ladder(R).kbps / 1000
   AND decoder.canDecode(R, codec, device) (H.264 4K marginal; no AV1; HEVC ok on AFTMM)
 ```
@@ -214,7 +214,8 @@ contract(title, device) = highest rung R such that
 3. **`/v1/play`** returns `variants` per candidate: `[{backend, height, kbps, codecs, url}]` plus
    `guaranteedRung` when the contract is computable. The client then never fetches a master on the
    PLAY path.
-4. **`/v1/coverage?height=1080|2160`** reports *quality* coverage (`1080pPct`, `2160pPct`) next to
+4. **`/v1/coverage`** reports *quality* coverage (`q1080Pct`, `q2160Pct`, plus
+   `ladderTitles`/`with1080Titles`/`with2160Titles`) next to
    `playablePct`. This is the metric that makes "guarantee" a number instead of a claim.
 5. **Warm the top-N 1080p rungs** (first 2 segments) in the 30-min cron for the home rows, so the
    first play of a row title is an edge HIT. Use a budgeted **GET**, not `HEAD`: Cloudflare's default
@@ -233,7 +234,11 @@ contract(title, device) = highest rung R such that
 
 **Detail screen (new, ~0.2–0.6 s, cancellable, off the PLAY path):**
 1. `EngineApi.playback()` once → candidates + variants (from P0). No master fetch needed.
-2. Pick `guaranteedRung` (contract above; engine value wins, client checks decoder capabilities).
+2. Pick the rung as **`min(engine.guaranteedRung, clientLinkRung(hostMbps), clientDecoderMaxRung)`**
+   — the engine proves the ladder exists and the origin is not throttled, but its `sourceKbps`
+   is a datacenter measurement (`330000` kbps in the P0 check); only the TV's own EWMA and
+   its `MediaCodec` capabilities can cap what it can hold. Never let "engine wins" override
+   a slow local link.
 3. Badge in the spec column (`SgLabel`, same instrument language):
    `READY · 1080P · 5.7 MBPS` (signal) or `READY · 720P · ORIGIN 1.4 MBPS` (amber) or
    `4K AVAILABLE · +12S` (amber, when only vidfast can serve 2160). A **declared-only** row

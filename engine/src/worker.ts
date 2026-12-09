@@ -412,7 +412,8 @@ function guaranteedRung(
 ): number | null {
   let best: number | null = null
   for (const v of variants) {
-    if (v.tier !== 'measured') continue
+    // rung 0 = an audio-only #EXT-X-STREAM-INF with no RESOLUTION; it must never win.
+    if (v.tier !== 'measured' || v.rung <= 0) continue
     if (v.kbps < (RUNG_FLOOR_KBPS[v.rung] ?? 0)) continue
     if (originKbps !== null && originKbps * 0.85 < v.kbps) continue
     if (best === null || v.rung > best) best = v.rung
@@ -536,7 +537,36 @@ export default {
         return json({ error: 'no valid results' }, 400)
       }
 
+      // A re-resolve is authoritative for that (title, backend, tier): a rung that
+      // disappeared from the new master must not survive as a stale row with a dead URL.
+      // cinesrc mints a new UUID per resolve, so ON CONFLICT alone leaves orphans.
+      const variantScopes = new Map<
+        string,
+        { tmdbId: number; stype: string; season: number; episode: number; backend: string; tier: string }
+      >()
+      for (const v of validVariants) {
+        const stype = String(v.type ?? 'movie').slice(0, 8)
+        const scope = {
+          tmdbId: Number(v.tmdbId),
+          stype,
+          season: stype === 'tv' ? Number(v.season ?? 0) || 0 : 0,
+          episode: stype === 'tv' ? Number(v.episode ?? 0) || 0 : 0,
+          backend: String(v.backend ?? 'unknown').slice(0, 32),
+          tier: String(v.tier ?? 'measured') === 'declared' ? 'declared' : 'measured',
+        }
+        variantScopes.set(
+          `${scope.tmdbId}|${scope.stype}|${scope.season}|${scope.episode}|${scope.backend}|${scope.tier}`,
+          scope,
+        )
+      }
       const statements: D1PreparedStatement[] = [
+        ...[...variantScopes.values()].map((s) =>
+          env.DB.prepare(
+            `DELETE FROM stream_variants
+             WHERE tmdb_id = ? AND media_type = ? AND season = ? AND episode = ?
+               AND backend = ? AND source_tier = ?`,
+          ).bind(s.tmdbId, s.stype, s.season, s.episode, s.backend, s.tier),
+        ),
         ...valid.map((r) =>
           env.DB.prepare(
             'INSERT INTO probe_history (provider_id, level, ok, http_status, latency_ms, detail, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -622,6 +652,7 @@ export default {
           const sbackend = String(v.backend ?? 'unknown').slice(0, 32)
           const codecs = String(v.codecs ?? '').slice(0, 64)
           const rung = Number(v.rung) || 0
+          const kbps = Number(v.kbps ?? 0) || 0
           return env.DB.prepare(
             `INSERT INTO stream_variants
                (tmdb_id, media_type, season, episode, backend, variant_key, standard_rung,
@@ -639,7 +670,9 @@ export default {
             sseason,
             sepisode,
             sbackend,
-            `${rung}|${codecs}`,
+            // kbps in the key: two variants at the same rung with absent CODECS (or two
+            // bitrates under the same codec) are distinct and must not overwrite each other.
+            `${rung}|${kbps}|${codecs}`,
             rung,
             Number(v.width ?? 0) || 0,
             Number(v.height ?? 0) || 0,
@@ -914,6 +947,10 @@ export default {
         `SELECT tmdb_id, media_type, MAX(standard_rung) AS rung
          FROM stream_variants
          WHERE checked_at >= datetime('now', '-12 hours')
+           AND source_tier = 'measured'
+           AND kbps >= CASE standard_rung
+               WHEN 2160 THEN 10000 WHEN 1440 THEN 6000 WHEN 1080 THEN 2500
+               WHEN 720 THEN 800 ELSE 0 END
          GROUP BY tmdb_id, media_type`,
       ).all<{ tmdb_id: number; media_type: string; rung: number }>()
       const rungByTitle = new Map<string, number>()
