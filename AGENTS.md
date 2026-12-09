@@ -106,7 +106,7 @@ final hardware sign-off only.**
 | target | serial | use |
 |---|---|---|
 | PC emulator (`firetv-api28`, Android 9 / API 28, 1920×1080) | `emulator-5554` | dev, QA sweeps, UI/playback iteration |
-| Fire TV AFTMM (Fire OS 7) | `192.168.1.195:5555` | **final sign-off only** |
+| Fire TV AFTMM (mantis; **Android 7.1.2 / API 25**, 32-bit, ~1.79 GB total RAM — measured 2026-12-08) | `192.168.1.195:5555` | **final sign-off only** |
 
 Both can be attached at once, and a bare `adb install` picks the only attached device — so with the
 emulator stopped it would write to the TV. Never use an implicit target:

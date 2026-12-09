@@ -12,7 +12,7 @@ development; the physical TV is reserved for final hardware sign-off.
 |---|---|
 | AVD name | `firetv-api28` |
 | Image | `system-images;android-28;android-tv;x86` |
-| OS | Android 9.0 (Pie) — **exact match for Fire OS 7 on AFTMM** |
+| OS | Android 9.0 (Pie) / API 28 — **not an exact match**: the TV measures `ro.build.version.sdk=25` (Android 7.1.2, Fire OS 6), 32-bit `armeabi-v7a`, ~1.79 GB RAM (2026-12-08) |
 | Form factor | `tv_1080p`, **1920×1080 @ 320 dpi** — matches the TV panel |
 | ABI | x86 (32-bit, same word size as the AFTMM) |
 | RAM / heap | 3072 MB / 384 MB (tuned up from the 1536 MB default) |
