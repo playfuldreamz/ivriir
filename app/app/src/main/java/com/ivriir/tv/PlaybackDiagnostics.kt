@@ -66,7 +66,37 @@ object PlaybackDiagnostics {
                     "load#$loadCount host=$host type=${typeName(mediaLoadData.dataType)} " +
                         "bytes=$bytes ms=$ms mbps=${"%.2f".format(mbps)} " +
                         "bufferMs=$buffer posMs=${player.currentPosition} " +
+                        "track=${mediaLoadData.trackFormat?.width}x${mediaLoadData.trackFormat?.height} " +
                         "rend=$rendition dropped=${player.videoDecoderCounters?.droppedBufferCount ?: -1}",
+                )
+            }
+
+            // ABR steps INSIDE an already-selected adaptive group do not fire onTracksChanged.
+            // onDownstreamFormatChanged is the signal that the loader is now fetching a
+            // different rung, and onLoadStarted gives the track format of the request itself.
+            override fun onDownstreamFormatChanged(
+                eventTime: AnalyticsListener.EventTime,
+                mediaLoadData: MediaLoadData,
+            ) {
+                val f = mediaLoadData.trackFormat
+                Log.i(
+                    TAG,
+                    "downstreamFormat ${f?.width}x${f?.height} codecs=${f?.codecs} " +
+                        "type=${typeName(mediaLoadData.dataType)}",
+                )
+            }
+
+            override fun onLoadStarted(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+            ) {
+                if (mediaLoadData.dataType == C.DATA_TYPE_MANIFEST) return
+                val f = mediaLoadData.trackFormat
+                Log.i(
+                    TAG,
+                    "loadStart track=${f?.width}x${f?.height} " +
+                        "type=${typeName(mediaLoadData.dataType)}",
                 )
             }
 

@@ -2804,7 +2804,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 // A source switch (Quality Menu -> 4K) resumes where the user was; 0 = start.
                 startPositionMs = if (resumeAfterSwitchMs > 0) resumeAfterSwitchMs else request.startPositionMs,
                 onReady = { status = "playing" },
-                onProgress = { pos, dur ->
+                onProgress = { pos, dur, bufAhead ->
                     latestPos = pos
                     latestDur = dur
                     val now = System.currentTimeMillis()
@@ -2829,7 +2829,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             android.util.Log.i(
                                 "IvriirDiag",
                                 "watchdog trigger frozen=3s asked=$asked attempt=$attempt " +
-                                    "backend=${allAttempts.getOrNull(attempt)?.backend}",
+                                    "backend=${allAttempts.getOrNull(attempt)?.backend} buf=${bufAhead}ms",
                             )
                             // A >=1080 contract must never rescue to vixsrc (720 ceiling).
                             if (asked >= 1080) {
@@ -3480,7 +3480,9 @@ private fun NativePlayer(
     subtitles: List<EngineApi.Subtitle>,
     startPositionMs: Long,
     onReady: () -> Unit,
-    onProgress: (Long, Long) -> Unit,
+    // (position, duration, bufferedAheadMs): the watchdog needs the buffer level to tell a
+    // hung fetch (buffer empty) from a decoder stall (buffer non-empty).
+    onProgress: (Long, Long, Long) -> Unit,
     onError: (String) -> Unit,
     onEnded: () -> Unit,
     attemptKey: Int,
@@ -4216,7 +4218,7 @@ private fun NativePlayer(
             // Overwriting it with ABR's current rung turned Auto into a pin (the rail then
             // highlighted 1080p as if chosen) and let a transient dip move the user's target.
             // Decoded state lives in `activeHeight`; the UI presents both.
-            onProgress(position, duration)
+            onProgress(position, duration, (buffered - position).coerceAtLeast(0))
             kotlinx.coroutines.delay(500)
         }
     }
