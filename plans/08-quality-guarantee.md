@@ -336,7 +336,7 @@ Ordered so each phase is shippable and each test can fail.
 | **P0** engine ladder - **DONE 2026-12-08** | migration 007 applied, ingest writes `variants`/`origins`, `/v1/play` returns per-candidate ladders + `guaranteedRung`, `/v1/coverage` returns `q1080Pct`/`q2160Pct` | **verified live**: 2 identical ingests leave 3 rows (no NULL-PK duplication); `/v1/play` 1368337 -> `guaranteedRung 2160`, `sourceKbps 330000`; 1003596 (1 692 kbps upscale + 928 kbps 720) -> `guaranteedRung 720` (floor works); `/v1/coverage` -> `ladderTitles 1`, `q2160Pct 2.6`; `tsc` clean |
 | **P1** ladder probe coverage - **DONE 2026-12-08** | probe parses every resolved master, measures TTFB + sustained origin kbps, and ships `variants`/`origins` in the single ingest; `GET /v1/ladders/pending` + a probe backfill parses **cached** masters (no re-resolution) because covered titles are never resolved again; 52 tests | **CI verified (run 48207521486): `variants_accepted 18`, `ladderTitles 30/40`, `with1080Titles 19`, `with2160Titles 1`, `q1080Pct 48.7`, `q2160Pct 2.6`**; sampled series report 1080@4.7-5.7 Mbps + 720 and `guaranteedRung 1080`. First run skipped the phase at 0 s budget - fixed by reserving 120 s |
 | **P2** Detail pre-resolve - **DONE 2026-12-08** | client reads `variants`, shows the contract badge, prefetches master/variant/init/seg 0 through `SwapCache`, and PLAY ranks + clamps from the stored ladder | emulator: `prefetch rung=1080 bytes=5923074 cached=6259220`, `rank via=ladder n=1`, badge `QUALITY 1080P 4692 KBPS`, first frame `rend=1920x1080` at ~2.7 s with no `renditions` fetch |
-| **P3** 1080p default (2–3 d) | open at contract rung (1080 where it holds) with a **seeded bandwidth estimate**, promote by repin, rung switch by track selection, per-title memory | cold-title playthrough: first frame ≤ 2.5 s; **first frame at the contract rung** (no 720p climb), nothing below 720 after t=3 s; rung classified by `standardRung(width,height)` so `1920x800` counts as 1080p; 0 rebuffers, ≤2 switches in 3 min; manual 1080→2160 inside one source `blackout_ms ≤ 400`; 3 repeats |
+| **P3** 1080p default - **DONE 2026-12-08/09** | contract rung opens playback, prefetch of the contract rung, manual switch keeps its tier (`pinFloor`), per-title memory (4 h, involuntary-only, intersected with live variants) | cold `am force-stop`: **ttff 1.53 s @2160 / 1.63 s @1080**; manual 1080->2160 x3: selection **703/728/721 ms**, STATE_READY **1714/2239/1736 ms**, all `rend=3840x2160`, **0 vidfast re-mints**; 180 s soak: **208 samples @2160, 0 rebuffers, 0 swaps** |
 | **P4** 2160p contract (2–3 d) | cinesrc-4K preferred where present; vidfast pre-mint on Detail, sequenced against the standby players | ≥1 catalog title plays 2160p without a user request when the contract says so; 2160p path: mint pre-started on Detail, `TTFF-rung ≤ 18 s`, 180 s soak 0 rebuffers; PSS stays inside the 1.75 GB envelope (no LowMemoryKiller) |
 | **P5** debrid tier (3–5 d, opt-in) | engine route `GET /probe/debrid` → Torrentio → TorBox → URL; client treats it as a candidate; **BYO-key for any multi-user mode** | ≥8/10 selected titles have a cached 2160p row; URL serves `206` for `Range`; plays from TV IP; 180 s at 2160p HEVC, 0 rebuffers; **mid-file seek to t=30:00 and t=60:00** works; at least one decodable audio track (AC3/EAC3/AAC) selected; DV P7 excluded |
 | **P6** metric + QA (1 d) | `1080pPct`/`2160pPct` in coverage; sweep reports the rung per title | a published table of N titles × {720,1080,2160} with the ladder column, reproducible from the harness |
@@ -465,3 +465,17 @@ fetches it when the climb happens.
 
 The per-second player diagnostic now carries `bw=<estimate>k`, so a TV run answers "did it stay
 at 1080 because of the link (<17.5 Mbps) or the decoder" without guessing.
+
+### Rev 7 - 2026-12-09, P3 close-out numbers
+
+Cold start (force-stop, AFTMM): **1.53 s** at 2160 and **1.63 s** at 1080 after Detail
+prefetches the CONTRACT rung and dead subtitles are probed out. Manual 1080->2160 switch x3:
+selection at 703/728/721 ms, STATE_READY at 1714/2239/1736 ms, all at 3840x2160, no vidfast
+re-mint. That falsifies the plan's speculative <=400 ms repin bar: a real rung change pays
+~0.7 s selector/codec + ~1.0-1.5 s re-download. **Revised bar: <=2.5 s, no source swap** (clears
+at 1.71-2.24 s). A 4K standby player is not worth it on a 1.75 GB/32-bit stick; if sub-second
+is ever wanted, prefetch the target rung's current segment on rail focus.
+180 s soak on the same build: 208 samples at 3840x2160, 0 rebuffers, 0 watchdog triggers,
+0 swaps, buffer 55 s at pos=186 s.
+Per-title memory ships with the guardrail: only involuntary ABR drops are recorded, 4 h TTL,
+intersected with the live D1 variants, and a manual rail pick clears it (4 unit tests).

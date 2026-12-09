@@ -1324,7 +1324,13 @@ private fun DetailScreen(
         runCatching {
             withContext(Dispatchers.IO) {
                 val pb = EngineApi.playback(item.tmdbId, item.type, seasonNumber, episodeNumber)
-                val contract = contractFor(pb)
+                val rawContract = contractFor(pb)
+                val contract0 = rawContract
+                val contract = RungMemory.cap(
+                    contract0.first,
+                    RungMemory.remembered(ctx, item.tmdbId, item.type),
+                    pb.variants.map { it.rung },
+                ) to contract0.second
                 // Prefetch the rung we are about to promise: master, variant playlist, init
                 // map and segment 0, all through SwapCache, so PLAY is a local HIT and the
                 // player's own master read is cached too.
@@ -1464,7 +1470,13 @@ private fun DetailScreen(
                     // The contract comes from the SAME playback response start() already has, so
                     // PLAY cannot race the Detail badge effect (measured: an auto-start path used
                     // to pass 0 because the effect had not finished).
-                    val contract = contractFor(pb)
+                    val rawContract = contractFor(pb)
+                    val contract0 = rawContract
+                    val contract = RungMemory.cap(
+                        contract0.first,
+                        RungMemory.remembered(ctx, item.tmdbId, item.type),
+                        pb.variants.map { it.rung },
+                    ) to contract0.second
                     val climb = climbRungFor(pb)
                     android.util.Log.i(
                         "IvriirDiag",
