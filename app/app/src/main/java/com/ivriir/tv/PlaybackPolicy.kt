@@ -54,12 +54,20 @@ object PlaybackPolicy {
      */
     fun pinFloor(savedHeight: Int?): Pair<Int, Int> {
         val h = savedHeight ?: return 0 to 0
-        if (h >= 2160) return 0 to 0
         if (h <= 0) return 0 to 0
+        // 1080-class floor for 2160 too. `(0,0)` for 4K used to be the rule (a 3840-wide
+        // floor excluded the 1080 the source serves while climbing), but a floor of
+        // (1440,720) keeps 2160 AND 1080 selectable while excluding 720 - which matters on
+        // a cold open: the default WiFi estimate is 3.2 Mbps, x0.7 = 2.24, below a 2.6 Mbps
+        // 720 rung, so without this floor a 4K contract opens at 720p.
         // Width floor is the 4:3 width of the class (1440 for 1080p) so a 1440x1080 or a wide
         // 1920x800 encode qualifies; the height floor 720 excludes a 1280x720 track. The old
         // (1920,1080) floor excluded every wide/4:3 1080 variant and left the player on 720
         // (measured on the TV: 1728x720 after a 1080 source switch).
+        // 1080-class floor for every >=1080 tier, including 2160: it admits both 3840x2160 and
+        // 1920x1080 (the rung a cold open lands on) and excludes 1280x720. Using h*4/3 here
+        // gave 2160 a 2880-wide floor, which re-created the old bug where 1080 was excluded.
+        if (h >= 1080) return 1440 to 720
         return (h * 4 / 3) to 720
     }
 

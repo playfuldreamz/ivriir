@@ -448,3 +448,20 @@ fixed: `LaunchedEffect(request.tmdbId) { SwapCache.clear() }` ran on player entr
 the prefetch Detail had just written - it now clears only when there is no prefetched ladder
 for this episode. Measured after the fix: `prefetch` count 1, `masterCachedBytes=200`,
 `playlists=1` with the key equal to the player's URL, and **0 rebuffers after first frame**.
+
+### Rev 6 - 2026-12-08, cold-open floor for 4K and the first-frame prefetch
+
+`pinFloor(2160)` is now **(1440, 720)**, not `(0,0)`: `(0,0)` left 720 selectable, and with the
+default WiFi estimate (3.2 Mbps x 0.7 = 2.24) a 2.628 Mbps 720 rung wins the cold open. The
+1080-class floor keeps 2160 and 1080 selectable and excludes 720; the old 3840-wide floor was
+the mistake it was protecting against, not 1440. Measured on the emulator with `setQuality 2160`
+on The Odyssey: `bw=2400k` opened at **rend=1920x1080** (not 720), and at `bw=14563k` it stayed
+1080 - 14.5x0.7 = 10.2 < 12.256, so the 4K climb needs ~17.5 Mbps, exactly as predicted.
+
+Detail now prefetches the **first-frame rung** (`min(contract, 1080)`) rather than the contract
+rung: a 6.34 MB 4K segment 0 would be spent on a rung the player is not showing yet, while 1080
+seg 0 (~4 MB) is what the cold open lands on. The 2160 playlist is a few KB and the player
+fetches it when the climb happens.
+
+The per-second player diagnostic now carries `bw=<estimate>k`, so a TV run answers "did it stay
+at 1080 because of the link (<17.5 Mbps) or the decoder" without guessing.

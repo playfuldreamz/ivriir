@@ -89,6 +89,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -1286,7 +1287,10 @@ private fun DetailScreen(
                         masterUrl = master,
                         referer = pb.hlsReferer ?: "",
                         extraHeaders = emptyMap(),
-                        rung = contract.first,
+                        // First-frame rung: with a 2160 contract the player opens at 1080
+                        // (low estimate) and climbs, so 1080 seg 0 is the useful ~4 MB
+                        // prefetch; a 6.34 MB 4K seg 0 would be spent on a rung not shown yet.
+                        rung = if (contract.first >= 1080) 1080 else contract.first,
                     )
                 }
                 contract
@@ -3501,11 +3505,16 @@ private fun NativePlayer(
     val maxRung: Int? = maxOf(openRung ?: 0, climbRung).takeIf { it > 0 }
     // 2160p-class playback needs different buffer/decoder treatment than 720p.
     val wantsUhd = (maxRung ?: 0) >= 1440
+    // Kept so the per-second diag can print the estimate ABR is using: on the TV that number
+    // decides whether a 1080 -> 2160 climb happens (it needs estimate x 0.7 >= the 4K bitrate,
+    // i.e. >= 17.5 Mbps for The Odyssey's 12 256 kbps).
+    val bwMeter = remember(attemptKey) { DefaultBandwidthMeter.Builder(context).build() }
     val exoPlayer = remember(attemptKey) {
         // A standby commit already has a prepared, playing player - adopt it instead of building a
         // fresh one (which would drop the decoded frame the whole handoff exists to preserve).
         adoptedPlayer?.let { it }
             ?: ExoPlayer.Builder(context)
+            .setBandwidthMeter(bwMeter)
             // Buffer generously. Measured on this Fire TV: the cinesrc CDN serves 8 s fMP4
             // segments at ~5.7 Mbps for 1080p, and the WiFi link sits right at that edge, so
             // the default 50 s buffer kept running dry and the ABR flapped 1080p<->720p (each
@@ -4098,6 +4107,7 @@ private fun NativePlayer(
                 android.util.Log.i(
                     "IvriirDiag",
                     "player attempt=$attemptKey backend=$diagBackend " +
+                "bw=${bwMeter.bitrateEstimate / 1000}k " +
                         "host=${diagHost.ifEmpty { "-" }} " +
                         "state=${exoPlayer.playbackState} pwr=${exoPlayer.playWhenReady} " +
                         "pos=${exoPlayer.currentPosition} buf=${exoPlayer.bufferedPosition - exoPlayer.currentPosition} " +

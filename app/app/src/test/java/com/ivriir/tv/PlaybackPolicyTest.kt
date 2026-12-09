@@ -94,10 +94,10 @@ class PlaybackPolicyTest {
     }
 
     @Test
-    fun `4K pin gets no floor so the 1080 it serves while climbing stays eligible`() {
+    fun `4K pin gets the 1080-class floor so 720 is excluded but 1080 stays eligible`() {
         // Measured on the TV: a 3840 floor excluded the 1080 the source served and the frame never
         // left 1920x1080.
-        assertEquals(0 to 0, PlaybackPolicy.pinFloor(2160))
+    assertEquals(1440 to 720, PlaybackPolicy.pinFloor(2160))
     }
 
     @Test
@@ -144,8 +144,13 @@ class PlaybackPolicyTest {
         val (fw, fh) = PlaybackPolicy.pinFloor(1080)
         assertTrue("1920x800 should satisfy the 1080 floor", 1920 >= fw && 800 >= fh)
         assertTrue("a 720 track must NOT satisfy the 1080 floor", !(1280 >= fw && 720 >= fh))
-        // 2160 deliberately has no floor: the measured 4K source serves 1080 first while it
-        // climbs, and a 3840-wide floor excluded that and left the frame at 1080 forever.
-        assertEquals(0 to 0, PlaybackPolicy.pinFloor(2160))
+        // 2160 uses the 1080-class floor, not (0,0): it still admits 1080 (the rung a cold
+        // open lands on) but excludes 720, which a 3.2 Mbps default estimate can otherwise
+        // select (2.24 < 2.628). A 3840-wide floor was the old mistake; 1440 is not.
+        val (uw, uh) = PlaybackPolicy.pinFloor(2160)
+        assertEquals(1440 to 720, uw to uh)
+        assertTrue("2160 must stay selectable", 3840 >= uw && 2160 >= uh)
+        assertTrue("1080 must stay selectable", 1920 >= uw && 1080 >= uh)
+        assertTrue("720 must be excluded", !(1280 >= uw && 720 >= uh))
     }
 }
