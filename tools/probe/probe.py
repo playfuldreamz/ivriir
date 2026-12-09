@@ -894,6 +894,19 @@ def main(argv: list[str]) -> int:
         variant_rows, origin_rows = enrich_ladders(
             streams, limit=12, budget_seconds=min(100, max(20, remaining() - 30))
         )
+    # Ladder backfill for titles already in the cache: their masters were never parsed, and
+    # re-resolving them costs a browser round trip. Fetch the cached master directly.
+    if args.ingest_url and args.token and phase("ladder backfill"):
+        base_for_backfill = args.ingest_url.rsplit("/v1/", 1)[0]
+        pending = fetch_pending_ladders(base_for_backfill, args.token, limit=30)
+        if pending:
+            v2, o2 = backfill_ladders(
+                pending,
+                limit=12,
+                budget_seconds=min(70, max(20, remaining() - 30)),
+            )
+            variant_rows += v2
+            origin_rows += o2
     print("--- backends ---")
     for b in backend_results:
         print(f"{'PASS' if b.ok else 'FAIL'}  {b.level:<4} {b.backend:<15} {b.ms:>6}ms  {b.detail}")
@@ -969,6 +982,83 @@ def main(argv: list[str]) -> int:
     if not (stream_ok and backends_ok):
         print("note: some probes missed, data still ingested")
     return 0
+
+
+def fetch_pending_ladders(base: str, token: str, limit: int = 30) -> list[dict]:
+    """Cached portable URLs whose master has never been ladder-parsed."""
+    try:
+        resp = requests.get(
+            f"{base}/v1/ladders/pending?limit={limit}",
+            headers={"x-ingest-token": token},
+            timeout=25,
+            impersonate="chrome",
+        )
+        if resp.status_code != 200:
+            return []
+        return resp.json().get("pending") or []
+    except Exception:  # noqa: BLE001 - a backfill miss must not fail the run
+        return []
+
+
+def backfill_ladders(
+    items: list[dict],
+    limit: int = 12,
+    budget_seconds: int = 60,
+) -> tuple[list[dict], list[dict]]:
+    """Parse cached masters directly (no browser): ~1 s per title, one origin sample.
+
+    Needed because a title that is already covered is never re-resolved, so its ladder
+    would otherwise stay unknown forever. This is the cheap half of the fill.
+    """
+    variants: list[dict] = []
+    origins: list[dict] = []
+    started = time.monotonic()
+    checked = 0
+    sess = requests.Session(impersonate="chrome")
+    for item in items:
+        if checked >= limit or time.monotonic() - started > budget_seconds:
+            break
+        url = str(item.get("url") or "")
+        if ".m3u8" not in url.lower().split("?")[0]:
+            continue
+        checked += 1
+        try:
+            master = sess.get(url, timeout=20, headers={"Referer": item.get("referer") or ""})
+            if master.status_code != 200:
+                continue
+            ladder = parse_master_ladder(master.text, url)
+            if not ladder:
+                continue
+            for v in ladder:
+                variants.append({
+                    "tmdbId": int(item["tmdbId"]),
+                    "type": item.get("type", "movie"),
+                    "season": int(item.get("season") or 0),
+                    "episode": int(item.get("episode") or 0),
+                    "backend": item.get("backend", "unknown"),
+                    "rung": v["rung"],
+                    "width": v["width"],
+                    "height": v["height"],
+                    "kbps": v["kbps"],
+                    "codecs": v["codecs"],
+                    "variantUrl": v.get("url", ""),
+                    "tier": "measured",
+                })
+            measurement = measure_origin(sess, ladder[0]["url"], item.get("referer") or "", segments=1)
+            if measurement:
+                origins.append({
+                    "backend": item.get("backend", "unknown"),
+                    "host": urlsplit(url).hostname or "",
+                    "kbps": measurement["kbps"],
+                    "ttfbMs": measurement["ttfb_ms"],
+                })
+        except Exception as exc:  # noqa: BLE001
+            print(f"  backfill miss {item.get('backend')} {item.get('tmdbId')}: {str(exc)[:80]}")
+    print(
+        f"--- backfill: {checked} masters, {len(variants)} rungs, "
+        f"{len(origins)} origin samples ---"
+    )
+    return variants, origins
 
 
 def enrich_ladders(

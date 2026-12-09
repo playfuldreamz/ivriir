@@ -753,6 +753,55 @@ export default {
       })
     }
 
+    // Ladder backfill: cached portable URLs whose master has never been parsed. The probe
+    // fetches these masters directly (no browser resolve), which is how a title that is
+    // already covered gets a ladder without paying for a re-resolution.
+    if (pathname === '/v1/ladders/pending') {
+      const token = request.headers.get('x-ingest-token') ?? ''
+      if (!env.INGEST_TOKEN || token !== env.INGEST_TOKEN) {
+        return json({ error: 'unauthorized' }, 401)
+      }
+      const limit = Math.min(
+        Math.max(Number(new URL(request.url).searchParams.get('limit') ?? '30') || 30, 1),
+        60,
+      )
+      const { results } = await env.DB.prepare(
+        `SELECT c.tmdb_id, c.media_type, c.season, c.episode, c.backend, c.url, c.referer
+         FROM stream_cache c
+         WHERE c.portable = 1 AND c.checked_at >= datetime('now', '-12 hours')
+           AND NOT EXISTS (
+             SELECT 1 FROM stream_variants v
+             WHERE v.tmdb_id = c.tmdb_id AND v.media_type = c.media_type
+               AND v.season = c.season AND v.episode = c.episode
+               AND v.backend = c.backend
+               AND v.checked_at >= datetime('now', '-12 hours')
+           )
+         ORDER BY c.checked_at DESC LIMIT ?`,
+      )
+        .bind(limit)
+        .all<{
+          tmdb_id: number
+          media_type: string
+          season: number
+          episode: number
+          backend: string
+          url: string
+          referer: string | null
+        }>()
+      return json({
+        count: results.length,
+        pending: results.map((r) => ({
+          tmdbId: r.tmdb_id,
+          type: r.media_type,
+          season: r.season,
+          episode: r.episode,
+          backend: r.backend,
+          url: r.url,
+          referer: r.referer,
+        })),
+      })
+    }
+
     // Allow the one other POST route (clients may request a title) through.
     if (request.method !== 'GET' && !(pathname === '/v1/request' && request.method === 'POST')) {
       return json({ error: 'GET only' }, 405)
