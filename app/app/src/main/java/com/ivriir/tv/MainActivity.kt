@@ -2602,6 +2602,15 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     val pfStart = android.os.SystemClock.elapsedRealtime()
                     var prefetchFrom = 0
                     val variantUrl = EngineApi.renditionUrl(s.url, s.referer, height) ?: s.url
+                    // What the mint actually delivered. A 'vidfast 4K' switch that opens at
+                    // 720p is either a 720-top mirror or a pin that did not hold; this tells
+                    // them apart without guessing.
+                    runCatching {
+                        android.util.Log.i(
+                            "IvriirDiag",
+                            "swap-mint asked=${height}p top=${VidfastDirect.topHeight(s.url, s.headers)}p",
+                        )
+                    }
                     val pf = withContext(Dispatchers.IO) {
                         // fetchPlaylist resolves a master if it is handed one, so this is safe even
                         // when renditionUrl returns null.

@@ -126,7 +126,7 @@ $adb = "C:\Users\obose\AppData\Local\Android\Sdk\platform-tools\adb.exe"
 & $adb -s $Serial connect <fire-tv-ip>:5555       # only when signing off on hardware
 & $adb -s $Serial install -r "C:\Users\obose\ivriir-build\app\outputs\apk\release\app-release.apk"
 & $adb -s $Serial shell am start -n com.ivriir.tv/.MainActivity
-# QA deep links
+# Diagnostics only (NOT acceptance - use qa/app_flow.py)
 & $adb -s $Serial shell am start -n com.ivriir.tv/.MainActivity --ei tmdb 157336
 & $adb -s $Serial shell am start -n com.ivriir.tv/.MainActivity --ei tmdb 1399 --es type tv --ei season 2 --ei episode 3 --ei startAt 1295000
 & $adb -s $Serial logcat -s IvriirDiag
@@ -182,16 +182,27 @@ only `stream_cache.portable` rows are served.
 
 ## Playback / quality verification
 
-- Test through the **app's own UI** (Home rows / Search), not only a `--ei tmdb` deep link, with
-  **catalog titles** (Shawshank, Age of Ultron) — recent releases often only have low-bitrate or
-  upscaled renditions, so a "1080p" test against them proves nothing.
-- Read `IvriirDiag`: `rend=` (actual rendition), `cf=` (edge HIT/MISS), `httpSlow`,
-  `rebufferStart`, `warm`.
-- Acceptance: 3-min soak, advance ratio ≥ 0.98, 0 rebuffers, 0 audio underruns, ≤ 2 switches.
-  Quality is only "solved" when `rend=` shows the expected resolution for minutes **and** rebuffers
-  are 0.
-- 1080p works via `SegmentWarmer` (warm the edge, promote after ~12 segments of lead); 720p is the
-  reliable default. 4K is blocked on sources (`plans/05-4k.md`) — do not promise it.
+**Testing contract: [`qa/README.md`](qa/README.md). Enforced by `python qa/verify_run.py <run-dir>`;
+a PASS without a verifier-clean run directory is not a pass.**
+
+- Real app flow only: Home/Search -> title searched in the app's own Search -> Detail -> PLAY (Home
+  *resume* is the only shortcut). `--ei tmdb`, `--ei vidfastPlay`, `--ei qualityAfterMs` and
+  `--ei swapAfterMs` are diagnostics; the verifier rejects acceptance runs that used them.
+- Random cached title, never the same twice in a row; the pool is play-checked (`/v1/play` returns
+  candidates) and search-checked at pick time.
+- **5-minute soak minimum**, zero incidents: `rebufferStart`, `playerError`, `watchdog trigger`,
+  `swap trigger=`, FATAL, ANR, lost pid. `--allow-short` is iteration-only and fails the verifier.
+- Quality is proven by `rend=`, never by a label: 4K means `rend=3840x2160` during the soak. A
+  "1080p" title decoding 1280x720 is a quality failure.
+- Visual evidence is mandatory: screenshot per step + `uiautomator` XML + OCR text under
+  `qa/runs/<ts>/`. **If your model cannot read images, say so before acting** and use the OCR/XML;
+  never describe a screenshot you did not see.
+- A manual quality change must log `apply ui target=` and land (`apply done`); source switches must
+  log `switch ui phase=` / `switch rend`. A silent switch is a bug.
+- Measured baseline (AFTMM, 2026-12-09): native cinesrc 4K (The Odyssey) 300 s, 0 incidents; rail
+  switch 2160->1080 **627 ms**, 1080->2160 **392 ms**, indicator logged both ways. vidfast 4K is
+  offered on 1080-cached titles (`2160p (4K) - vidfast (~12s)`): mint+swap commits with
+  `blackout_ms~1.6 s`, but the last mint opened at 720p - **vidfast 4K playback is not proven**.
 - `GET /v1/coverage`: `coveragePct` = portable cached only; `playablePct` adds `deviceOnly`
   (vixsrc) titles and is the honest number. 2026-12-04: ~67% cached, ~85% playable.
 
@@ -215,7 +226,8 @@ only `stream_cache.portable` rows are served.
      mid-way; a WSL `git` here also reports false "modified" files on clean text files.
   3. Re-add QA hooks from a saved, idempotent script (`.upskill/qa_swap_hook.py`) instead of
      recreating them by hand, and build after EVERY edit, not after a batch.
-- **Measuring a swap:** the D-pad quality menu is not reachable from adb, so use the QA extras:
-  `--ei swapAfterMs N` (auto swap, needs the hook applied), `--ei forceFallback 1` (PixelCopy
-  path). Read results with `qa/logcat_diff.py` / `qa/ui_assert.py`. `blackout_ms` varies
-  1588-3217 between identical runs, so compare repeats, never one run.
+- **Measuring a swap:** the quality rail IS reachable - `qa/app_flow.py` opens the OSD, walks to the
+  QUALITY pill and selects a row, and the app logs `apply ui target=` / `apply done` (rung change)
+  or `switch ui phase=` / `switch rend` (source switch). `--ei swapAfterMs N` and
+  `--ei forceFallback 1` remain diagnostics only. `blackout_ms` varies 1588-3217 between identical
+  runs, so compare repeats, never one run.

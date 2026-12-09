@@ -84,6 +84,42 @@ def focused_text(xml: str) -> str:
     return m.group(1) if m else ""
 
 
+
+def result_rows(xml: str) -> list[str]:
+    """Result titles in on-screen order, paired title -> "YYYY ..." meta line by geometry.
+
+    The engine's /v1/search order is NOT the order the app renders (measured: engine row 0 =
+    The Odyssey, the UI opened Clayface), so the row must come from the screen itself.
+    """
+    nodes = []
+    for m in re.finditer(r"<node[^>]*>", xml):
+        node = m.group(0)
+        tm = re.search(r'text="([^"]*)"', node)
+        bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
+        if tm and bm and tm.group(1).strip():
+            nodes.append((int(bm.group(2)), int(bm.group(1)), tm.group(1).strip()))
+    badges = {"FILM", "SERIES", "TV", "MOVIE", "4K", "HD", "NEW"}
+    rows: list[tuple[int, str]] = []
+    for y, x, text in nodes:
+        if not re.match(r"^\d{4}\s*[\u00b7*]", text):
+            continue
+        above = [
+            n for n in nodes
+            if n[0] < y and y - n[0] < 140
+            and n[2].upper() not in badges
+            and not re.match(r"^\d", n[2])
+            and len(n[2]) > 3
+        ]
+        if above:
+            title_node = max(above, key=lambda n: n[0])
+            rows.append((y, title_node[2]))
+    seen: list[str] = []
+    for _, title in sorted(rows):
+        if title not in seen:
+            seen.append(title)
+    return seen
+
+
 def norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
 
@@ -112,6 +148,7 @@ class Runner:
         self.out = out_dir
         self.step = 0
         self.log: list[str] = []
+        self.launch_cmd = ""
         os.makedirs(out_dir, exist_ok=True)
 
     def adb(self, *args: str, timeout: int = 60) -> str:
@@ -204,6 +241,8 @@ def launch_search(r: Runner) -> None:
     r.adb("shell", "logcat", "-c")
     # `--es screen search` is not a title deep link: the app's own Search screen is opened and the
     # query is typed into the real field, exactly like a user.
+    r.launch_cmd = ("am start -n com.ivriir.tv/.MainActivity "
+                    "--es screen search --ei debugOsd 1")
     r.adb("shell", "am", "start", "-n", "com.ivriir.tv/.MainActivity",
           "--es", "screen", "search", "--ei", "debugOsd", "1")
     time.sleep(4)
@@ -263,42 +302,45 @@ def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int) -> N
         r.key(4, wait=1.8)
     r.log.append(f"ime closed, focus handoff expected; screen={r.texts()[:4]}")
 
-    # Row index was computed at pick time from the engine's own search order (the app renders that
-    # list verbatim), so no guessing and no wrong-row walks.
-    r.log.append(f"row index={row} for tmdb={tmdb}")
-    # Focus is already on the first result (the app hands it there when the field loses focus),
-    # but BACK occasionally lands Home instead. Open, verify Detail, and only then trust it.
-    for _ in range(row):
+    # The IME BACK can land on Home (measured: ENTER then opened TPlayer). Verify we are still on
+    # the app's Search screen; if not, relaunch and retype rather than pressing keys blindly.
+    for _ in range(2):
+        if any("SEARCH" in g.upper() for g in r.texts()):
+            break
+        r.log.append("left the app after IME close; relaunching search")
+        launch_search(r)
+        r.adb("shell", "input", "text", query.replace(" ", "%s"))
+        time.sleep(2.5)
+        if r.ime_shown():
+            r.key(4, wait=1.5)
+    if not any("SEARCH" in g.upper() for g in r.texts()):
+        raise AssertionError(f"not on Search after recovery; screen={r.texts()[:6]}")
+
+    # Row comes from the rendered list (geometry), not from the engine's order.
+    rows = result_rows(r.dump())
+    idx = next((i for i, g in enumerate(rows) if norm(g) == norm(title)), None)
+    r.log.append(f"screen rows={rows[:10]} target={title!r} idx={idx}")
+    if idx is None:
+        r.shot("results-missing")
+        raise AssertionError(f"{title!r} not in rendered results: {rows[:10]}")
+    # IME close hands focus to the first result; move down idx and open.
+    for _ in range(idx):
         r.key(20, wait=0.35)
     got = []
-    for attempt in range(4):
+    for attempt in range(3):
         r.key(23, wait=0.9)
         time.sleep(2.5)
         got = r.texts()
-        joined = " ".join(got).lower()
-        if "play" in joined or f"tmdb {tmdb}" in joined:
+        if any(f"tmdb {tmdb}" in g.lower() for g in got):
             break
-        r.key(20, wait=0.4)  # not open yet: move to the next row and retry
-    # The app's search order can differ from the engine's by a row (measured: "Whalefall" opened
-    # "Whale Fall"). Correct by walking down a bounded number of rows, verifying TMDB each time.
-    for fix in range(3):
-        joined = " ".join(got).lower()
-        if f"tmdb {tmdb}" in joined:
-            r.shot("detail")
-            return "detail"
-        # Product flow: a search result MUST open Detail (which resolves the quality ladder),
-        # then the user presses PLAY. Instant playback here is a flow violation.
-        if "back = exit" in joined or "pause" in joined:
-            r.log.append("FLOW VIOLATION: search result started playback without Detail")
-            r.shot("playing-from-search")
-        r.log.append(f"row fix {fix + 1}: {got[:3]}")
+        r.log.append(f"open retry {attempt + 1}: rows idx={idx} screen={got[:3]}")
         r.key(4, wait=1.4)
         r.key(20, wait=0.4)
-        r.key(23, wait=0.9)
-        time.sleep(2.5)
-        got = r.texts()
-    r.shot("open-failed")
-    raise AssertionError(f"could not open {title!r}: {got[:6]}")
+    if not any(f"tmdb {tmdb}" in g.lower() for g in got):
+        r.shot("detail-mismatch")
+        raise AssertionError(f"opened wrong Detail for {title!r}: {got[:5]}")
+    r.shot("detail")
+
 def play_and_soak(r: Runner, soak_seconds: int, started: bool = False) -> dict:
     if not started:
         r.key(23)  # PLAY on Detail
@@ -333,7 +375,8 @@ def play_and_soak(r: Runner, soak_seconds: int, started: bool = False) -> dict:
     tail = [ln for ln in log.splitlines() if "player attempt=" in ln][-1:] or ["(no player line)"]
     r.shot("soak-end")
     ocr = r.ocr(os.path.join(r.out, f"{r.step:02d}-soak-end.png"))
-    return {"incidents": seen, "tail": tail, "ocr": ocr, "probes": probe}
+    return {"incidents": seen, "tail": tail, "ocr": ocr, "probes": probe,
+            "rend_counts": {h: len(re.findall(rf"rend={h}x", log)) for h in (2160, 1080, 720)}}
 
 
 def switch_quality(r: Runner, target: str) -> dict:
@@ -366,11 +409,14 @@ def switch_quality(r: Runner, target: str) -> dict:
     for _ in range(tgt):
         r.key(20, wait=0.4)
     moves["moves"] = tgt
+    # Only lines produced by THIS switch may be parsed: logcat -d returns history, and the earlier
+    # up-switch report reused the down-switch's 'apply done' line (want=1080) verbatim.
+    log_mark = len(r.adb("shell", "logcat", "-d", "-s", "IvriirDiag"))
     r.shot("rail-on-rung")
     r.key(23)
     indicator_logged = False
     for _ in range(10):
-        if "apply ui target=" in r.adb("shell", "logcat", "-d", "-s", "IvriirDiag"):
+        if "apply ui target=" in r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")[log_mark:]:
             indicator_logged = True
             break
         time.sleep(0.5)
@@ -380,7 +426,7 @@ def switch_quality(r: Runner, target: str) -> dict:
     want = rend = dt = None
     for _ in range(30):
         time.sleep(1)
-        log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
+        log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")[log_mark:]
         done = re.findall(r"apply done want=(\d+) rend=(\d+) dt=(\d+)ms", log)
         if done:
             landed = True
@@ -409,12 +455,17 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--soak-seconds", type=int, default=300)
     ap.add_argument("--prefer-4k", action="store_true")
     ap.add_argument("--title", default=None, help="restrict the pool to this substring")
+    ap.add_argument("--allow-short", action="store_true",
+                    help="iteration only: <300 s soak is NOT acceptance-grade")
     ap.add_argument("--out", default=os.path.join(ROOT, "qa", "runs", time.strftime("%Y%m%d-%H%M%S")))
     args = ap.parse_args(argv)
 
     r = Runner(args.serial, args.out)
     title, query, tmdb, row, max_rung = pick_title(args.prefer_4k, args.title)
-    report: dict = {"title": title, "serial": args.serial, "started": time.strftime("%Y-%m-%d %H:%M:%S")}
+    report: dict = {"title": title, "serial": args.serial,
+                    "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "args": {k: v for k, v in vars(args).items()}}
+    r.launch_cmd = ""
     try:
         launch_search(r)
         opened = search_and_open(r, query, title, tmdb, row)
@@ -434,7 +485,11 @@ def main(argv: list[str]) -> int:
             report["result"] = "FAIL"
             report["reason"] = "quality switch never landed"
         else:
-            report["result"] = "PASS"
+            if args.soak_seconds < 300 and not args.allow_short:
+                report["result"] = "FAIL"
+                report["reason"] = f"soak {args.soak_seconds}s is below the 300s acceptance bar"
+            else:
+                report["result"] = "PASS"
     except Exception as exc:  # noqa: BLE001
         report["result"] = "FAIL"
         report["reason"] = f"{type(exc).__name__}: {exc}"
@@ -444,6 +499,12 @@ def main(argv: list[str]) -> int:
             pass
 
     report["log"] = r.log
+    report["launch"] = r.launch_cmd
+    shots = [p for p in os.listdir(r.out) if p.lower().endswith(".png")]
+    ocr_lines = (report.get("soak", {}).get("ocr") or [])
+    for k in ("switch", "switch_down", "switch_up"):
+        ocr_lines = ocr_lines + ((report.get(k) or {}).get("ocr_switch") or [])
+    report["evidence"] = {"shots": len(shots), "ocr_lines": len(ocr_lines)}
     report["out"] = r.out
     with open(os.path.join(r.out, "report.json"), "w") as fh:
         json.dump(report, fh, indent=1)

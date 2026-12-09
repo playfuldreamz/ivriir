@@ -1,65 +1,66 @@
-# qa/ — device test harness
+# QA contract — read this before testing Ivriir
 
-Two rules drive everything here: **never guess the target**, and **never test a stale APK**.
+**Any agent, any harness.** If you are about to claim Ivriir works, this file is the acceptance
+test. `qa/verify_run.py` enforces it; a PASS without a verifier-clean run directory is not a pass.
 
-## Files
+## Non-negotiable rules
 
-| file | purpose |
+1. **Real app flow only.** Home/Search → search the title in the app's own Search screen → open
+   Detail → PLAY (or the Home *resume* row). Never launch with `--ei tmdb`, `--ei vidfastPlay`,
+   `--ei vidfastProbe` or `--ei qualityAfterMs` for an acceptance run. Those are diagnostics and
+   the verifier rejects a run whose recorded launch used them.
+2. **Random title, never the same twice in a row** (the harness persists the last title in
+   `qa/.last_title.json`). The pool is verified at pick time: engine-covered **and** `/v1/play`
+   returns candidates **and** the title is findable at a known row in `/v1/search`.
+3. **5 minutes minimum** (`--soak-seconds 300`) with zero incidents before claiming PASS.
+   Incidents: `rebufferStart`, `playerError`, `watchdog trigger`, `swap trigger=`, `FATAL`, `ANR`,
+   or the player pid disappearing. `--allow-short` exists for iteration only and the verifier
+   rejects short runs.
+4. **Quality must be proven, not asserted.** Read `rend=` from the player line. A 4K claim needs
+   `rend=3840x2160` during the soak, or a switch whose `apply done want=2160 rend=2160`.
+   A "1080p" title whose decode is `1280x720` is a FAIL for the quality claim.
+5. **Visual evidence is mandatory.** Every run keeps a screenshot per step plus `uiautomator` XML
+   under `qa/runs/<ts>/`. Claiming a UI behaviour needs the screenshot; claiming focus/labels needs
+   the XML. **If your model cannot read images, say so up front** and use the OCR text
+   (`qa/ocr.ps1`) plus the XML; never describe a screenshot you did not see.
+6. **Switch indicator.** A manual quality change must log `apply ui target=` and land
+   (`apply done`) — or, for a source switch, `switch ui phase=` and `switch rend`. A silent switch
+   is a bug, not a pass.
+7. **Deploy is not verification.** Probe the already-deployed engine; batch engine deploys.
+
+## Running it
+
+```powershell
+# acceptance (5 min, random cached title, real search flow)
+python qa/app_flow.py --serial <fire-tv-ip>:5555 --soak-seconds 300 --out qa/runs/<ts>
+
+# 4K acceptance (picks a title whose measured ladder has 2160)
+python qa/app_flow.py --serial <ip>:5555 --soak-seconds 300 --prefer-4k --out qa/runs/<ts>
+
+# a specific title while debugging
+python qa/app_flow.py --serial <ip>:5555 --soak-seconds 60 --title Gallerist --allow-short
+```
+
+Then, always:
+
+```powershell
+python qa/verify_run.py qa/runs/<ts>
+```
+
+`verify_run.py` exits non-zero and prints the exact violation when a run is not acceptance-grade.
+
+## What a run directory must contain
+
+| file | meaning |
 |---|---|
-| `adb-target.ps1` | `Resolve-AdbTarget` — refuses to pick a device, requires `-AllowPhysical` for a hardware serial |
-| `harness.py` | the adb harness: target guard, build+install freshness proof, screenshots, Home navigation, the `player` diag parser |
-| `smoke_check.py` | the automated 6-step physical-TV sign-off (see `pc-emulator/PARITY.md`) |
-| `logcat_diff.py` | prints only NEW `IvriirDiag` lines since the last run (per-tag cursor in a temp file); `--grep`, `--serial`, `--tags`, `--reset` |
-| `ui_assert.py` | asserts the on-screen UI tree (uiautomator) as pass/fail: named checks + `--contains`; `--list` prints every labelled node. Complementary to a screenshot, not a replacement |
-| `visual-sweep/`, `pc-emulator/` | earlier sweep tooling and the emulator parity/decoder notes |
+| `report.json` | result, args, launch command, soak incidents, switch details, evidence counts |
+| `report.md` | human summary |
+| `NN-<step>.png` | screenshot per step (search, results, detail/playing, soak end, rail, switching) |
+| `report.json: evidence` | shot count and OCR lines, so a verifier does not have to trust prose |
 
-## Target
+## Findings are part of the test
 
-A script that does not name its target throws. Day to day:
-
-```powershell
-$env:IVRIIR_ADB_TARGET = 'emulator-5554'
-```
-
-Physical sign-off only, deliberately:
-
-```powershell
-py qa\smoke_check.py --target 192.168.1.195:5555 --allow-physical
-```
-
-## harness.py commands
-
-```
-py qa\harness.py check                     # build, install, prove the device runs THIS build
-py qa\harness.py home                      # fresh launch, screenshot Home
-py qa\harness.py find "Breaking Bad"       # locate a card by title (from contentDescription), open it
-py qa\harness.py play <tmdb> --native      # play through ExoPlayer, sample the player line
-py qa\harness.py screenshot name           # raw-bytes screenshot
-```
-
-## Reading the log during a swap
-
-A swap writes dozens of `IvriirDiag` lines per second, so the one line that changed scrolls
-away. Run the diff before and after an action and read only the delta:
-
-```powershell
-py qa\logcat_diff.py --serial emulator-5554          # new lines since last call
-py qa\logcat_diff.py --serial emulator-5554 --grep swap
-py qa\logcat_diff.py --serial emulator-5554 --reset  # forget the cursor
-```
-
-## Traps this harness exists to avoid
-
-- **Stale APK.** Gradle reports `assembleRelease` UP-TO-DATE and leaves the old APK, so an install
-  silently reuses a build hours old and a working fix looks broken. `install_fresh` deletes the APK
-  first, rebuilds, then compares build *age* on the device with the APK's. It compares ages, not
-  timestamps, because the device clock and host mtime are in different zones.
-- **Corrupt screenshots.** PowerShell `>` re-encodes the byte stream. Use `exec-out` raw bytes with
-  a PNG-signature check (`dev.shot`).
-- **Blind navigation.** `input tap` does not move Compose TV focus on this build; it is D-pad only.
-  Cards carry `contentDescription`, so `find_card` reads a whole row per accessibility dump instead
-  of opening each card to learn its title.
-- **Log-only stall misreads.** `IvriirDiag` emits one `player ...` line per second; parse that, not
-  the segment-load lines, which go silent while the buffer is full.
-- **Restored Search screen.** The app reopens on its last screen; the Search text field swallows
-  keys, so `launch_home` BACKs out until the Home grid is visible.
+Watching a flow is not only asserting its goal. Every run reports what it *saw*: a documentary
+result instead of the film, a keyboard that swallows the D-pad, a fallback WebView player, a
+`FAILED` switch phase. Those go in `report.json: log` (the harness already records them) and the
+verifier requires the log to be present, not empty.
