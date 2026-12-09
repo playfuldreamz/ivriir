@@ -98,8 +98,11 @@ only after the user asks. Default is 720 by construction.
 | Dolby Vision | `DVHE.STN`, `DVHE.STH`, `DVAV.SER` decoders present (profiles not declared in XML) | DV **Profile 7** (dual-layer) support is unverified → treat as a filter, not a fact (§6) |
 
 Consequence: the memory budget for "two standby players + a 12–16 s WebView pre-mint + 4K buffer" is
-tighter than planned. Sequence the pre-mint against the standby players, and keep the 4K buffer
-profile short (already 30/60 s in the client).
+tighter than planned. Sequence the pre-mint against the standby players, keep the 4K buffer
+profile short (already 30/60 s in the client), and **`destroy()` the WebView as soon as the
+vidfast token is captured** (detach from its parent too) rather than holding it until Detail
+exits: on 32-bit `armeabi-v7a` with API 25, virtual-address fragmentation hurts as much as
+the physical RAM ceiling.
 
 
 
@@ -139,7 +142,7 @@ From `quality-seamless-player.md` (verified at the 1.5.1 tag):
   track groups exist from the multivariant playlist alone.
 - **"Preload N variants of one item": NO first-party API in 1.5.1.** `PreloadConfiguration` is
   next-*item* preloading; `PreCacheHelper` is 1.8.0. `PreloadMediaSource` works per source (one per
-  rung), but each is a prepared `MediaPeriod` in memory — risky on a 2 GB box with two standby
+  rung), but each is a prepared `MediaPeriod` in memory — risky on the measured 1.75 GB box with two standby
   players already.
 - **A rung switch today costs a re-mint + source swap (~1–3 s blackout), not a decode change.** If the
   variant URL is known up front, a switch is a `setMediaItem`/`setTrackSelectionParameters` repin —
@@ -193,10 +196,17 @@ contract(title, device) = highest rung R such that
 
 ### 4.1 Engine: know the ladder (P0/P1)
 
-1. **Schema** `stream_variants` (migration 007):
-   `(tmdb_id, media_type, season, episode, backend, height, width, kbps, codecs, variant_url,
-   checked_at)` PK on the first six + height; index by title. Plus `origin_sample(backend, host,
-   kbps, ttfb_ms, checked_at)` for the measured-throughput half of the contract.
+1. **Schema** `stream_variants` (migration 007, **applied to D1 2026-12-08**):
+   `(tmdb_id, media_type, season, episode, backend, variant_key, standard_rung, width,
+   height, kbps, codecs, variant_url, source_tier, checked_at)`, PK `(…, backend,
+   variant_key)` with `variant_key = "<rung>|<codecs>"`. **Every PK column is NOT NULL**
+   (`kbps`/`codecs` default 0/''): SQLite treats NULLs as distinct inside a PRIMARY KEY,
+   so a nullable component makes `ON CONFLICT` never match and would duplicate the row on
+   every probe run (verified: two identical ingests leave **3** rows, not 6).
+   `standard_rung` is width-aware (`1920x800` = 1080). `source_tier` is
+   `measured|declared`; a declared row (vidsrc.sh) has `variant_url NULL` and is never
+   counted as a measured rung. Plus `origin_sample(backend, host, kbps, ttfb_ms,
+   checked_at)`, PK `(backend, host)`.
 2. **Probe** parses the master after resolving (`#EXT-X-STREAM-INF` → height/width/bandwidth/codecs,
    variant URI), stores every rung, and records the throughput of one segment fetch (the probe
    already downloads segments to warm). This is one function used by both cinesrc and any future
@@ -228,10 +238,16 @@ contract(title, device) = highest rung R such that
    `READY · 1080P · 5.7 MBPS` (signal) or `READY · 720P · ORIGIN 1.4 MBPS` (amber) or
    `4K AVAILABLE · +12S` (amber, when only vidfast can serve 2160). A **declared-only** row
    (vidsrc.sh) shows `1080P · DECLARED`, never a measured MBPS.
-4. **Prefetch, budgeted and cancellable**: media playlist + segment 0 of `guaranteedRung` and of the
-   next rung up, through `SwapCache`'s `CacheDataSource.Factory` (≤6 MB / ≤3 s), so PLAY is a local
-   HIT on the first segment. **The prefetched URL must be the exact string the player will load** —
-   cinesrc mints a new UUID per resolve, so a re-mint is a cache miss by construction.
+4. **Prefetch, budgeted and cancellable** — and in this exact order, because fMP4 needs its
+   init segment before segment 0 can decode:
+   a. the **master** (`hlsUrl`) **through `SwapCache`'s `CacheDataSource.Factory`**, not a
+      plain OkHttp call, so `HlsMediaSource` later gets a `SimpleCache` HIT on the master;
+   b. the guaranteed rung: **media playlist + `#EXT-X-MAP` init segment + segment 0**;
+   c. the next rung up: **media playlist only** (a few KB). Its segment 0 only if budget
+      remains — one cinesrc 4K segment is **6.34 MB**, so "1080 + 2160 segment 0" already
+      blows a 6 MB budget (measured; see §2.2).
+   **The prefetched URLs must be the exact strings the player will load** — cinesrc mints a
+   new UUID per resolve, so a re-mint is a cache miss by construction.
 5. **Pre-mint 2160p only when the contract says 2160 exists** — and start it here, not on PLAY:
    cinesrc-4K needs nothing (same master), vidfast needs the 12–16 s WebView mint, so mint it while
    the user reads the synopsis (keyed by title+episode; discard on exit). On this 1.75 GB device do
@@ -251,6 +267,13 @@ contract(title, device) = highest rung R such that
   `setInitialBitrateEstimate(...)` from Detail's measured prefetch throughput (and the per-host
   EWMA), and/or hold a short initial selection override on `guaranteedRung` for the first ~3 s, then
   release it to ABR. Without this, the prefetch is wasted: the player picks 720p and fetches it.
+  **Two traps:** the real default for US WiFi is **3.2 Mbps** (country group 1), not 1 Mbps —
+  3.2 × 0.7 = 2.24, still short of 5.7; and `Builder.setInitialBitrateEstimate` only takes
+  effect until `totalElapsedTimeMs >= 2 000` / `512 KB` transferred, so a **shared singleton
+  meter keeps the previous title's `SlidingPercentile`** and the seed does nothing. Construct a
+  fresh `DefaultBandwidthMeter` per playback (or rely on the override, which is deterministic).
+  Cache reads do not pollute the estimate: `CacheDataSource` reports `isNetwork = false` and
+  `DefaultBandwidthMeter` ignores those (`isTransferAtFullNetworkSpeed`).
 - **Promote after first frame + 20 s buffer** if measured throughput clears the next rung:
   repin (`min = pinFloor(target)`, `max = target`). Same source, same `MediaItem` = no blackout.
 - **Switch a rung without a source swap**: repin the master (above). `setMediaItem` is reserved for
@@ -290,7 +313,7 @@ contract(title, device) = highest rung R such that
 | 12 | **Ladder QA sweep** | re-run the 15-title sweep per tier with the fixed harness, now with a ladder column | M |
 | 13 | **Cache-fill priority by row** | guarantee the *visible* catalogue first, not the whole DB | M |
 | 14 | **Declared-quality provider (vidsrc.sh)** | a pre-playback `[1080p]` label + a second 1080p tier; no browser | M |
-| 15 | **Warm on row hover/focus** | focus on a card is a 400–800 ms signal — enough to start a ladder resolve + HEAD warm | S |
+| 15 | **Warm on row focus (debounced)** | a focused card is a 400–800 ms signal; use a ~700 ms debounce, cancel the in-flight resolve on the next move, and a budgeted `GET` (not HEAD, and only for cacheable extensions) | S |
 
 ---
 
@@ -300,8 +323,8 @@ Ordered so each phase is shippable and each test can fail.
 
 | phase | work | acceptance (must be measured) |
 |---|---|---|
-| **P0** engine ladder (1–2 d) | migration 007, probe parses master + stores rungs, `/v1/play` returns them, `/v1/coverage?height=` | 20 home-row titles have ladders in D1; `q` shows ≥1 rung for ≥18; `1080pPct` and `2160pPct` returned; no client change needed |
-| **P1** ladder probe coverage (1 d) | probe ladder for every resolved title, including cinesrc-4K discovery; origin sample per backend; **vidsrc.sh meta API as a declared-quality row (hit rate measured first, like vidlink at 12%)** | 10/10 freshly probed titles row-present; The Odyssey's `2160@12256` appears in D1; origin Mbps stored for cinesrc; vidsrc declared-1080p hit rate measured over 20 titles |
+| **P0** engine ladder - **DONE 2026-12-08** | migration 007 applied, ingest writes `variants`/`origins`, `/v1/play` returns per-candidate ladders + `guaranteedRung`, `/v1/coverage` returns `q1080Pct`/`q2160Pct` | **verified live**: 2 identical ingests leave 3 rows (no NULL-PK duplication); `/v1/play` 1368337 -> `guaranteedRung 2160`, `sourceKbps 330000`; 1003596 (1 692 kbps upscale + 928 kbps 720) -> `guaranteedRung 720` (floor works); `/v1/coverage` -> `ladderTitles 1`, `q2160Pct 2.6`; `tsc` clean |
+| **P1** ladder probe coverage - **code DONE, CI run pending** | probe parses the master after every resolve, measures TTFB + sustained origin kbps, and ships `variants`/`origins` in the single ingest; `standard_rung` is the shared width-aware classifier; 3 new pytest cases | local proof on a real cinesrc stream: 1 master -> 3 rungs (2160/1080/720) + 1 origin sample; dry-run integrated cleanly (3 masters, 4 rungs, 2 origin samples). **Open:** one real GitHub-Actions run to fill home-row ladders, and the vidsrc.sh declared-row hit rate over 20 titles |
 | **P2** Detail pre-resolve (2 d) | client reads variants, badge, prefetch 1 segment through `SwapCache` | badge text correct for 3 known titles (1080 / 720 / 4K-available); PLAY path has **0 master fetches** (`IvriirDiag`); first segment `cache=true`; ladder-resolve ≤ 600 ms; prefetched URL byte-identical to the player's URL |
 | **P3** 1080p default (2–3 d) | open at contract rung (1080 where it holds) with a **seeded bandwidth estimate**, promote by repin, rung switch by track selection, per-title memory | cold-title playthrough: first frame ≤ 2.5 s; **first frame at the contract rung** (no 720p climb), nothing below 720 after t=3 s; rung classified by `standardRung(width,height)` so `1920x800` counts as 1080p; 0 rebuffers, ≤2 switches in 3 min; manual 1080→2160 inside one source `blackout_ms ≤ 400`; 3 repeats |
 | **P4** 2160p contract (2–3 d) | cinesrc-4K preferred where present; vidfast pre-mint on Detail, sequenced against the standby players | ≥1 catalog title plays 2160p without a user request when the contract says so; 2160p path: mint pre-started on Detail, `TTFF-rung ≤ 18 s`, 180 s soak 0 rebuffers; PSS stays inside the 1.75 GB envelope (no LowMemoryKiller) |
@@ -376,3 +399,21 @@ Also measured this session, for the record: `adb` on the TV — `ro.product.mode
 `4096x2304`, bitrate `1-157286400`, `concurrent-instances max=5`; HEVC max `4096x2176`. Our docs
 said the TV was Fire OS 7 / API 28 — corrected in the repo contract and PARITY.
 
+
+### Rev 3 — 2026-12-08, four implementation traps (verified, fixed, and P0/P1 built)
+
+| # | claim | verdict | change |
+|---|---|---|---|
+| 1 | §4.1 still described the old PK, and a nullable PK component duplicates rows | **CONFIRMED** | §4.1 rewritten to the schema as built: PK `(…, backend, variant_key)`, every PK column NOT NULL, `standard_rung` width-aware, `source_tier measured\|declared`. Proof: two identical ingests leave **3** rows, not 6 |
+| 2 | Detail prefetch misses `#EXT-X-MAP` + the master, and blows its budget on 4K | **CONFIRMED** | §4.2 prefetch is now ordered: master through `CacheDataSource`, then rung = media playlist + init + seg 0, then next rung = playlist only (a single cinesrc 4K segment is 6.34 MB) |
+| 3 | `setInitialBitrateEstimate` is ignored on title #2 if the meter is reused | **CONFIRMED** | seeding only holds until 2 s / 512 KB, and a shared singleton keeps the old `SlidingPercentile`; §4.2 now says fresh meter per playback (or the deterministic ~3 s override), and records the real US-WiFi default (**3.2 Mbps**, not 1) |
+| 4 | lever #15 still said HEAD; §3.2 still said 2 GB; WebView lifecycle | **CONFIRMED** | lever #15 is a debounced budgeted GET; §3.2 says 1.75 GB; §2.4 requires `destroy()` on token capture |
+
+**Built in the same pass (P0 + P1, server-only):** `schema.sql` + `migrations/007-quality-ladder.sql`
+applied to D1 (9 tables, idempotent second run); worker ingest accepts `variants`/`origins`;
+`/v1/play` attaches a ladder + `guaranteedRung`/`declaredRung`/`sourceKbps` per candidate;
+`/v1/coverage` reports `ladderTitles`/`with1080Titles`/`with2160Titles`/`q1080Pct`/`q2160Pct`;
+the probe parses each master and measures TTFB + sustained kbps before the single ingest.
+Deployed worker versions `1062ed3d` then `7ee510fe` (the second with the adjusted rung floors).
+Verification: `workspace/research/p0_verify.py`, `p0_contract.py`, `p1_enrich_check.py`; 50 probe
+tests pass; `tsc --noEmit` clean.

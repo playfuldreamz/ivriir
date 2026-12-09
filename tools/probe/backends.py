@@ -472,3 +472,115 @@ def resolve_with_all(
             continue
         return stamp_streams(got, req)
     return []
+
+# --- Ladder parsing (P1) ---------------------------------------------------------------
+#
+# Everything the client needs to know about quality is already in the master playlist: one
+# `#EXT-X-STREAM-INF` per rendition with RESOLUTION, BANDWIDTH and (usually) CODECS. The probe
+# used to throw all of that away and store only "a URL exists" - so the app could only discover
+# the ladder by fetching the master again at PLAY time. Parse it here, store it per title.
+
+# Mirror of the client's PlaybackPolicy.standardRung: a 1920x800 2.39:1 encode is 1080p, a
+# 3840x1600 4K master is 2160p, a 2592x1080 is 1080p (not 1440p). Height is authoritative when
+# it is close to a standard rung; otherwise width decides.
+RUNGS = (2160, 1440, 1080, 720, 480)
+
+
+def standard_rung(width: int, height: int) -> int:
+    for r in RUNGS:
+        if height and r * 9 // 10 <= height <= r * 11 // 10:
+            return r
+    if width >= 3400:
+        return 2160
+    if width >= 2300:
+        return 1440
+    if width >= 1700:
+        return 1080
+    if width >= 1100:
+        return 720
+    if width >= 700:
+        return 480
+    return height or 0
+
+
+def parse_master_ladder(body: str, master_url: str) -> list[dict]:
+    """Rungs in an HLS master playlist, best first.
+
+    Returns [{width, height, rung, kbps, codecs, url}]. A media playlist (no STREAM-INF)
+    returns []. Duplicate (rung, codecs) pairs collapse to the highest bitrate so a ladder
+    that lists the same rendition twice cannot double-store it.
+    """
+    if "#EXT-X-STREAM-INF" not in body:
+        return []
+    out: list[dict] = []
+    pending: dict | None = None
+    for raw in body.splitlines():
+        line = raw.strip()
+        if line.startswith("#EXT-X-STREAM-INF"):
+            res = re.search(r"RESOLUTION=(\d+)x(\d+)", line)
+            bandwidth = re.search(r"BANDWIDTH=(\d+)", line)
+            codecs = re.search(r'CODECS="([^"]+)"', line)
+            width = int(res.group(1)) if res else 0
+            height = int(res.group(2)) if res else 0
+            pending = {
+                "width": width,
+                "height": height,
+                "rung": standard_rung(width, height) if (width or height) else 0,
+                "kbps": int(bandwidth.group(1)) // 1000 if bandwidth else 0,
+                "codecs": codecs.group(1) if codecs else "",
+            }
+        elif pending is not None and line and not line.startswith("#"):
+            pending["url"] = urljoin(master_url, line)
+            out.append(pending)
+            pending = None
+    best: dict[tuple[int, str], dict] = {}
+    for variant in out:
+        key = (variant["rung"], variant["codecs"])
+        if key not in best or variant["kbps"] > best[key]["kbps"]:
+            best[key] = variant
+    return sorted(best.values(), key=lambda v: (v["rung"], v["kbps"]), reverse=True)
+
+
+def measure_origin(
+    session: requests.Session,
+    variant_url: str,
+    referer: str,
+    segments: int = 2,
+) -> dict | None:
+    """TTFB and sustained throughput of a rendition, measured on real segment bytes.
+
+    Skips the playlist fetch from the throughput number (that is TTFB) and measures only the
+    segment GETs, so a cold CDN miss shows up as low kbps and a high ttfb rather than as one
+    blended meaningless number. Deliberately small: 2 segments is enough to tell 1 Mbps from
+    40 Mbps without costing the probe budget.
+    """
+    import time
+
+    try:
+        t0 = time.monotonic()
+        resp = session.get(variant_url, timeout=20, headers={"Referer": referer})
+        ttfb_ms = int((time.monotonic() - t0) * 1000)
+        if resp.status_code != 200 or "#EXTM3U" not in resp.text:
+            return None
+        segs = [u for u in (urljoin(variant_url, ln.strip()) for ln in resp.text.splitlines()
+                            if ln.strip() and not ln.startswith("#"))]
+        if not segs:
+            return None
+        total_bytes = 0
+        total_s = 0.0
+        for seg in segs[:segments]:
+            started = time.monotonic()
+            r = session.get(seg, timeout=30, headers={"Referer": referer})
+            elapsed = max(time.monotonic() - started, 0.001)
+            if r.status_code not in (200, 206):
+                continue
+            total_bytes += len(r.content)
+            total_s += elapsed
+        if total_bytes == 0 or total_s <= 0:
+            return None
+        return {
+            "kbps": int(total_bytes * 8 / total_s / 1000),
+            "ttfb_ms": ttfb_ms,
+        }
+    except Exception:  # noqa: BLE001
+        return None

@@ -685,3 +685,47 @@ def test_covered_title_gets_no_primary_resolve_but_is_still_reachable(monkeypatc
 def test_live_vidrift_resolves_a_known_title():
     got = VidriftBackend().resolve(ResolveRequest(603, "movie"), __import__("backends").new_session())
     assert got and got[0].url.startswith("http")
+
+
+# ------------------------------------------------------------ ladder parsing (P1)
+
+MASTER_4K = """#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=12256000,RESOLUTION=3840x2160,NAME="4K"
+2160p/playlist.jpg
+#EXT-X-STREAM-INF:BANDWIDTH=5692000,RESOLUTION=1920x1080,CODECS="avc1.640028"
+1080p/playlist.jpg
+#EXT-X-STREAM-INF:BANDWIDTH=2628000,RESOLUTION=1280x720,NAME="720p"
+720p/playlist.jpg
+"""
+
+
+def test_parse_master_ladder_reads_every_rung():
+    got = _b.parse_master_ladder(MASTER_4K, "https://nebula.example/hls/abc/master.m3u8")
+    assert [v["height"] for v in got] == [2160, 1080, 720], "rungs must be best first"
+    assert [v["rung"] for v in got] == [2160, 1080, 720]
+    assert got[0]["kbps"] == 12256
+    assert got[0]["url"] == "https://nebula.example/hls/abc/2160p/playlist.jpg"
+    assert got[1]["codecs"] == "avc1.640028"
+
+
+def test_standard_rung_classifies_cinema_aspect_ratios():
+    # A 2.39:1 1080p encode is 1920x800 and a 4K one is 3840x1608: height-only checks
+    # misread both, which is what the coverage metric and the contract must not do.
+    assert _b.standard_rung(1920, 800) == 1080
+    assert _b.standard_rung(3840, 1608) == 2160
+    assert _b.standard_rung(2592, 1080) == 1080
+    assert _b.standard_rung(1280, 640) == 720
+    assert _b.standard_rung(854, 480) == 480
+
+
+def test_parse_master_ladder_collapses_duplicate_rungs_and_ignores_media_playlists():
+    dup = """#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080
+a/1080.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080
+b/1080.m3u8
+"""
+    got = _b.parse_master_ladder(dup, "https://x/y/master.m3u8")
+    assert len(got) == 1 and got[0]["kbps"] == 5000, "same rung+codecs must keep the best bitrate"
+    media = "#EXTM3U\n#EXT-X-TARGETDURATION:8\n#EXTINF:8,\nseg0.jpg\n"
+    assert _b.parse_master_ladder(media, "https://x/y/v/720p.jpg") == []

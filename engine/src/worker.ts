@@ -388,6 +388,38 @@ async function fetchCatalog(env: Env, perRow = 20): Promise<CatalogTitle[]> {
   return items
 }
 
+/**
+ * The honest rung for a source: the highest stored ladder rung whose declared bitrate
+ * the origin can carry, with a bitrate floor so an upscaled "1080p" (a 1.7 Mbps
+ * rendition) is not sold as 1080p. Measured rows only: a declared row (vidsrc.sh
+ * filename tag) has no bitrate and is reported separately as `declaredRung`.
+ */
+const RUNG_FLOOR_KBPS: Record<number, number> = {
+  // Measured ladders: real 1080p encodes sit at 2 905-5 692 kbps and the upscaled
+  // "1080p" that motivated this floor was 1 692, so 2 500 separates them; real 720p
+  // encodes sit at 1 328-2 628 and the token one was 928, so 800 keeps a genuine 720.
+  // 4K is 12 256 (cinesrc) and 16 220 (vidfast), so 10 000 is a real 4K floor.
+  2160: 10_000,
+  1440: 6_000,
+  1080: 2_500,
+  720: 800,
+  480: 0,
+}
+
+function guaranteedRung(
+  variants: Array<{ rung: number; kbps: number; tier: string }>,
+  originKbps: number | null,
+): number | null {
+  let best: number | null = null
+  for (const v of variants) {
+    if (v.tier !== 'measured') continue
+    if (v.kbps < (RUNG_FLOOR_KBPS[v.rung] ?? 0)) continue
+    if (originKbps !== null && originKbps * 0.85 < v.kbps) continue
+    if (best === null || v.rung > best) best = v.rung
+  }
+  return best
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const { pathname } = new URL(request.url)
@@ -435,15 +467,42 @@ export default {
           backend?: string
           available?: boolean
         }>
+        // The real HLS ladder for a resolved stream (P0). Written per title/episode/
+        // backend so the client can promise a rung without fetching the master at PLAY.
+        variants?: Array<{
+          tmdbId?: number
+          type?: string
+          season?: number
+          episode?: number
+          backend?: string
+          rung?: number
+          width?: number
+          height?: number
+          kbps?: number
+          codecs?: string
+          variantUrl?: string
+          tier?: string
+        }>
+        // Measured origin throughput per backend host (TTFB + sustained kbps).
+        origins?: Array<{
+          backend?: string
+          host?: string
+          kbps?: number
+          ttfbMs?: number
+        }>
       } | null
       const incoming = body?.results
       const incomingBackends = body?.backends
       const incomingStreams = body?.streams
       const incomingCaps = body?.capabilities
+      const incomingVariants = body?.variants
+      const incomingOrigins = body?.origins
       if ((!Array.isArray(incoming) || incoming.length === 0)
         && (!Array.isArray(incomingBackends) || incomingBackends.length === 0)
         && (!Array.isArray(incomingStreams) || incomingStreams.length === 0)
-        && (!Array.isArray(incomingCaps) || incomingCaps.length === 0)) {
+        && (!Array.isArray(incomingCaps) || incomingCaps.length === 0)
+        && (!Array.isArray(incomingVariants) || incomingVariants.length === 0)
+        && (!Array.isArray(incomingOrigins) || incomingOrigins.length === 0)) {
         return json({ error: 'results[] or backends[] or streams[] required' }, 400)
       }
 
@@ -461,8 +520,19 @@ export default {
         (c) => typeof c.backend === 'string' && (c.backend as string).length > 0
           && typeof c.tmdbId === 'number',
       )
+      const validVariants = (Array.isArray(incomingVariants) ? incomingVariants : []).filter(
+        (v) =>
+          typeof v.backend === 'string' && v.backend.length > 0
+          && typeof v.tmdbId === 'number'
+          && typeof v.rung === 'number' && v.rung > 0,
+      )
+      const validOrigins = (Array.isArray(incomingOrigins) ? incomingOrigins : []).filter(
+        (o) => typeof o.backend === 'string' && o.backend.length > 0
+          && typeof o.host === 'string' && o.host.length > 0,
+      )
       if (valid.length === 0 && validBackends.length === 0 && validStreams.length === 0
-        && validCaps.length === 0) {
+        && validCaps.length === 0 && validVariants.length === 0
+        && validOrigins.length === 0) {
         return json({ error: 'no valid results' }, 400)
       }
 
@@ -542,6 +612,59 @@ export default {
             ipBound || s.portable === false ? 0 : 1,
           )
         }),
+        ...validVariants.map((v) => {
+          // variant_key is NOT NULL with no nullable component: SQLite treats NULLs as
+          // distinct inside a PRIMARY KEY, so a nullable kbps/codecs would make ON CONFLICT
+          // never match and duplicate a row on every probe run.
+          const stype = String(v.type ?? 'movie').slice(0, 8)
+          const sseason = stype === 'tv' ? Number(v.season ?? 0) || 0 : 0
+          const sepisode = stype === 'tv' ? Number(v.episode ?? 0) || 0 : 0
+          const sbackend = String(v.backend ?? 'unknown').slice(0, 32)
+          const codecs = String(v.codecs ?? '').slice(0, 64)
+          const rung = Number(v.rung) || 0
+          return env.DB.prepare(
+            `INSERT INTO stream_variants
+               (tmdb_id, media_type, season, episode, backend, variant_key, standard_rung,
+                width, height, kbps, codecs, variant_url, source_tier, checked_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(tmdb_id, media_type, season, episode, backend, variant_key)
+             DO UPDATE SET
+               standard_rung = excluded.standard_rung, width = excluded.width,
+               height = excluded.height, kbps = excluded.kbps, codecs = excluded.codecs,
+               variant_url = excluded.variant_url, source_tier = excluded.source_tier,
+               checked_at = excluded.checked_at`,
+          ).bind(
+            Number(v.tmdbId),
+            stype,
+            sseason,
+            sepisode,
+            sbackend,
+            `${rung}|${codecs}`,
+            rung,
+            Number(v.width ?? 0) || 0,
+            Number(v.height ?? 0) || 0,
+            Number(v.kbps ?? 0) || 0,
+            codecs,
+            String(v.variantUrl ?? '').slice(0, 500) || null,
+            String(v.tier ?? 'measured') === 'declared' ? 'declared' : 'measured',
+            now,
+          )
+        }),
+        ...validOrigins.map((o) =>
+          env.DB.prepare(
+            `INSERT INTO origin_sample (backend, host, kbps, ttfb_ms, checked_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(backend, host) DO UPDATE SET
+               kbps = excluded.kbps, ttfb_ms = excluded.ttfb_ms,
+               checked_at = excluded.checked_at`,
+          ).bind(
+            String(o.backend).slice(0, 32),
+            String(o.host).slice(0, 120),
+            Number(o.kbps ?? 0) || 0,
+            Number(o.ttfbMs ?? 0) || 0,
+            now,
+          ),
+        ),
       ]
       await env.DB.batch(statements)
       // A resolved stream answers any outstanding request for that exact title *and* episode.
@@ -590,6 +713,10 @@ export default {
             String(s.backend ?? '') !== 'vidfast',
         ).length,
         streams_mark_resolved: servableStreams.length,
+        // Ladder rows are how many rungs were stored this run; a run that resolved streams
+        // but stored no rungs means the master parse failed, which must be visible.
+        variants_accepted: validVariants.length,
+        origins_accepted: validOrigins.length,
       })
     }
 
@@ -780,6 +907,27 @@ export default {
       // would call a single-backend series "multi-source" just for having several episodes.
       const cacheWideMulti = [...byTitle.values()].filter((set) => set.size > 1).length
 
+      // Quality coverage (P0): how many of the visible catalogue have a stored 1080p /
+      // 2160p rung. This is the number that makes "guarantee" measurable; `coveragePct`
+      // alone cannot tell a 720p-only title from a 4K one.
+      const { results: ladderRows } = await env.DB.prepare(
+        `SELECT tmdb_id, media_type, MAX(standard_rung) AS rung
+         FROM stream_variants
+         WHERE checked_at >= datetime('now', '-12 hours')
+         GROUP BY tmdb_id, media_type`,
+      ).all<{ tmdb_id: number; media_type: string; rung: number }>()
+      const rungByTitle = new Map<string, number>()
+      for (const row of ladderRows) {
+        rungByTitle.set(`${row.media_type}:${row.tmdb_id}`, row.rung)
+      }
+      let with1080 = 0
+      let with2160 = 0
+      for (const item of catalog) {
+        const rung = rungByTitle.get(`${item.type}:${item.tmdbId}`) ?? 0
+        if (rung >= 1080) with1080++
+        if (rung >= 2160) with2160++
+      }
+
       const perBackend: Record<string, number> = {}
       for (const item of covered) {
         for (const backend of item.backends) perBackend[backend] = (perBackend[backend] ?? 0) + 1
@@ -823,6 +971,13 @@ export default {
         // two-source title is invisible to the home-row number.
         multiSourceCacheWide: cacheWideMulti,
         cacheWideTitles,
+        // Ladder coverage of the SAME catalogue. `ladderTitles` is how many titles have
+        // any stored rung at all, so a 0 here means "never probed", not "720p only".
+        ladderTitles: rungByTitle.size,
+        with1080Titles: with1080,
+        with2160Titles: with2160,
+        q1080Pct: resolvable ? Math.round((with1080 / resolvable) * 1000) / 10 : 0,
+        q2160Pct: resolvable ? Math.round((with2160 / resolvable) * 1000) / 10 : 0,
         perBackend,
         missingTitles: missing,
         unreleasedTitles: unreleased,
@@ -1029,6 +1184,54 @@ export default {
               : null,
       }))
 
+      // Quality contract inputs (P0). Stored by the probe for this exact episode;
+      // empty means "never ladder-probed", which the client must read as unknown, not 720p.
+      const { results: ladderRows } = await env.DB.prepare(
+        `SELECT backend, standard_rung, width, height, kbps, codecs, variant_url, source_tier
+         FROM stream_variants
+         WHERE tmdb_id = ? AND media_type = ? AND season = ? AND episode = ?
+           AND checked_at >= datetime('now', '-12 hours')
+         ORDER BY standard_rung DESC, kbps DESC`,
+      )
+        .bind(id, type, cacheSeason, cacheEpisode)
+        .all<{
+          backend: string
+          standard_rung: number
+          width: number
+          height: number
+          kbps: number
+          codecs: string
+          variant_url: string | null
+          source_tier: string
+        }>()
+      // Origin throughput is measured from the probe machine, so it answers "is this
+      // origin throttled", not "can the TV's link hold it" (the client measures that).
+      const { results: originRows } = await env.DB.prepare(
+        'SELECT backend, kbps FROM origin_sample',
+      ).all<{ backend: string; kbps: number }>()
+      const originKbps = new Map(originRows.map((r) => [r.backend, r.kbps]))
+      const qualityFor = (backend: string) => {
+        const rows = ladderRows.filter((r) => r.backend === backend)
+        const variants = rows.map((r) => ({
+          rung: r.standard_rung,
+          width: r.width,
+          height: r.height,
+          kbps: r.kbps,
+          codecs: r.codecs,
+          variantUrl: r.variant_url,
+          tier: r.source_tier,
+        }))
+        const declared = variants
+          .filter((v) => v.tier === 'declared')
+          .reduce<number | null>((m, v) => Math.max(m ?? 0, v.rung) || null, null)
+        return {
+          variants,
+          guaranteedRung: guaranteedRung(variants, originKbps.get(backend) ?? null),
+          declaredRung: declared,
+          sourceKbps: originKbps.get(backend) ?? null,
+        }
+      }
+
       return json({
         type,
         tmdbId: id,
@@ -1038,7 +1241,12 @@ export default {
         hlsBackend: hls?.backend ?? null,
         hlsMimeType,
         hlsReferer,
-        candidates,
+        // Every candidate carries its own ladder so a failover source's quality is known
+        // before the client switches to it.
+        candidates: candidates.map((c) => ({ ...c, ...qualityFor(c.backend) })),
+        // The primary source's contract at top level (the client should not have to know
+        // which candidate is primary to render the badge).
+        ...qualityFor(hls?.backend ?? candidates[0]?.backend ?? ''),
         // Fallback target: the provider's OWN watch page. Loading the bare embed in a WebView
         // often renders the player chrome with no video, because the site normally posts a
         // grant token into the iframe; the watch page does that itself.

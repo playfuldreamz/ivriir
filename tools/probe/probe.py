@@ -24,7 +24,7 @@ import os
 import sys
 import time
 from dataclasses import asdict, dataclass
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from curl_cffi import requests
 
@@ -33,6 +33,8 @@ from backends import (
     BrowserBackend,
     ResolveRequest,
     StreamUrl,
+    measure_origin,
+    parse_master_ladder,
     resolve_with_all,
     stamp_streams,
 )
@@ -882,6 +884,14 @@ def main(argv: list[str]) -> int:
                 print(f"  capabilities: {playable}/{len(capabilities)} missing titles are "
                       f"device-playable via vixsrc")
 
+    # Ladder + origin measurement (P1). Runs after every resolution phase and before the
+    # single ingest, so the engine receives the ladder in the same payload as the URL.
+    variant_rows: list[dict] = []
+    origin_rows: list[dict] = []
+    if streams and phase("ladders"):
+        variant_rows, origin_rows = enrich_ladders(
+            streams, limit=12, budget_seconds=min(90, max(20, remaining() - 60))
+        )
     print("--- backends ---")
     for b in backend_results:
         print(f"{'PASS' if b.ok else 'FAIL'}  {b.level:<4} {b.backend:<15} {b.ms:>6}ms  {b.detail}")
@@ -917,9 +927,13 @@ def main(argv: list[str]) -> int:
         # Availability-only signals (see probe_device_capabilities); the engine needs these to
         # report what a user can actually play, not just what is cached.
         "capabilities": [asdict(c) for c in capabilities],
+        # Real ladder per title/episode/backend (P1) plus measured origin throughput.
+        # Empty lists are harmless: the engine writes only what it receives.
+        "variants": variant_rows,
+        "origins": origin_rows,
     }
     if not (payload["results"] or payload["backends"] or payload["streams"]
-            or payload["capabilities"]):
+            or payload["capabilities"] or payload["variants"]):
         # Every phase was skipped by the budget (a slow run): nothing to say, and the engine
         # rejects empty payloads - report success so the job is not marked failed.
         print("budget spent before any phase produced data - nothing to ingest")
@@ -953,6 +967,77 @@ def main(argv: list[str]) -> int:
     if not (stream_ok and backends_ok):
         print("note: some probes missed, data still ingested")
     return 0
+
+
+def enrich_ladders(
+    streams: list[StreamUrl],
+    limit: int = 12,
+    budget_seconds: int = 90,
+) -> tuple[list[dict], list[dict]]:
+    """Fetch each resolved master once and record its real ladder + origin throughput.
+
+    Why: the client used to discover the ladder at PLAY time by fetching the master, and
+    the engine stored only "a URL exists" - so a title could be 2160p-capable and the app
+    would still open it at 720p. The ladder is now measured once here and stored per
+    title/episode/backend, which is what lets Detail promise a rung before PLAY.
+
+    Cost per stream: master (a few KB) + the top variant's playlist + one segment.
+    Capped because a cancelled CI run ingests nothing. Progressive MP4 has no ladder;
+    it is skipped rather than recorded as an unknown rung.
+    """
+    variants: list[dict] = []
+    origins: list[dict] = []
+    seen: set = set()
+    started = time.monotonic()
+    checked = 0
+    sess = requests.Session(impersonate="chrome")
+    for s in streams:
+        if checked >= limit or time.monotonic() - started > budget_seconds:
+            break
+        key = (s.media_type, int(s.tmdb_id), s.season or 0, s.episode or 0, s.backend)
+        if key in seen:
+            continue
+        seen.add(key)
+        if ".m3u8" not in s.url.lower().split("?")[0]:
+            continue
+        checked += 1
+        try:
+            master = sess.get(s.url, timeout=20, headers={"Referer": s.referer or ""})
+            if master.status_code != 200:
+                continue
+            ladder = parse_master_ladder(master.text, s.url)
+            if not ladder:
+                continue
+            for v in ladder:
+                variants.append({
+                    "tmdbId": int(s.tmdb_id),
+                    "type": s.media_type,
+                    "season": s.season or 0,
+                    "episode": s.episode or 0,
+                    "backend": s.backend,
+                    "rung": v["rung"],
+                    "width": v["width"],
+                    "height": v["height"],
+                    "kbps": v["kbps"],
+                    "codecs": v["codecs"],
+                    "variantUrl": v.get("url", ""),
+                    "tier": "measured",
+                })
+            measurement = measure_origin(sess, ladder[0]["url"], s.referer or "", segments=1)
+            if measurement:
+                origins.append({
+                    "backend": s.backend,
+                    "host": urlsplit(s.url).hostname or "",
+                    "kbps": measurement["kbps"],
+                    "ttfbMs": measurement["ttfb_ms"],
+                })
+        except Exception as exc:  # noqa: BLE001 - a ladder miss must not fail the run
+            print(f"  ladder miss {s.backend} {s.tmdb_id}: {str(exc)[:80]}")
+    print(
+        f"--- ladders: {checked} masters parsed, {len(variants)} rungs, "
+        f"{len(origins)} origin samples ---"
+    )
+    return variants, origins
 
 
 if __name__ == "__main__":

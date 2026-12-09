@@ -79,3 +79,41 @@ CREATE TABLE IF NOT EXISTS stream_requests (
 );
 CREATE INDEX IF NOT EXISTS idx_stream_requests_pending
   ON stream_requests(resolved_at, requested_at);
+
+-- Stream variants (P0): the real HLS ladder per title/episode/backend, measured by the probe.
+-- Why: the client used to discover quality at PLAY time (fetch the master, rank candidates, then
+-- re-mint). Storing it turns "guaranteed rung" into a server fact the Detail screen can show
+-- before playback.
+-- variant_key is deliberately NOT NULL: SQLite treats NULLs as distinct inside a PRIMARY KEY, so a
+-- nullable component (kbps/codecs) would make ON CONFLICT never match and duplicate the row on
+-- every probe run. Key = "<rung>|<codecs>", e.g. "1080|avc1.640028".
+CREATE TABLE IF NOT EXISTS stream_variants (
+  tmdb_id INTEGER NOT NULL,
+  media_type TEXT NOT NULL,
+  season INTEGER NOT NULL DEFAULT 0,
+  episode INTEGER NOT NULL DEFAULT 0,
+  backend TEXT NOT NULL,
+  variant_key TEXT NOT NULL,
+  standard_rung INTEGER NOT NULL,        -- 2160/1440/1080/720/480, width-aware
+  width INTEGER NOT NULL DEFAULT 0,
+  height INTEGER NOT NULL DEFAULT 0,
+  kbps INTEGER NOT NULL DEFAULT 0,
+  codecs TEXT NOT NULL DEFAULT '',
+  variant_url TEXT,                      -- NULL for declared-only rows (no playable URL)
+  source_tier TEXT NOT NULL DEFAULT 'measured',  -- 'measured' | 'declared'
+  checked_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (tmdb_id, media_type, season, episode, backend, variant_key)
+);
+CREATE INDEX IF NOT EXISTS idx_stream_variants_lookup
+  ON stream_variants(tmdb_id, media_type, season, episode, standard_rung DESC);
+
+-- Measured origin throughput per backend host: TTFB plus sustained kbps after it. This answers
+-- "is the origin throttled"; the client's own link is measured separately on the device.
+CREATE TABLE IF NOT EXISTS origin_sample (
+  backend TEXT NOT NULL,
+  host TEXT NOT NULL,
+  kbps INTEGER NOT NULL DEFAULT 0,
+  ttfb_ms INTEGER NOT NULL DEFAULT 0,
+  checked_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (backend, host)
+);
