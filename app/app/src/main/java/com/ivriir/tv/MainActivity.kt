@@ -2605,12 +2605,15 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     // What the mint actually delivered. A 'vidfast 4K' switch that opens at
                     // 720p is either a 720-top mirror or a pin that did not hold; this tells
                     // them apart without guessing.
-                    runCatching {
-                        android.util.Log.i(
-                            "IvriirDiag",
-                            "swap-mint asked=${height}p top=${VidfastDirect.topHeight(s.url, s.headers)}p",
-                        )
-                    }
+                    // Compute first, log second: topHeight() performs a network read and throwing
+                    // inside the log expression swallowed the diagnostic entirely.
+                    val mintTop = runCatching {
+                        VidfastDirect.topHeight(s.url, s.headers)
+                    }.getOrDefault(-1)
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "swap-mint asked=${height}p top=${mintTop}p",
+                    )
                     val pf = withContext(Dispatchers.IO) {
                         // fetchPlaylist resolves a master if it is handed one, so this is safe even
                         // when renditionUrl returns null.

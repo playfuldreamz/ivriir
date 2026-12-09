@@ -47,7 +47,7 @@ def engine_search(query: str) -> list[dict]:
     return (engine_get("/v1/search?q=" + urllib.parse.quote(query)) or {}).get("items") or []
 
 
-def cached_movies() -> list[tuple[str, str, int, int, int]]:
+def cached_movies() -> list[tuple[str, str, int, int, int, int | None]]:
     """Titles verified BOTH playable and searchable right now.
 
     `/v1/coverage` alone is not enough: a title can be listed as covered and answer `/v1/play`
@@ -72,7 +72,11 @@ def cached_movies() -> list[tuple[str, str, int, int, int]]:
         if not play.get("candidates"):
             continue
         max_rung = max([int(v.get("rung") or 0) for v in (play.get("variants") or [])] or [0])
-        out.append((item["title"], item["title"], tmdb, idx, max_rung))
+        year = None
+        rd = str(item.get("releaseDate") or "")
+        if re.match(r"^\d{4}", rd):
+            year = int(rd[:4])
+        out.append((item["title"], item["title"], tmdb, idx, max_rung, year))
     return out
 
 
@@ -85,11 +89,11 @@ def focused_text(xml: str) -> str:
 
 
 
-def result_rows(xml: str) -> list[str]:
-    """Result titles in on-screen order, paired title -> "YYYY ..." meta line by geometry.
+def result_rows(xml: str) -> list[tuple[str, int | None]]:
+    """Result (title, year) pairs in on-screen order, paired by geometry.
 
-    The engine's /v1/search order is NOT the order the app renders (measured: engine row 0 =
-    The Odyssey, the UI opened Clayface), so the row must come from the screen itself.
+    Same-named title collisions are real (The Odyssey 1997 series vs 2026 film), so the YEAR comes
+    from the card's meta line and selection must match both.
     """
     nodes = []
     for m in re.finditer(r"<node[^>]*>", xml):
@@ -98,27 +102,31 @@ def result_rows(xml: str) -> list[str]:
         bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
         if tm and bm and tm.group(1).strip():
             nodes.append((int(bm.group(2)), int(bm.group(1)), tm.group(1).strip()))
-    badges = {"FILM", "SERIES", "TV", "MOVIE", "4K", "HD", "NEW"}
-    rows: list[tuple[int, str]] = []
+    side_menu = {"HOME", "SEARCH", "CONTINUE", "TRENDING", "POPULAR", "TOP RATED", "SERIES"}
+    rows: list[tuple[int, str, int | None]] = []
     for y, x, text in nodes:
-        if not re.match(r"^\d{4}\s*[\u00b7*]", text):
+        m = re.match(r"^(\d{4})\s*[\u00b7*]", text)
+        if not m:
             continue
+        year = int(m.group(1))
         above = [
             n for n in nodes
             if n[0] < y and y - n[0] < 140
-            and n[2].upper() not in badges
+            and abs(n[1] - x) < 140           # same card column; badges/menus sit elsewhere
+            and n[2].upper() not in side_menu
             and not re.match(r"^\d", n[2])
             and len(n[2]) > 3
         ]
         if above:
-            title_node = max(above, key=lambda n: n[0])
-            rows.append((y, title_node[2]))
-    seen: list[str] = []
-    for _, title in sorted(rows):
-        if title not in seen:
-            seen.append(title)
+            rows.append((y, max(above, key=lambda n: n[0])[2], year))
+    seen: list[tuple[str, int | None]] = []
+    keys = set()
+    for _, title, year in sorted(rows):
+        key = (title, year)  # same-named titles are different rows (The Odyssey 1997 vs 2026)
+        if key not in keys:
+            keys.add(key)
+            seen.append((title, year))
     return seen
-
 
 def norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
@@ -208,10 +216,10 @@ class Runner:
         return self.adb("shell", "pidof", "com.ivriir.tv").strip()
 
 
-def pick_title(prefer_4k: bool = False, only: str | None = None) -> tuple[str, str, int, int, int]:
+def pick_title(prefer_4k: bool = False, only: str | None = None) -> tuple[str, str, int, int, int, int | None]:
     pool = cached_movies()
     if not pool:
-        return (("The Matrix", "the matrix", 603, 0, 1080))
+        return (("The Matrix", "the matrix", 603, 0, 1080, 1999))
     last = None
     if os.path.exists(STATE):
         try:
@@ -249,7 +257,7 @@ def launch_search(r: Runner) -> None:
     r.shot("search")
 
 
-def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int) -> None:
+def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int, year: int | None = None) -> None:
     r.require("search", "search screen")
 
     # Field is empty thanks to pm clear; type once and verify from the visible text.
@@ -291,55 +299,57 @@ def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int) -> N
         raise AssertionError(f"results never showed {title!r}; screen={r.texts()[:8]}")
     time.sleep(1.0)
     r.shot("results")
-    # The leanback IME steals the D-pad: while it is shown, DOWN/ENTER never reach Compose
-    # (mInputShown=true measured, and the app's own DOWN handler never logged). Wait for it, then
-    # BACK once. Closing it also triggers the app's focus handoff to the first result.
-    for _ in range(10):
-        if r.ime_shown():
+    # The leanback IME can swallow the D-pad even when dumpsys reports it hidden (measured: six
+    # DOWN presses never left the field). One BACK reliably dismisses it; if no IME was open the app
+    # lands Home, so verify and recover by reopening Search and typing the query again.
+    for attempt in range(3):
+        r.key(4, wait=1.5)
+        vis = r.texts()
+        if any("SEARCH" in g.upper() for g in vis):
             break
-        time.sleep(0.5)
-    if r.ime_shown():
-        r.key(4, wait=1.8)
-    r.log.append(f"ime closed, focus handoff expected; screen={r.texts()[:4]}")
-
-    # The IME BACK can land on Home (measured: ENTER then opened TPlayer). Verify we are still on
-    # the app's Search screen; if not, relaunch and retype rather than pressing keys blindly.
-    for _ in range(2):
-        if any("SEARCH" in g.upper() for g in r.texts()):
-            break
-        r.log.append("left the app after IME close; relaunching search")
+        r.log.append(f"back {attempt + 1} left Search ({vis[:3]}); reopening and retyping")
         launch_search(r)
         r.adb("shell", "input", "text", query.replace(" ", "%s"))
         time.sleep(2.5)
-        if r.ime_shown():
-            r.key(4, wait=1.5)
     if not any("SEARCH" in g.upper() for g in r.texts()):
-        raise AssertionError(f"not on Search after recovery; screen={r.texts()[:6]}")
+        raise AssertionError(f"not on Search after IME recovery; screen={r.texts()[:6]}")
 
     # Row comes from the rendered list (geometry), not from the engine's order.
     rows = result_rows(r.dump())
-    idx = next((i for i, g in enumerate(rows) if norm(g) == norm(title)), None)
-    r.log.append(f"screen rows={rows[:10]} target={title!r} idx={idx}")
+    cands = [i for i, (g, y) in enumerate(rows) if norm(g) == norm(title)]
+    idx = next((i for i in cands if year and rows[i][1] == year), cands[0] if cands else None)
+    r.log.append(f"screen rows={rows[:10]} target={title!r} year={year} idx={idx}")
     if idx is None:
         r.shot("results-missing")
         raise AssertionError(f"{title!r} not in rendered results: {rows[:10]}")
-    # IME close hands focus to the first result; move down idx and open.
-    for _ in range(idx):
-        r.key(20, wait=0.35)
+    # Open-and-verify scan instead of position math: focus after the IME close is unreliable
+    # (measured: ENTER reached the hero/flavour card, not the list). Walk rows with DOWN and check
+    # the Detail's TMDB id each time; the scan is bounded by the number of rendered rows.
     got = []
-    for attempt in range(3):
-        r.key(23, wait=0.9)
-        time.sleep(2.5)
+    for attempt in range(min(len(rows) + 2, 10)):
+        r.key(23, wait=0.9)   # open the focused row
+        time.sleep(2.2)
         got = r.texts()
         if any(f"tmdb {tmdb}" in g.lower() for g in got):
+            r.log.append(f"opened target on scan attempt {attempt + 1}")
             break
-        r.log.append(f"open retry {attempt + 1}: rows idx={idx} screen={got[:3]}")
-        r.key(4, wait=1.4)
-        r.key(20, wait=0.4)
+        r.log.append(f"scan {attempt + 1}: opened {got[:2]}, continuing")
+        r.key(4, wait=1.2)    # back to results
+        r.key(20, wait=0.5)   # next row
     if not any(f"tmdb {tmdb}" in g.lower() for g in got):
         r.shot("detail-mismatch")
-        raise AssertionError(f"opened wrong Detail for {title!r}: {got[:5]}")
+        raise AssertionError(f"scan never reached tmdb {tmdb} ({title!r}): {got[:5]}")
     r.shot("detail")
+
+def start_playback(r: Runner) -> None:
+    """Press PLAY and wait for the first player line (no waiting for the soak)."""
+    r.key(23)
+    for _ in range(20):
+        time.sleep(1)
+        if "player attempt=" in r.adb("shell", "logcat", "-d", "-s", "IvriirDiag"):
+            return
+    raise AssertionError(f"PLAY did not start playback; screen={r.texts()[:8]}")
+
 
 def play_and_soak(r: Runner, soak_seconds: int, started: bool = False) -> dict:
     if not started:
@@ -385,22 +395,32 @@ def switch_quality(r: Runner, target: str) -> dict:
     The rail reopens on the current rung, not on Auto (measured: from 1080p a single DOWN went to
     720p), so the delta is computed from the logged labels instead of assuming a fixed offset.
     """
-    r.key(20)   # OSD
-    for _ in range(5):
-        r.key(22, wait=0.4)  # move to the QUALITY pill
-    r.key(23)   # open the rail
-    time.sleep(2)
-    r.shot("rail")
-    log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
-    m = re.search(r"qualitymenu .*labels=(\[[^\]]*\])", log)
-    labels = re.findall(r"([^,\[]+)", m.group(1)) if m else []
-    labels = [x.strip() for x in labels if x.strip()]
+    # The OSD may not reopen on the first try right after a switch (measured: switch-down landed,
+    # switch-up found no rail). Retry the open once before giving up.
+    labels: list[str] = []
+    # Only log lines produced by THIS open count: logcat -d returns history, and a stale
+    # 'qualitymenu' line made the retry believe the rail was open when it was not.
+    log_mark = len(r.adb("shell", "logcat", "-d", "-s", "IvriirDiag"))
+    for attempt in range(3):
+        r.key(20)   # OSD
+        for _ in range(5):
+            r.key(22, wait=0.4)  # move to the QUALITY pill
+        r.key(23)   # open the rail
+        time.sleep(2)
+        r.shot("rail")
+        log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")[log_mark:]
+        m = re.search(r"qualitymenu .*labels=(\[[^\]]*\])", log)
+        if m:
+            labels = [x.strip() for x in re.findall(r"([^,\[]+)", m.group(1)) if x.strip()]
+            break
+        r.log.append(f"rail did not open (attempt {attempt + 1}); retrying")
+        r.key(4, wait=1.0)  # close whatever is open
     tgt = next((i for i, l in enumerate(labels) if l.startswith(target)), None)
     r.log.append(f"rail rows={labels} target={tgt}")
     moves: dict = {"labels": labels, "tgt": tgt, "moves": 0}
     if tgt is None:
-        r.key(23)  # close the rail so the run can continue
-        moves["error"] = "row not found"
+        r.key(4, wait=1.0)  # close whatever is open so the run can continue
+        moves.update({"error": "rail did not open", "landed": False, "indicator_logged": False})
         return moves
     # The rail can open on Auto or on the previously chosen row (both observed on AFTMM), so
     # normalise to the top first: UP at Auto is harmless, then move down by the target index.
@@ -416,7 +436,9 @@ def switch_quality(r: Runner, target: str) -> dict:
     r.key(23)
     indicator_logged = False
     for _ in range(10):
-        if "apply ui target=" in r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")[log_mark:]:
+        new_log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")[log_mark:]
+        # A rung change logs 'apply ui target='; a source switch logs 'switch ui phase='.
+        if "apply ui target=" in new_log or "switch ui phase=" in new_log:
             indicator_logged = True
             break
         time.sleep(0.5)
@@ -461,21 +483,24 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv)
 
     r = Runner(args.serial, args.out)
-    title, query, tmdb, row, max_rung = pick_title(args.prefer_4k, args.title)
+    title, query, tmdb, row, max_rung, year = pick_title(args.prefer_4k, args.title)
     report: dict = {"title": title, "serial": args.serial,
                     "started": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "args": {k: v for k, v in vars(args).items()}}
     r.launch_cmd = ""
     try:
         launch_search(r)
-        opened = search_and_open(r, query, title, tmdb, row)
-        report["soak"] = play_and_soak(r, args.soak_seconds)
+        opened = search_and_open(r, query, title, tmdb, row, year)
         if args.prefer_4k:
-            # Down to 1080p, then back up to 2160p: both directions must land with the indicator.
+            # Switch FIRST, while the OSD is fresh: after a 5-minute soak with the QA OSD pinned the
+            # rail does not reliably reopen. Then soak at the final rung (2160 after the up-switch).
+            start_playback(r)
             report["switch_down"] = switch_quality(r, "1080p")
             report["switch_up"] = switch_quality(r, "2160p")
             report["switch"] = report["switch_up"]
+            report["soak"] = play_and_soak(r, args.soak_seconds, started=True)
         else:
+            report["soak"] = play_and_soak(r, args.soak_seconds)
             report["switch"] = switch_quality(r, "720p")
         incidents = {k: v for k, v in report["soak"]["incidents"].items() if v}
         if incidents:
