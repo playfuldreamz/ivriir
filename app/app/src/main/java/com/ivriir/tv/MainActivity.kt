@@ -2322,6 +2322,9 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // One watchdog decision per attempt: the old separate ladders could each fire once and
     // fight over the same freeze clock. Reset with attemptKey so a new source gets a fresh run.
     var watchdogFired by remember(attempt) { mutableStateOf(false) }
+    // A first frame proves the source is actually rendering; before that, a slow cold open is
+    // expected, not a stall (see the startup grace in the watchdog).
+    var sawFrame by remember(attempt) { mutableStateOf(false) }
     // Timing for the in-flight swap, or null. Emitted exactly once when the swap resolves.
     var swapTiming by remember { mutableStateOf<SwapTiming?>(null) }
     // The attempt index the in-flight swap will install. Only a first frame from THIS attempt
@@ -2773,6 +2776,13 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 diagBackend = current.backend,
                 diagHost = (runCatching { android.net.Uri.parse(current.url).host }.getOrNull() ?: "-"),
                 onFirstFrame = { pos ->
+                    // Re-arm the watchdog clock at the first frame. Without this, the startup
+                    // freeze (pos stayed 0 for ~13 s) carried into playback and the 3 s rule
+                    // fired 0.16 s after the first frame, with 15.8 s buffered (measured
+                    // AFTMM 01:37:36) - swapping away from a source that had just started.
+                    sawFrame = true
+                    stallPos = -1L
+                    stallSince = 0L
                     // Completes the in-flight swap timing, but only when this player IS the swap
                     // target: the outgoing player keeps rendering and fires its own first frame.
                     if (swapTiming != null && attempt == swapTargetAttempt) {
@@ -2831,14 +2841,28 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                         if (pos > stallPos) {
                             stallPos = pos
                             stallSince = now
-                        } else if (PlaybackPolicy.stalled(pos, stallPos, stallSince, now, 3_000)) {
+                        } else if (
+                            // Startup grace: before the first frame a cold origin legitimately
+                            // takes 10-12 s, and a 3 s clock from player creation fired a 14 s
+                            // vidfast mint 2 s BEFORE cinesrc's first load (measured AFTMM
+                            // 00:58:15 mint vs 00:58:17 loadStart). Only a freeze AFTER playback
+                            // started is a stall.
+                            PlaybackPolicy.stalled(
+                                pos, stallPos, stallSince, now,
+                                // Cold cinesrc startup measured 13 s on AFTMM (2160 master at
+                                // t+3, first 1080 segment at t+13, first frame at t+13.3) and a
+                                // 12 s grace fired 1.3 s BEFORE the first frame. 20 s is above
+                                // the measured cold open and still far below 'user thinks it hung'.
+                                if (sawFrame) 3_000L else 20_000L,
+                            )
+                        ) {
                             watchdogFired = true
                             val asked = PlayerPrefs.quality(context)?.takeIf { it > 0 }
                                 ?: request.contractRung
                             resumeAfterSwitchMs = pos
                             android.util.Log.i(
                                 "IvriirDiag",
-                                "watchdog trigger frozen=3s asked=$asked attempt=$attempt " +
+                                "watchdog trigger frozen=${if (sawFrame) 3 else 20}s asked=$asked attempt=$attempt " +
                                     "backend=${allAttempts.getOrNull(attempt)?.backend} buf=${bufAhead}ms",
                             )
                             // A >=1080 contract must never rescue to vixsrc (720 ceiling).

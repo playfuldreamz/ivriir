@@ -105,6 +105,23 @@ object PlaybackDiagnostics {
                 )
             }
 
+            override fun onLoadError(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+                error: java.io.IOException,
+                wasCanceled: Boolean,
+            ) {
+                val host = runCatching {
+                    android.net.Uri.parse(loadEventInfo.uri.toString()).host
+                }.getOrNull() ?: "?"
+                Log.w(
+                    TAG,
+                    "loadError host=$host type=${typeName(mediaLoadData.dataType)} " +
+                        "canceled=$wasCanceled err=${error.javaClass.simpleName}: ${error.message?.take(90)}",
+                )
+            }
+
             override fun onPlayerError(eventTime: AnalyticsListener.EventTime, error: PlaybackException) {
                 Log.w(TAG, "playerError ${error.errorCodeName} ${error.message?.take(120)}")
             }
@@ -134,7 +151,17 @@ object PlaybackDiagnostics {
                             rebufferStartMs = 0
                         }
                         playingSinceMs = now
-                        Log.i(TAG, "state=READY bufferMs=${(player.bufferedPosition - player.currentPosition).coerceAtLeast(0)}")
+                        // Which rungs this runtime master actually exposed. This is the only way to
+                        // tell "ABR stayed at 1080" from "this resolve served a 1080-only master".
+                        val heights = player.currentTracks.groups
+                            .filter { it.type == C.TRACK_TYPE_VIDEO }
+                            .flatMap { g -> (0 until g.length).map { i -> g.getTrackFormat(i).height } }
+                            .distinct()
+                        Log.i(
+                            TAG,
+                            "state=READY bufferMs=${(player.bufferedPosition - player.currentPosition).coerceAtLeast(0)} " +
+                                "tracks=$heights",
+                        )
                     }
                     ExoPlayer.STATE_BUFFERING -> {
                         // Only a rebuffer if we had already been playing; the initial load is not.
