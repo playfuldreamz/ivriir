@@ -168,6 +168,10 @@ class MainActivity : ComponentActivity() {
         // --es screen search: open a screen directly, so a visual QA pass does not have to fight
         // D-pad focus through Home. Currently only "search" is defined.
         val qaScreen = intent?.getStringExtra("screen")
+        // --ei detail 1: send a movie deep link through the real Detail screen (contract + prefetch)
+        // instead of the QA shortcut that builds a Player directly. Needed to test the DEFAULT
+        // unpinned flow on hardware without D-pad-walking the home rows.
+        val qaDetail = (intent?.getIntExtra("detail", 0) ?: 0) > 0
         // --es title <label>: the OSD title for a --es hls stream (visual QA of the player chrome).
         val qaTitle = intent?.getStringExtra("title")
         if (qaVidfastPlay > 0) {
@@ -181,7 +185,7 @@ class MainActivity : ComponentActivity() {
         SwapCache.install(this)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                App(qaTmdb, qaType, qaSeason, qaEpisode, qaStartMs, qaHls, qaRef, qaSwapAfterMs, qaScreen, qaTitle)
+                App(qaTmdb, qaType, qaSeason, qaEpisode, qaStartMs, qaHls, qaRef, qaSwapAfterMs, qaScreen, qaTitle, qaDetail)
             }
         }
     }
@@ -403,6 +407,7 @@ private fun App(
     qaSwapAfterMs: Int = 0,
     qaScreen: String? = null,
     qaTitle: String? = null,
+    qaDetail: Boolean = false,
 ) {
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
     val search = remember { SearchState() }
@@ -448,6 +453,25 @@ private fun App(
     }
 
     LaunchedEffect(qaTmdb) {
+        if (qaTmdb > 0 && qaDetail) {
+            screen = Screen.Detail(
+                item = EngineApi.RowItem(
+                    tmdbId = qaTmdb,
+                    title = "tmdb:$qaTmdb",
+                    year = null,
+                    type = qaType,
+                    rating = null,
+                    poster = null,
+                    backdrop = null,
+                    description = null,
+                ),
+                initialSeason = qaSeason,
+                initialEpisode = qaEpisode,
+                initialPositionMs = qaStartMs.toLong(),
+                autoStart = qaStartMs > 0,
+            )
+            return@LaunchedEffect
+        }
         if (qaTmdb > 0) {
             if (qaType == "tv") {
                 // QA for a series goes through the real path: Detail (with the requested
@@ -3502,7 +3526,14 @@ private fun NativePlayer(
     // climbs 1080 -> 2160 on a segment boundary with no queue reset. A mid-play repin to
     // promote would flush the buffer instead (HlsSampleStreamWrapper sets forceReset=true
     // whenever the selected track list changes - measured as the old 4 s state=2 buf=0 blip).
-    val maxRung: Int? = maxOf(openRung ?: 0, climbRung).takeIf { it > 0 }
+    // A saved preference is a CAP, not just an opening rung: with max = climbRung a device
+    // pinned at 1080 climbed to 2160 anyway (measured on AFTMM: pin=1080, max=2160, rend
+    // 3840x2160 at bw=68 Mbps). Only Auto/contract playback may use the climb ceiling.
+    val maxRung: Int? = if (savedQuality != null) {
+        savedQuality
+    } else {
+        maxOf(contractRung, climbRung).takeIf { it > 0 } ?: openRung
+    }
     // 2160p-class playback needs different buffer/decoder treatment than 720p.
     val wantsUhd = (maxRung ?: 0) >= 1440
     // Kept so the per-second diag can print the estimate ABR is using: on the TV that number
@@ -3707,6 +3738,9 @@ private fun NativePlayer(
     // The rendition actually being decoded. `currentQuality` is the pin/target; the footer shows
     // this, so "1080p requested" and "1080p playing" cannot be confused.
     var activeHeight by remember(attemptKey) { mutableStateOf<Int?>(null) }
+    // Split a manual switch into network time vs decoder time: -1 = no switch in flight.
+    var switchClickMs by remember(attemptKey) { mutableStateOf(0L) }
+    var prevPlaybackState by remember(attemptKey) { mutableStateOf(Player.STATE_IDLE) }
     // A rendition switch flushes/refills the buffer and can produce a single BUFFERING event
     // that is not a real stall. Ignore stalls shortly after a switch, otherwise picking 1080p
     // instantly "proves" 1080p is bad and steps itself back down (observed).
@@ -4170,7 +4204,28 @@ private fun NativePlayer(
             warmPosMs.set(position)
             audioLang = currentAudioLanguage(exoPlayer)
             subsOn = currentSubtitlesOn(exoPlayer)
-            activeHeight = PlaybackPolicy.standardRung(exoPlayer.videoFormat?.width, exoPlayer.videoFormat?.height)
+            val nowRend = PlaybackPolicy.standardRung(
+                exoPlayer.videoFormat?.width,
+                exoPlayer.videoFormat?.height,
+            )
+            if (switchClickMs > 0 && nowRend != activeHeight) {
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "switch rend from=${activeHeight ?: 0} to=${nowRend ?: 0} " +
+                        "dt=${System.currentTimeMillis() - switchClickMs}ms " +
+                        "buf=${exoPlayer.bufferedPosition - exoPlayer.currentPosition}ms",
+                )
+            }
+            if (switchClickMs > 0 && prevPlaybackState == Player.STATE_BUFFERING &&
+                exoPlayer.playbackState == Player.STATE_READY
+            ) {
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "switch ready dt=${System.currentTimeMillis() - switchClickMs}ms rend=${nowRend ?: 0}",
+                )
+            }
+            prevPlaybackState = exoPlayer.playbackState
+            activeHeight = nowRend
             onProgress(position, duration)
             kotlinx.coroutines.delay(500)
         }
@@ -4500,6 +4555,7 @@ private fun NativePlayer(
         exoPlayer.trackSelectionParameters = params.build()
         currentQuality = height
         lastQualityChangeMs = System.currentTimeMillis()
+        switchClickMs = System.currentTimeMillis()
         PlayerPrefs.setQuality(context, height)
         closeMenus()
     }
