@@ -156,6 +156,44 @@ object EngineApi {
         val tier: String,
     )
 
+    /** What a minted URL actually offers: status, playlist kind, and the best resolution. */
+    data class MasterProbe(val http: Int, val kind: String, val maxHeight: Int)
+
+    /**
+     * Probe a freshly minted URL WITH the captured headers. A vidfast mint returns a URL that only
+     * answers for its own Referer/UA/cookies, so a header-less read returns nothing and "topHeight"
+     * silently reported 0 (measured: swap-mint asked=2160p top=0p while the stream decoded 720p).
+     */
+    fun probeMaster(url: String, referer: String?, headers: Map<String, String>): MasterProbe {
+        val body = try {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) " +
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                .apply { if (!referer.isNullOrEmpty()) header("Referer", referer) }
+                .apply {
+                    headers.forEach { (k, v) ->
+                        if (!k.equals("Host", true) && !k.equals("Content-Length", true)) header(k, v)
+                    }
+                }
+                .build()
+            http.newCall(req).execute().use { res ->
+                val text = res.body?.string() ?: ""
+                val kind = when {
+                    text.contains("#EXT-X-STREAM-INF") -> "master"
+                    text.contains("#EXTINF") -> "media"
+                    else -> "unknown"
+                }
+                val heights = Regex("RESOLUTION=\\d+x(\\d+)").findAll(text)
+                    .mapNotNull { it.groupValues[1].toIntOrNull() }
+                    .toList()
+                return MasterProbe(res.code, kind, heights.maxOrNull() ?: 0)
+            }
+        } catch (e: Exception) {
+            return MasterProbe(0, "error", 0)
+        }
+    }
+
     fun renditions(masterUrl: String, referer: String?): List<Rendition> {
         val body = try {
             val req = Request.Builder()

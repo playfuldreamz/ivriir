@@ -2605,15 +2605,33 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     // What the mint actually delivered. A 'vidfast 4K' switch that opens at
                     // 720p is either a 720-top mirror or a pin that did not hold; this tells
                     // them apart without guessing.
-                    // Parse the minted master itself. VidfastDirect.topHeight() returned 0 on this
-                    // box (measured: swap-mint asked=2160p top=0p), which tells us nothing.
-                    val mintTop = runCatching {
-                        EngineApi.renditions(s.url, s.referer).maxOfOrNull { it.height } ?: 0
-                    }.getOrDefault(0)
+                    // Probe the minted URL with its CAPTURED headers and classify the playlist.
+                    // A header-less read returns nothing (measured: top=0p while the stream decoded
+                    // 720p), and a media playlist has no RESOLUTION to read at all.
+                    val probe = withContext(Dispatchers.IO) {
+                        EngineApi.probeMaster(s.url, s.referer, s.headers)
+                    }
                     android.util.Log.i(
                         "IvriirDiag",
-                        "swap-mint asked=${height}p top=${mintTop}p",
+                        "swap-mint asked=${height}p top=${probe.maxHeight}p kind=${probe.kind} http=${probe.http}",
                     )
+                    // Fail BEFORE spinning up a standby decoder when the mint demonstrably cannot
+                    // reach the requested rung. On a 1.75 GB box the decoder instances are precious.
+                    if (probe.kind == "master" && probe.maxHeight in 1 until height) {
+                        switchUi.value = SwitchUi(
+                            heightLabel(height),
+                            SwitchPhase.FAILED,
+                            message = "This source tops out at ${heightLabel(probe.maxHeight)} - staying on current",
+                        )
+                        status = "vidfast tops out at ${heightLabel(probe.maxHeight)} - staying on this source"
+                        android.util.Log.i(
+                            "IvriirDiag",
+                            "switch-failed reason=vidfast_max_${probe.maxHeight} asked=$height",
+                        )
+                        SwapTiming.emit(timing, "aborted")
+                        swapTiming = null
+                        return@launch
+                    }
                     val pf = withContext(Dispatchers.IO) {
                         // fetchPlaylist resolves a master if it is handed one, so this is safe even
                         // when renditionUrl returns null.
@@ -2739,6 +2757,24 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             status = "source found (${got.elapsedMs / 1000}s) - playing..."
                         },
                         onFallback = { reason -> runFallback(reason, cand, handoffPos) },
+                        onRejected = { resolved ->
+                            // B rendered, but below what was asked for: keep the current source
+                            // playing and report a clean failure. Never leaves the user on the
+                            // lower rung with the good player released.
+                            standbyPlayerState = null
+                            switchUi.value = SwitchUi(
+                                heightLabel(height),
+                                SwitchPhase.FAILED,
+                                message = "This source only reached ${heightLabel(resolved)} - staying on current",
+                            )
+                            status = "source only reached ${heightLabel(resolved)} - staying on this source"
+                            android.util.Log.i(
+                                "IvriirDiag",
+                                "switch-failed reason=standby_rung_${resolved} asked=$height",
+                            )
+                            SwapTiming.emit(timing, "aborted")
+                            swapTiming = null
+                        },
                     )
                     coordinator = coord
                     val ok = coord.startStandby(cand, proposedTarget, height)
@@ -2863,6 +2899,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 qaQualityAfterMs = request.qaQualityAfterMs,
                 climbRung = request.climbRung,
                 otherMaxRung = request.otherMaxRung,
+                vidfastPin = vidfastPin,
                 adoptedPlayer = adoptedPlayer,
                 standbyPlayer = standbyPlayerState,
                 standbyVisible = standbyVisible,
@@ -3611,6 +3648,8 @@ private fun NativePlayer(
     climbRung: Int = 0,
     /** Best rung another candidate offers; switch rows appear only when a source has it. */
     otherMaxRung: Int = 0,
+    /** Height requested by a vidfast source switch (0 = none), used to trust an adopted 4K pin. */
+    vidfastPin: Int = 0,
     /** QA only: apply a 2160 switch N ms into playback, through applyQuality (rail path). */
     qaQualityAfterMs: Int = 0,
     /** Shared with PlayerScreen so the quality menu / 4K switch can cancel a hung warm. */
@@ -3795,6 +3834,14 @@ private fun NativePlayer(
                     maxRung?.let { PlaybackPolicy.ceilingFor(it).second } ?: 720,
                 )
                 .setMaxVideoBitrate(maxRung?.let { Int.MAX_VALUE } ?: AUTO_MAX_BITRATE)
+                // A pinned 4K player must OPEN at 4K: ABR starts from the bandwidth estimate
+                // (measured 2400 kbps -> 1280x720) and the user sees a 720 picture after asking
+                // for 4K until it climbs, if it climbs at all.
+                .apply {
+                    if ((savedQuality ?: 0) >= 2160 || vidfastPin >= 2160) {
+                        setForceHighestSupportedBitrate(true)
+                    }
+                }
                 // An explicit pin also sets a MIN floor. Without it ABR downshifted a pinned 1080p
                 // to 720p the instant the player re-buffered after a swap (measured on the TV: the
                 // standby rendered 1080, then a buffering blip left it on 720 for good).
@@ -4214,7 +4261,12 @@ private fun NativePlayer(
             // Report the stream's real ceiling upward: PlayerScreen decides whether vidfast is
             // worth its ~11-13 s mint (only when 4K is wanted AND this stream cannot supply it).
             onStreamMax(streamMax)
-            if (streamMax > 0) {
+            // The ladder in hand may belong to the PREVIOUS source: after a vidfast 4K swap the
+            // rebuilt player still carries cinesrc's 1080 ladder, so the clamp 'proved' a 1080 top
+            // on a minted master that is 2160 (measured: switch-clamp target=2160 streamMax=1080
+            // right after a verified 2160 handoff). Trust the pin for that case.
+            val adopted4k = vidfastPin >= 2160
+            if (streamMax > 0 && !adopted4k) {
                 when {
                     // A UHD preference on a source that tops out below UHD means "4K isn't
                     // available here", so fall back to the smooth default rather than forcing

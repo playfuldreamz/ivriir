@@ -35,10 +35,13 @@ class SwapCoordinator(
     private val onCommitted: (ExoPlayer) -> Unit,
     /** Standby cannot be used: caller must do a plain swap (and may hold a frame). */
     private val onFallback: (reason: String) -> Unit,
+    /** B rendered below the requested rung: keep the current player, release B, report cleanly. */
+    private val onRejected: (resolvedRung: Int) -> Unit = {},
 ) {
     var standbyPlayer: ExoPlayer? = null
         private set
     private var committed = false
+    private var pinnedHeight = 0
 
     /** Last surface size B reported, so the state log says whether it has one at all. */
     private var surfaceSize = "none"
@@ -52,6 +55,7 @@ class SwapCoordinator(
      */
     fun startStandby(candidate: EngineApi.Candidate, startPosMs: Long, height: Int): Boolean {
         if (!allowStandby) return false
+        pinnedHeight = height
         val player = try {
             build(candidate, height)
         } catch (e: Exception) {
@@ -62,8 +66,29 @@ class SwapCoordinator(
         player.addListener(object : Player.Listener {
             override fun onRenderedFirstFrame() {
                 if (committed) return
+                // VERIFY BEFORE COMMIT. B used to be committed here and checked afterwards, so a
+                // 720p B produced 'READY' then 'FAILED' 84 ms later - with A already gone and the
+                // 720p stream left on screen.
+                val fmt = player.videoFormat
+                val resolved = if (fmt != null && fmt.height > 0) {
+                    PlaybackPolicy.standardRung(fmt.width, fmt.height) ?: fmt.height
+                } else 0
+                val target = pinnedHeight
+                if (target > 0 && resolved > 0 && resolved < target) {
+                    committed = true
+                    android.util.Log.w(
+                        TAG,
+                        "standby rejected resolved=${resolved}p target=${target}p - keeping current player",
+                    )
+                    release()
+                    onRejected(resolved)
+                    return
+                }
                 committed = true
-                android.util.Log.i(TAG, "standby firstFrame posMs=${player.currentPosition}")
+                android.util.Log.i(
+                    TAG,
+                    "standby firstFrame posMs=${player.currentPosition} resolved=${resolved}p target=${target}p",
+                )
                 try {
                     android.util.Log.i(TAG, "standby commit enter")
                     onCommitted(player)
@@ -149,12 +174,17 @@ class SwapCoordinator(
                 // and the frame would never climb (measured: a 2160p switch stayed at 1920x1080).
                 val (fw, fh) = PlaybackPolicy.pinFloor(height)
                 if (height > 0) {
-                    trackSelectionParameters = trackSelectionParameters.buildUpon()
+                    val params = trackSelectionParameters.buildUpon()
                         .setMaxVideoSize(height * 16 / 9, height)
                         .setMinVideoSize(fw, fh)
                         .setMaxVideoBitrate(Int.MAX_VALUE)
                         .setForceLowestBitrate(false)
-                        .build()
+                    // A 4K standby opens on its bandwidth estimate (1080 at 2.4 Mbps) and the
+                    // verify-before-commit gate then rejects it before ABR could climb - measured:
+                    // 'standby rejected resolved=1080p target=2160p' on a master that DOES carry 4K
+                    // (swap-mint top=2160p kind=master). Force the top rung while it is offscreen.
+                    if (height >= 2160) params.setForceHighestSupportedBitrate(true)
+                    trackSelectionParameters = params.build()
                 }
             }
     }
