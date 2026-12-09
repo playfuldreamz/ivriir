@@ -500,6 +500,11 @@ private fun App(
                     val best = pb.options.firstOrNull { it.playable } ?: pb.options.firstOrNull()
                     val contract = contractFor(pb)
                     val climb = climbRungFor(pb)
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "candidates=[${pb.candidates.joinToString { "${it.backend}:${it.variants.maxOfOrNull { v -> v.rung } ?: 0}" }}] " +
+                            "hls=${pb.hlsUrl?.takeLast(36)}",
+                    )
                     if (best != null) {
                         screen = Screen.Player(
                             PlayRequest(
@@ -1426,6 +1431,11 @@ private fun DetailScreen(
                     // to pass 0 because the effect had not finished).
                     val contract = contractFor(pb)
                     val climb = climbRungFor(pb)
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "candidates=[${pb.candidates.joinToString { "${it.backend}:${it.variants.maxOfOrNull { v -> v.rung } ?: 0}" }}] " +
+                            "hls=${pb.hlsUrl?.takeLast(36)}",
+                    )
                     val referer = direct?.referer ?: pb.hlsReferer
                     val mime = if (direct != null) "application/x-mpegURL" else pb.hlsMimeType
                     // Prefer the cached source that can deliver the best rendition.

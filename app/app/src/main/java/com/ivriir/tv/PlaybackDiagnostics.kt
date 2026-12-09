@@ -93,9 +93,14 @@ object PlaybackDiagnostics {
             ) {
                 if (mediaLoadData.dataType == C.DATA_TYPE_MANIFEST) return
                 val f = mediaLoadData.trackFormat
+                // Host matters: it is the only way to tell a cinesrc (nebula) 2160 request
+                // from a vidfast (greenkite) one on the same trace.
+                val host = runCatching {
+                    android.net.Uri.parse(loadEventInfo.uri.toString()).host
+                }.getOrNull() ?: "?"
                 Log.i(
                     TAG,
-                    "loadStart track=${f?.width}x${f?.height} " +
+                    "loadStart host=$host track=${f?.width}x${f?.height} " +
                         "type=${typeName(mediaLoadData.dataType)}",
                 )
             }
