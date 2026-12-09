@@ -122,6 +122,21 @@ object PlaybackDiagnostics {
                 )
             }
 
+            override fun onLoadCanceled(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+            ) {
+                val host = runCatching {
+                    android.net.Uri.parse(loadEventInfo.uri.toString()).host
+                }.getOrNull() ?: "?"
+                Log.w(
+                    TAG,
+                    "loadCanceled host=$host type=${typeName(mediaLoadData.dataType)} " +
+                        "track=${mediaLoadData.trackFormat?.width}x${mediaLoadData.trackFormat?.height}",
+                )
+            }
+
             override fun onPlayerError(eventTime: AnalyticsListener.EventTime, error: PlaybackException) {
                 Log.w(TAG, "playerError ${error.errorCodeName} ${error.message?.take(120)}")
             }
@@ -162,6 +177,30 @@ object PlaybackDiagnostics {
                             "state=READY bufferMs=${(player.bufferedPosition - player.currentPosition).coerceAtLeast(0)} " +
                                 "tracks=$heights",
                         )
+                        // Why a rung is/ isn't selectable: support, selection, adaptiveness and
+                        // the live selector bounds. `tracks=[...]` only proves the group exists.
+                        runCatching {
+                            player.currentTracks.groups
+                                .filter { it.type == C.TRACK_TYPE_VIDEO }
+                                .forEachIndexed { gi, g ->
+                                    val rows = (0 until g.length).joinToString(" | ") { i ->
+                                        val f = g.getTrackFormat(i)
+                                        "${f.width}x${f.height}@${f.bitrate} " +
+                                            "${f.codecs} sup=${g.isTrackSupported(i)} " +
+                                            "sel=${g.isTrackSelected(i)}"
+                                    }
+                                    Log.i(
+                                        TAG,
+                                        "trackGroup#$gi adaptive=${g.isAdaptiveSupported()} $rows",
+                                    )
+                                }
+                            val p = player.trackSelectionParameters
+                            Log.i(
+                                TAG,
+                                "trackParams max=${p.maxVideoWidth}x${p.maxVideoHeight} " +
+                                    "maxBr=${p.maxVideoBitrate} min=${p.minVideoWidth}x${p.minVideoHeight}",
+                            )
+                        }
                     }
                     ExoPlayer.STATE_BUFFERING -> {
                         // Only a rebuffer if we had already been playing; the initial load is not.
