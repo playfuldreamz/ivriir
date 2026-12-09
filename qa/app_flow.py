@@ -47,7 +47,7 @@ def engine_search(query: str) -> list[dict]:
     return (engine_get("/v1/search?q=" + urllib.parse.quote(query)) or {}).get("items") or []
 
 
-def cached_movies() -> list[tuple[str, str, int, int]]:
+def cached_movies() -> list[tuple[str, str, int, int, int]]:
     """Titles verified BOTH playable and searchable right now.
 
     `/v1/coverage` alone is not enough: a title can be listed as covered and answer `/v1/play`
@@ -71,7 +71,8 @@ def cached_movies() -> list[tuple[str, str, int, int]]:
         play = engine_get(f"/v1/play?id={tmdb}&type=movie")
         if not play.get("candidates"):
             continue
-        out.append((item["title"], item["title"], tmdb, idx))
+        max_rung = max([int(v.get("rung") or 0) for v in (play.get("variants") or [])] or [0])
+        out.append((item["title"], item["title"], tmdb, idx, max_rung))
     return out
 
 
@@ -170,16 +171,24 @@ class Runner:
         return self.adb("shell", "pidof", "com.ivriir.tv").strip()
 
 
-def pick_title() -> tuple[str, str, int, int]:
+def pick_title(prefer_4k: bool = False, only: str | None = None) -> tuple[str, str, int, int, int]:
     pool = cached_movies()
     if not pool:
-        return (("The Matrix", "the matrix", 603, 0))
+        return (("The Matrix", "the matrix", 603, 0, 1080))
     last = None
     if os.path.exists(STATE):
         try:
             last = json.load(open(STATE)).get("title")
         except Exception:  # noqa: BLE001
             last = None
+    if only:
+        sub = [x for x in pool if only.lower() in x[0].lower()]
+        if sub:
+            pool = sub
+    if prefer_4k:
+        pool4 = [x for x in pool if x[4] >= 2160]
+        if pool4:
+            pool = pool4
     candidates = [x for x in pool if x[0] != last] or pool
     choice = random.choice(candidates)
     json.dump({"title": choice[0]}, open(STATE, "w"))
@@ -327,65 +336,96 @@ def play_and_soak(r: Runner, soak_seconds: int, started: bool = False) -> dict:
     return {"incidents": seen, "tail": tail, "ocr": ocr, "probes": probe}
 
 
-def switch_quality(r: Runner) -> dict:
-    """Open the OSD -> QUALITY rail -> pick a rung; the indicator must appear and the rung land."""
+def switch_quality(r: Runner, target: str) -> dict:
+    """Open the OSD -> QUALITY rail -> move from the CURRENT row to `target` -> OK.
+
+    The rail reopens on the current rung, not on Auto (measured: from 1080p a single DOWN went to
+    720p), so the delta is computed from the logged labels instead of assuming a fixed offset.
+    """
     r.key(20)   # OSD
     for _ in range(5):
         r.key(22, wait=0.4)  # move to the QUALITY pill
     r.key(23)   # open the rail
     time.sleep(2)
     r.shot("rail")
-    rail = r.texts()
-    ocr = r.ocr(os.path.join(r.out, f"{r.step:02d}-rail.png"))
     log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
-    menu = re.search(r"qualitymenu .*labels=(\[[^\]]*\])", log)
-    # The rail opens on the CURRENT row, which is "Auto" for Auto playback: OK there re-applies
-    # Auto and changes nothing (measured: no 'apply done'). Move to the first real rung instead.
-    r.key(20, wait=0.5)
-    r.key(20, wait=0.5)   # pick a rung DIFFERENT from the current one so the indicator must show
+    m = re.search(r"qualitymenu .*labels=(\[[^\]]*\])", log)
+    labels = re.findall(r"([^,\[]+)", m.group(1)) if m else []
+    labels = [x.strip() for x in labels if x.strip()]
+    tgt = next((i for i, l in enumerate(labels) if l.startswith(target)), None)
+    r.log.append(f"rail rows={labels} target={tgt}")
+    moves: dict = {"labels": labels, "tgt": tgt, "moves": 0}
+    if tgt is None:
+        r.key(23)  # close the rail so the run can continue
+        moves["error"] = "row not found"
+        return moves
+    # The rail can open on Auto or on the previously chosen row (both observed on AFTMM), so
+    # normalise to the top first: UP at Auto is harmless, then move down by the target index.
+    for _ in range(4):
+        r.key(19, wait=0.3)
+    for _ in range(tgt):
+        r.key(20, wait=0.4)
+    moves["moves"] = tgt
     r.shot("rail-on-rung")
     r.key(23)
-    # The footer indicator is real but short-lived; uiautomator takes ~2 s per dump. The app logs
-    # its own state change ('apply ui target=') and the landing ('apply done dt='), so assert those.
     indicator_logged = False
     for _ in range(10):
-        log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
-        if "apply ui target=" in log:
+        if "apply ui target=" in r.adb("shell", "logcat", "-d", "-s", "IvriirDiag"):
             indicator_logged = True
             break
         time.sleep(0.5)
     r.shot("switching")
     ocr_switch = r.ocr(os.path.join(r.out, f"{r.step:02d}-switching.png"))
-    # wait for the apply to land (log line is authoritative; UI text is corroboration)
     landed = False
-    for _ in range(25):
+    want = rend = dt = None
+    for _ in range(30):
         time.sleep(1)
         log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
-        if "apply done" in log or "switch ready" in log:
+        done = re.findall(r"apply done want=(\d+) rend=(\d+) dt=(\d+)ms", log)
+        if done:
             landed = True
+            want, rend, dt = (int(x) for x in done[-1])
+            break
+        m2 = re.findall(r"switch rend from=\d+ to=(\d+) dt=(\d+)ms", log)
+        if m2:
+            landed = True
+            rend, dt = (int(x) for x in m2[-1])
+            want = 2160
+            break
+        if "switch ui phase=READY" in log:
+            landed = True
+            want = 2160
             break
         if "apply timeout" in log:
             break
-    return {"rail": rail, "ocr": ocr, "menu": menu.group(1) if menu else None,
-            "indicator_logged": indicator_logged, "ocr_switch": ocr_switch,
-            "landed": landed}
+    moves.update({"indicator_logged": indicator_logged, "ocr_switch": ocr_switch,
+                  "landed": landed, "want": want, "rend": rend, "dt_ms": dt})
+    return moves
 
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--serial", required=True)
     ap.add_argument("--soak-seconds", type=int, default=300)
+    ap.add_argument("--prefer-4k", action="store_true")
+    ap.add_argument("--title", default=None, help="restrict the pool to this substring")
     ap.add_argument("--out", default=os.path.join(ROOT, "qa", "runs", time.strftime("%Y%m%d-%H%M%S")))
     args = ap.parse_args(argv)
 
     r = Runner(args.serial, args.out)
-    title, query, tmdb, row = pick_title()
+    title, query, tmdb, row, max_rung = pick_title(args.prefer_4k, args.title)
     report: dict = {"title": title, "serial": args.serial, "started": time.strftime("%Y-%m-%d %H:%M:%S")}
     try:
         launch_search(r)
         opened = search_and_open(r, query, title, tmdb, row)
         report["soak"] = play_and_soak(r, args.soak_seconds)
-        report["switch"] = switch_quality(r)
+        if args.prefer_4k:
+            # Down to 1080p, then back up to 2160p: both directions must land with the indicator.
+            report["switch_down"] = switch_quality(r, "1080p")
+            report["switch_up"] = switch_quality(r, "2160p")
+            report["switch"] = report["switch_up"]
+        else:
+            report["switch"] = switch_quality(r, "720p")
         incidents = {k: v for k, v in report["soak"]["incidents"].items() if v}
         if incidents:
             report["result"] = "FAIL"
@@ -415,10 +455,11 @@ def main(argv: list[str]) -> int:
         md.append(f"Soak incidents: {report['soak']['incidents']}")
         md.append(f"Last player line: {report['soak']['tail'][0]}")
     if "switch" in report:
-        md.append(f"Rail labels: {report['switch']['menu']}")
+        md.append(f"Rail labels: {report['switch'].get('labels')}")
+        md.append(f"Switch want/rend/dt: {report['switch'].get('want')} / {report['switch'].get('rend')} / {report['switch'].get('dt_ms')} ms")
         md.append(f"Switch indicator logged: {report['switch'].get('indicator_logged')}")
         md.append(f"Switch landed: {report['switch']['landed']}")
-        md.append(f"OCR(rail): {report['switch']['ocr']}")
+        md.append(f"OCR(switching): {report['switch'].get('ocr_switch')}")
     open(os.path.join(r.out, "report.md"), "w", encoding="utf-8").write("\n".join(md))
     print(json.dumps({k: report[k] for k in ("result", "reason", "out", "title") if k in report}, indent=1))
     return 0 if report["result"] == "PASS" else 1

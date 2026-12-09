@@ -3481,7 +3481,7 @@ private data class QualityChoice(
 )
 
 private const val LABEL_SWITCH_1080 = "1080p - switch source (~12s)"
-private const val LABEL_SWITCH_2160 = "2160p (4K) - switch source (~12s)"
+private const val LABEL_SWITCH_2160 = "2160p (4K) - vidfast (~12s)"
 
 /** One subtitle choice: a text track, indexable back into `Tracks.groups`. */
 private data class SubtitleChoice(val groupIndex: Int, val trackIndex: Int, val label: String, val selected: Boolean)
@@ -3870,6 +3870,7 @@ private fun NativePlayer(
     // A quality change the user asked for, shown in the footer until the rung lands.
     var applyTarget by remember(attemptKey) { mutableStateOf<Int?>(null) }
     var applyStartMs by remember(attemptKey) { mutableStateOf(0L) }
+    var applyLandedMs by remember(attemptKey) { mutableStateOf(0L) }
     val debugOsd = remember { PlayerPrefs.debugOsd(context) }
     // Split a manual switch into network time vs decoder time: -1 = no switch in flight.
     var switchClickMs by remember(attemptKey) { mutableStateOf(0L) }
@@ -4355,12 +4356,19 @@ private fun NativePlayer(
                 exoPlayer.videoFormat?.height,
             )
             applyTarget?.let { want ->
-                if (nowRend != null && nowRend >= want) {
-                    android.util.Log.i(
-                        "IvriirDiag",
-                        "apply done want=$want rend=$nowRend dt=${System.currentTimeMillis() - applyStartMs}ms",
-                    )
-                    applyTarget = null
+                // Equality, not >=: a DOWN-shift (2160 -> 720) satisfies rend >= want with the OLD
+                // rung still decoding, so it reported 'done' in 36 ms and cleared the indicator
+                // before anything changed (measured on AFTMM).
+                if (nowRend != null && nowRend == want) {
+                    if (applyLandedMs == 0L) {
+                        applyLandedMs = System.currentTimeMillis()
+                        android.util.Log.i(
+                            "IvriirDiag",
+                            "apply done want=$want rend=$nowRend dt=${applyLandedMs - applyStartMs}ms",
+                        )
+                    }
+                    // Keep the footer line up briefly so a 400 ms switch is still readable.
+                    if (System.currentTimeMillis() - applyLandedMs > 900) applyTarget = null
                 } else if (System.currentTimeMillis() - applyStartMs > 12_000) {
                     android.util.Log.i("IvriirDiag", "apply timeout want=$want rend=$nowRend")
                     applyTarget = null
@@ -4489,11 +4497,6 @@ private fun NativePlayer(
         val offers1080 = present.any { it >= 1080 }
         // The rail's labels are what the viewer reads: log them so a label bug (Auto showing a
         // stale rung, a row claiming a rung it is not playing) is visible without a screenshot.
-        android.util.Log.i(
-            "IvriirDiag",
-            "qualitymenu present=$present vidfast=$alreadyVidfast offers1080=$offers1080 " +
-                "cur=$currentQuality active=$activeHeight labels=${qualityChoices.map { it.label }}",
-        )
         if (!alreadyVidfast && !offers1080 && currentQuality != 2160 && otherMaxRung >= 1080) {
             qualityChoices = qualityChoices + QualityChoice(
                 1080,
@@ -4509,7 +4512,10 @@ private fun NativePlayer(
         // sweep as "2160p unreachable" on titles whose master fetch was slow. 4K comes from a
         // DIFFERENT source (VidfastDirect), so it does not depend on this stream's variants and
         // has no business waiting for them. Shown whenever we are not already on 4K.
-        if (!alreadyVidfast && currentQuality != 2160 && otherMaxRung >= 2160) {
+        // vidfast can supply 2160 even when the cached ladder tops at 1080 (measured:
+        // The Gallerist played 3840x2160 via vidfast-direct), so offer the row whenever 4K
+        // is not part of the current stream.
+        if (!alreadyVidfast && currentQuality != 2160) {
             qualityChoices = qualityChoices + QualityChoice(
                 2160,
                 LABEL_SWITCH_2160,
@@ -4517,6 +4523,13 @@ private fun NativePlayer(
                 vidfast = true,
             )
         }
+        // Log AFTER the switch rows are appended: the rail is what the user reads, and the
+        // 4K/vidfast row is part of it.
+        android.util.Log.i(
+            "IvriirDiag",
+            "qualitymenu present=$present vidfast=$alreadyVidfast offers1080=$offers1080 " +
+                "cur=$currentQuality active=$activeHeight labels=${qualityChoices.map { it.label }}",
+        )
         subtitleChoices = emptyList()
         // Open on the current rung, not Auto: the user needs to see where they are and walk from
         // there to the switch rows.
@@ -4549,11 +4562,14 @@ private fun NativePlayer(
                 // Re-append the switch rows. They are source switches, not variants, so they stay
                 // available even when this stream tops out lower - and they must be re-added here
                 // because this block REPLACES the provisional list built above.
-                if (!alreadyVidfast && currentQuality != 2160 && otherMaxRung >= 2160) {
+                // vidfast can supply 2160 even when the cached ladder tops at 1080 (measured:
+        // The Gallerist played 3840x2160 via vidfast-direct), so offer the row whenever 4K
+        // is not part of the current stream.
+        if (!alreadyVidfast && currentQuality != 2160) {
                     if (otherMaxRung >= 1080 && entries.none { (it.height ?: 0) >= 1080 }) {
                         entries += QualityChoice(1080, LABEL_SWITCH_1080, currentQuality == 1080, vidfast = true)
                     }
-                    if (otherMaxRung >= 2160 && entries.none { (it.height ?: 0) >= 2160 }) {
+                    if (!alreadyVidfast && entries.none { (it.height ?: 0) >= 2160 }) {
                         entries += QualityChoice(2160, LABEL_SWITCH_2160, currentQuality == 2160, vidfast = true)
                     }
                 }
@@ -5193,9 +5209,17 @@ private fun NativePlayer(
                         SgLabel(
                             buildString {
                                 append(if (isPlaying) "PLAYING" else if (exoPlayer.playWhenReady) "LOADING" else "PAUSED")
-                                applyTarget?.let { want ->
+                                val phaseText: String? = switchUi.value?.let { s ->
                                     val dots = ".".repeat((System.currentTimeMillis() / 350 % 3 + 1).toInt())
-                                    append("  \u00b7  SWITCHING TO ${heightLabel(want).uppercase()}$dots")
+                                    "  \u00b7  ${s.phase.name} ${s.target}$dots"
+                                }
+                                if (phaseText != null) {
+                                    append(phaseText)
+                                } else {
+                                    applyTarget?.let { want ->
+                                        val dots = ".".repeat((System.currentTimeMillis() / 350 % 3 + 1).toInt())
+                                        append("  \u00b7  SWITCHING TO ${heightLabel(want).uppercase()}$dots")
+                                    }
                                 }
                                 append("  \u00b7  ")
                                 append(activeHeight?.let(::heightLabel) ?: currentQuality?.let(::heightLabel) ?: "AUTO")
