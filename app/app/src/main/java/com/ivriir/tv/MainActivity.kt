@@ -4249,19 +4249,10 @@ private fun NativePlayer(
             }
             prevPlaybackState = exoPlayer.playbackState
             activeHeight = nowRend
-            // One source of truth: once no switch is in flight, the rung actually decoding
-            // wins. Without this the footer (activeHeight) could read 2160p while the quality
-            // selector highlighted 1080p - the pin/target was set by the 1080 rescue and never
-            // updated when the 2160 switch landed (reported on AFTMM, The Odyssey).
-            if (switchUi.value == null && nowRend != null &&
-                currentQuality != null && currentQuality != nowRend
-            ) {
-                android.util.Log.i(
-                    "IvriirDiag",
-                    "quality sync from=${currentQuality ?: 0} to=$nowRend",
-                )
-                currentQuality = nowRend
-            }
+            // NOTE: `currentQuality` is the PIN (null = Auto), never the decoded rung.
+            // Overwriting it with ABR's current rung turned Auto into a pin (the rail then
+            // highlighted 1080p as if chosen) and let a transient dip move the user's target.
+            // Decoded state lives in `activeHeight`; the UI presents both.
             onProgress(position, duration)
             kotlinx.coroutines.delay(500)
         }
@@ -4334,9 +4325,21 @@ private fun NativePlayer(
                 PlaybackPolicy.standardRung(f.width, f.height)?.let(present::add)
             }
         }
-        val auto = QualityChoice(null, "Auto (720p - smoothest on WiFi)", currentQuality == null)
+        // "Auto" is a MODE, not a rung: it shows what is decoding right now (so it agrees with
+        // the footer) and stays the selected row until the user pins a rung.
+        val activeLabel = activeHeight?.let(::heightLabel)
+        val auto = QualityChoice(
+            null,
+            "Auto" + (activeLabel?.let { " \u00b7 $it" } ?: " \u00b7 adaptive"),
+            currentQuality == null,
+        )
         qualityChoices = listOf(auto) + present.sortedDescending().map {
-            QualityChoice(it, heightLabel(it), currentQuality == it)
+            val suffix = if (activeLabel != null && activeHeight != it) {
+                " \u00b7 playing $activeLabel"
+            } else {
+                ""
+            }
+            QualityChoice(it, heightLabel(it) + suffix, currentQuality == it)
         }
         // 1080p switch row, for the same reason as the 4K one below: a source that tops out at 720p
         // (vixsrc) has NO 1080p rung, so a 1080 preference was unreachable - measured on the TV, the
@@ -4347,7 +4350,13 @@ private fun NativePlayer(
         // check hid this row exactly where it was needed. No listed height >= 1080 means this stream
         // genuinely cannot offer one.
         val offers1080 = present.any { it >= 1080 }
-        android.util.Log.i("IvriirDiag", "qualitymenu present=$present vidfast=$alreadyVidfast offers1080=$offers1080 cur=$currentQuality")
+        // The rail's labels are what the viewer reads: log them so a label bug (Auto showing a
+        // stale rung, a row claiming a rung it is not playing) is visible without a screenshot.
+        android.util.Log.i(
+            "IvriirDiag",
+            "qualitymenu present=$present vidfast=$alreadyVidfast offers1080=$offers1080 " +
+                "cur=$currentQuality active=$activeHeight labels=${qualityChoices.map { it.label }}",
+        )
         if (!alreadyVidfast && !offers1080 && currentQuality != 2160) {
             qualityChoices = qualityChoices + QualityChoice(
                 1080,
