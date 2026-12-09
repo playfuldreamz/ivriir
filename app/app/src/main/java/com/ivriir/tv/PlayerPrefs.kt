@@ -12,6 +12,7 @@ import android.content.Context
 object PlayerPrefs {
     private const val PREFS = "ivriir_player"
     private const val KEY_QUALITY = "quality_height"
+    private const val KEY_DEBUG_OSD = "debug_osd"
 
     /** Pinned rendition height in pixels, or null for Auto (adaptive). */
     fun quality(context: Context): Int? {
@@ -21,6 +22,16 @@ object PlayerPrefs {
 
     fun setQuality(context: Context, height: Int?) {
         prefs(context).edit().putInt(KEY_QUALITY, height ?: 0).apply()
+    }
+
+    /**
+     * QA/debug: keep the player OSD on screen and show live diagnostics. Set by the harness
+     * (`--ei debugOsd 1`), persisted so it survives Detail -> Player without plumbing.
+     */
+    fun debugOsd(context: Context): Boolean = prefs(context).getBoolean(KEY_DEBUG_OSD, false)
+
+    fun setDebugOsd(context: Context, on: Boolean) {
+        prefs(context).edit().putBoolean(KEY_DEBUG_OSD, on).apply()
     }
 
     private fun prefs(context: Context) =

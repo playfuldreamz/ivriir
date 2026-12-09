@@ -164,6 +164,8 @@ class MainActivity : ComponentActivity() {
         // applyQuality() the quality rail calls. Exists because adb key injection cannot reliably
         // open the rail on this build, and the 1080 -> 2160 blackout needs measuring.
         val qaQualityAfterMs = intent?.getIntExtra("qualityAfterMs", 0) ?: 0
+        // --ei debugOsd 1: keep the player OSD up and show live diagnostics (QA harness).
+        if ((intent?.getIntExtra("debugOsd", 0) ?: 0) > 0) PlayerPrefs.setDebugOsd(this, true)
         // --ei forceFallback 1: force the PixelCopy single-player swap so that path is exercised on
         // demand instead of only when a device happens to reject a second decoder.
         qaForceFallback = (intent?.getIntExtra("forceFallback", 0) ?: 0) > 0
@@ -369,6 +371,9 @@ private data class PlayRequest(
     val ladderVariants: List<EngineApi.Variant> = emptyList(),
     /** Highest rung the DEVICE can decode; the ceiling lets ABR climb to it naturally. */
     val climbRung: Int = 0,
+    /** Best rung any OTHER cached candidate can deliver (0 = none): the rail offers only rungs
+     * that some source actually has. */
+    val otherMaxRung: Int = 0,
     /** Resume point; 0 = start from the beginning. */
     val startPositionMs: Long = 0L,
     /** QA only: auto-trigger a menu swap this many ms into playback. 0 = normal. */
@@ -514,6 +519,10 @@ private fun App(
                     val best = pb.options.firstOrNull { it.playable } ?: pb.options.firstOrNull()
                     val contract = contractFor(pb)
                     val climb = climbRungFor(pb)
+                    val primaryBackend = pb.candidates.firstOrNull()?.backend
+                    val otherMaxRung = pb.candidates
+                        .filter { it.backend != primaryBackend }
+                        .maxOfOrNull { c -> c.variants.maxOfOrNull { it.rung } ?: 0 } ?: 0
                     android.util.Log.i(
                         "IvriirDiag",
                         "qaHook detail after=$qaQualityAfterMs",
@@ -546,6 +555,7 @@ private fun App(
                                 contractKbps = contract.second,
                             ladderVariants = pb.variants,
                             climbRung = climb,
+                            otherMaxRung = otherMaxRung,
                                 qaSwapAfterMs = qaSwapAfterMs,
                             ),
                         )
@@ -1478,6 +1488,10 @@ private fun DetailScreen(
                         pb.variants.map { it.rung },
                     ) to contract0.second
                     val climb = climbRungFor(pb)
+                    val primaryBackend = pb.candidates.firstOrNull()?.backend
+                    val otherMaxRung = pb.candidates
+                        .filter { it.backend != primaryBackend }
+                        .maxOfOrNull { c -> c.variants.maxOfOrNull { it.rung } ?: 0 } ?: 0
                     android.util.Log.i(
                         "IvriirDiag",
                         "qaHook detail after=$qaQualityAfterMs",
@@ -1540,6 +1554,7 @@ private fun DetailScreen(
                             contractKbps = contract.second,
                             ladderVariants = pb.variants,
                             climbRung = climb,
+                            otherMaxRung = otherMaxRung,
                             next = nextEpisode,
                         ),
                     )
@@ -2792,6 +2807,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 ladderVariants = request.ladderVariants,
                 qaQualityAfterMs = request.qaQualityAfterMs,
                 climbRung = request.climbRung,
+                otherMaxRung = request.otherMaxRung,
                 adoptedPlayer = adoptedPlayer,
                 standbyPlayer = standbyPlayerState,
                 standbyVisible = standbyVisible,
@@ -3538,6 +3554,8 @@ private fun NativePlayer(
     ladderVariants: List<EngineApi.Variant> = emptyList(),
     /** Highest rung the device can decode; the ceiling opens here so ABR can climb to it. */
     climbRung: Int = 0,
+    /** Best rung another candidate offers; switch rows appear only when a source has it. */
+    otherMaxRung: Int = 0,
     /** QA only: apply a 2160 switch N ms into playback, through applyQuality (rail path). */
     qaQualityAfterMs: Int = 0,
     /** Shared with PlayerScreen so the quality menu / 4K switch can cancel a hung warm. */
@@ -3806,6 +3824,10 @@ private fun NativePlayer(
     // The rendition actually being decoded. `currentQuality` is the pin/target; the footer shows
     // this, so "1080p requested" and "1080p playing" cannot be confused.
     var activeHeight by remember(attemptKey) { mutableStateOf<Int?>(null) }
+    // A quality change the user asked for, shown in the footer until the rung lands.
+    var applyTarget by remember(attemptKey) { mutableStateOf<Int?>(null) }
+    var applyStartMs by remember(attemptKey) { mutableStateOf(0L) }
+    val debugOsd = remember { PlayerPrefs.debugOsd(context) }
     // Split a manual switch into network time vs decoder time: -1 = no switch in flight.
     var switchClickMs by remember(attemptKey) { mutableStateOf(0L) }
     var prevPlaybackState by remember(attemptKey) { mutableStateOf(Player.STATE_IDLE) }
@@ -4289,6 +4311,18 @@ private fun NativePlayer(
                 exoPlayer.videoFormat?.width,
                 exoPlayer.videoFormat?.height,
             )
+            applyTarget?.let { want ->
+                if (nowRend != null && nowRend >= want) {
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "apply done want=$want rend=$nowRend dt=${System.currentTimeMillis() - applyStartMs}ms",
+                    )
+                    applyTarget = null
+                } else if (System.currentTimeMillis() - applyStartMs > 12_000) {
+                    android.util.Log.i("IvriirDiag", "apply timeout want=$want rend=$nowRend")
+                    applyTarget = null
+                }
+            }
             if (switchClickMs > 0 && nowRend != activeHeight) {
                 android.util.Log.i(
                     "IvriirDiag",
@@ -4327,7 +4361,9 @@ private fun NativePlayer(
         // `controlsActive` used to block this: once the D-pad was on a pill, the OSD stayed up
         // forever (measured on the TV after a DOWN press). Focus returns to the video instead,
         // so the next key re-opens the OSD.
-        if (showControls && menu == null) {
+        if (showControls && menu == null && !debugOsd &&
+            applyTarget == null && switchUi.value == null
+        ) {
             kotlinx.coroutines.delay(4000)
             showControls = false
             controlsActive = false
@@ -4415,7 +4451,7 @@ private fun NativePlayer(
             "qualitymenu present=$present vidfast=$alreadyVidfast offers1080=$offers1080 " +
                 "cur=$currentQuality active=$activeHeight labels=${qualityChoices.map { it.label }}",
         )
-        if (!alreadyVidfast && !offers1080 && currentQuality != 2160) {
+        if (!alreadyVidfast && !offers1080 && currentQuality != 2160 && otherMaxRung >= 1080) {
             qualityChoices = qualityChoices + QualityChoice(
                 1080,
                 LABEL_SWITCH_1080,
@@ -4430,7 +4466,7 @@ private fun NativePlayer(
         // sweep as "2160p unreachable" on titles whose master fetch was slow. 4K comes from a
         // DIFFERENT source (VidfastDirect), so it does not depend on this stream's variants and
         // has no business waiting for them. Shown whenever we are not already on 4K.
-        if (!alreadyVidfast && currentQuality != 2160) {
+        if (!alreadyVidfast && currentQuality != 2160 && otherMaxRung >= 2160) {
             qualityChoices = qualityChoices + QualityChoice(
                 2160,
                 LABEL_SWITCH_2160,
@@ -4470,11 +4506,11 @@ private fun NativePlayer(
                 // Re-append the switch rows. They are source switches, not variants, so they stay
                 // available even when this stream tops out lower - and they must be re-added here
                 // because this block REPLACES the provisional list built above.
-                if (!alreadyVidfast && currentQuality != 2160) {
-                    if (entries.none { (it.height ?: 0) >= 1080 }) {
+                if (!alreadyVidfast && currentQuality != 2160 && otherMaxRung >= 2160) {
+                    if (otherMaxRung >= 1080 && entries.none { (it.height ?: 0) >= 1080 }) {
                         entries += QualityChoice(1080, LABEL_SWITCH_1080, currentQuality == 1080, vidfast = true)
                     }
-                    if (entries.none { (it.height ?: 0) >= 2160 }) {
+                    if (otherMaxRung >= 2160 && entries.none { (it.height ?: 0) >= 2160 }) {
                         entries += QualityChoice(2160, LABEL_SWITCH_2160, currentQuality == 2160, vidfast = true)
                     }
                 }
@@ -4675,6 +4711,12 @@ private fun NativePlayer(
                 .setMaxVideoBitrate(Int.MAX_VALUE)
         }
         params.setForceLowestBitrate(false)
+        if (height != null) {
+            applyTarget = height
+            applyStartMs = System.currentTimeMillis()
+            showControls = true
+            interaction++
+        }
         exoPlayer.trackSelectionParameters = params.build()
         currentQuality = height
         lastQualityChangeMs = System.currentTimeMillis()
@@ -5104,6 +5146,10 @@ private fun NativePlayer(
                         SgLabel(
                             buildString {
                                 append(if (isPlaying) "PLAYING" else if (exoPlayer.playWhenReady) "LOADING" else "PAUSED")
+                                applyTarget?.let { want ->
+                                    val dots = ".".repeat((System.currentTimeMillis() / 350 % 3 + 1).toInt())
+                                    append("  \u00b7  SWITCHING TO ${heightLabel(want).uppercase()}$dots")
+                                }
                                 append("  \u00b7  ")
                                 append(activeHeight?.let(::heightLabel) ?: currentQuality?.let(::heightLabel) ?: "AUTO")
                                 append("  \u00b7  ")
