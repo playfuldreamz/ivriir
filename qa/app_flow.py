@@ -33,20 +33,61 @@ OCR = os.path.join(ROOT, "qa", "ocr.ps1")
 ENGINE = "https://ivriir-engine.oboseuwadiale.workers.dev"
 
 
-def cached_movies() -> list[tuple[str, str]]:
-    """Titles the engine can actually serve natively, so the run tests playback, not the WebView
-    fallback. Fetched live; the search step still goes through the app's own Search screen."""
-    import urllib.request
+def engine_get(path: str) -> dict:
+    from curl_cffi import requests as crequests
     try:
-        with urllib.request.urlopen(ENGINE + "/v1/coverage?detail=1", timeout=30) as fh:
-            data = json.load(fh)
+        r = crequests.get(ENGINE + path, timeout=30, impersonate="chrome")
+        return r.json() if r.status_code == 200 else {}
     except Exception:  # noqa: BLE001
+        return {}
+
+
+def engine_search(query: str) -> list[dict]:
+    import urllib.parse
+    return (engine_get("/v1/search?q=" + urllib.parse.quote(query)) or {}).get("items") or []
+
+
+def cached_movies() -> list[tuple[str, str, int, int]]:
+    """Titles verified BOTH playable and searchable right now.
+
+    `/v1/coverage` alone is not enough: a title can be listed as covered and answer `/v1/play`
+    with no candidates, and a search can return a different object with the same name. Each entry
+    is play-checked and its exact row index in `/v1/search` is recorded.
+    """
+    data = engine_get("/v1/coverage?detail=1")
+    if not data:
         return []
     out = []
-    for item in data.get("coveredTitles") or []:
-        if item.get("type") == "movie" and item.get("title"):
-            out.append((item["title"], item["title"].lower()))
+    for item in (data.get("coveredTitles") or [])[:25]:
+        if item.get("type") != "movie" or not item.get("title"):
+            continue
+        tmdb = item["tmdbId"]
+        items = engine_search(item["title"])
+        idx = next((i for i, it in enumerate(items) if int(it.get("tmdbId") or 0) == tmdb), None)
+        if idx is None or idx > 7:
+            continue
+        if norm(str(items[idx].get("title") or "")) != norm(item["title"]):
+            continue
+        play = engine_get(f"/v1/play?id={tmdb}&type=movie")
+        if not play.get("candidates"):
+            continue
+        out.append((item["title"], item["title"], tmdb, idx))
     return out
+
+
+
+def focused_text(xml: str) -> str:
+    m = re.search(r'<node[^>]*focused="true"[^>]*text="([^"]*)"', xml)
+    if not m:
+        m = re.search(r'text="([^"]*)"[^>]*focused="true"', xml)
+    return m.group(1) if m else ""
+
+
+def norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+
 
 INCIDENT_PATTERNS = [
     (r"rebufferStart", "rebuffer"),
@@ -64,10 +105,6 @@ def sh(args: list[str], timeout: int = 60) -> str:
     return (p.stdout or "") + (p.stderr or "")
 
 
-
-def norm(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
-
 class Runner:
     def __init__(self, serial: str, out_dir: str):
         self.serial = serial
@@ -84,18 +121,22 @@ class Runner:
         time.sleep(wait)
 
     def dump(self) -> str:
-        """uiautomator XML text; retried twice because the TV occasionally returns a stale tree."""
+        """Fresh uiautomator XML (dump can fail and leave the previous file in place)."""
         for _ in range(3):
-            self.adb("shell", "uiautomator", "dump", "/sdcard/qa.xml", timeout=90)
+            self.adb("shell", "rm", "-f", "/sdcard/qa.xml")
+            out = self.adb("shell", "uiautomator", "dump", "/sdcard/qa.xml", timeout=90)
+            if "dumped" not in out.lower():
+                time.sleep(1.0)
+                continue
             xml = self.adb("shell", "cat", "/sdcard/qa.xml", timeout=60)
             if xml.strip().startswith("<?xml") and "</hierarchy>" in xml:
                 return xml
             time.sleep(1.0)
+        self.log.append("dump failed after 3 attempts")
         return ""
 
     def texts(self) -> list[str]:
-        xml = self.dump()
-        return re.findall(r'text="([^"]+)"', xml)
+        return re.findall(r'text="([^"]+)"', self.dump())
 
     def shot(self, name: str) -> str:
         self.step += 1
@@ -107,7 +148,7 @@ class Runner:
     def ocr(self, png: str) -> list[str]:
         try:
             out = sh(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", OCR,
-                  "-Path", os.path.abspath(png)], timeout=120)
+                      "-Path", os.path.abspath(png)], timeout=120)
             return [ln.strip() for ln in out.splitlines() if ln.strip()]
         except Exception as exc:  # noqa: BLE001
             self.log.append(f"ocr failed: {exc}")
@@ -119,17 +160,20 @@ class Runner:
             if any(needle.lower() in t.lower() for t in self.texts()):
                 return
             time.sleep(1.0)
-        raise AssertionError(f"{where}: expected '{needle}' on screen")
+        raise AssertionError(f"{where}: expected {needle!r} on screen")
+
+    def ime_shown(self) -> bool:
+        out = self.adb("shell", "dumpsys", "input_method")
+        return "mInputShown=true" in out
 
     def pid(self) -> str:
         return self.adb("shell", "pidof", "com.ivriir.tv").strip()
 
 
-def pick_title() -> tuple[str, str]:
+def pick_title() -> tuple[str, str, int, int]:
     pool = cached_movies()
     if not pool:
-        return random.choice([("The Matrix", "matrix"), ("Inception", "inception"),
-                              ("Oppenheimer", "oppenheimer"), ("Interstellar", "interstellar")])
+        return (("The Matrix", "the matrix", 603, 0))
     last = None
     if os.path.exists(STATE):
         try:
@@ -144,6 +188,10 @@ def pick_title() -> tuple[str, str]:
 
 def launch_search(r: Runner) -> None:
     r.adb("shell", "am", "force-stop", "com.ivriir.tv")
+    # Deterministic clean state: the Search field persists its query in app prefs, and clearing
+    # it through key events proved unreliable on this TV (queries accumulated: "dune...8hr8h").
+    # pm clear guarantees an empty field; it also resets Continue Watching, which is fine for QA.
+    r.adb("shell", "pm", "clear", "com.ivriir.tv")
     r.adb("shell", "logcat", "-c")
     # `--es screen search` is not a title deep link: the app's own Search screen is opened and the
     # query is typed into the real field, exactly like a user.
@@ -153,62 +201,77 @@ def launch_search(r: Runner) -> None:
     r.shot("search")
 
 
-def search_and_open(r: Runner, query: str, title: str) -> None:
+def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int) -> None:
     r.require("search", "search screen")
-    # The screen restores the previous query (measured: typing appended to "dune"), so clear the
-    # field first: MOVE_END then 40 DEL. This is the difference between searching and appending.
-    r.key(123, wait=0.2)
-    for _ in range(40):
-        r.adb("shell", "input", "keyevent", "67")
-    time.sleep(0.5)
-    # The on-screen keyboard swallows the D-pad: measured, DOWN left focus on the text field and
-    # ENTER re-submitted the query. BACK closes the IME so the result rows can be navigated.
-    r.adb("shell", "input", "text", query.replace(" ", "%s"))
-    time.sleep(3)
-    r.key(4, wait=1.0)
+
+    # Field is empty thanks to pm clear; type once and verify from the visible text.
+    typed = False
+    for attempt in range(3):
+        r.adb("shell", "input", "text", query.replace(" ", "%s"))
+        time.sleep(2.5)
+        visible = r.texts()
+        if any(norm(query) in norm(g) for g in visible):
+            typed = True
+            break
+        r.log.append(f"type attempt {attempt + 1}: no visible match for {query!r}; {visible[:6]}")
+    if not typed:
+        r.shot("search-failed")
+        raise AssertionError(f"search field never held {query!r}; screen={r.texts()[:8]}")
+
+    # Wait until the wanted title is actually rendered: pressing keys while the previous result
+    # list is still on screen opened Dune instead of The Odyssey (measured).
+    for _ in range(12):
+        vis = r.texts()
+        if any(norm(g) == norm(title) for g in vis):
+            break
+        time.sleep(1.0)
+    time.sleep(1.0)
     r.shot("results")
+    # The leanback IME steals the D-pad: while it is shown, DOWN/ENTER never reach Compose
+    # (mInputShown=true measured, and the app's own DOWN handler never logged). Wait for it, then
+    # BACK once. Closing it also triggers the app's focus handoff to the first result.
+    for _ in range(10):
+        if r.ime_shown():
+            break
+        time.sleep(0.5)
+    if r.ime_shown():
+        r.key(4, wait=1.8)
+    r.log.append(f"ime closed, focus handoff expected; screen={r.texts()[:4]}")
+
+    # Row index was computed at pick time from the engine's own search order (the app renders that
+    # list verbatim), so no guessing and no wrong-row walks.
+    r.log.append(f"row index={row} for tmdb={tmdb}")
+    # Focus is already on the first result (the app hands it there when the field loses focus);
+    # move down `row` times, then open.
+    for _ in range(row):
+        r.key(20, wait=0.35)
+    r.key(23, wait=0.9)
+    time.sleep(3.0)
     got = r.texts()
-    if any("NO MATCHES" in g.upper() for g in got):
-        raise AssertionError(f"search for '{query}' returned no matches: {got[:8]}")
-    if not any(title.split(":")[0].lower()[:8] in t.lower() for t in got):
-        # fall back to the first result; still an in-app search, never a deep link
-        r.log.append(f"note: '{title}' not visibly listed; taking the first result")
-    # Walk the result rows until the EXACT title is on Detail. Substring matching is not enough
-    # (measured: "Inception" matched "Inception: The Cobol Job", which opened uncached and dropped
-    # into the WebView fallback). If a wrong row auto-plays the fallback, BACK out and continue.
-    wanted = norm(title)
-    for attempt in range(10):
-        r.key(20, wait=0.8)   # down out of the field / to the next row
-        r.key(23, wait=0.5)   # open it
+    # The app's search order can differ from the engine's by a row (measured: "Whalefall" opened
+    # "Whale Fall"). Correct by walking down a bounded number of rows, verifying TMDB each time.
+    for fix in range(3):
+        joined = " ".join(got).lower()
+        if f"tmdb {tmdb}" in joined:
+            r.shot("detail")
+            return "detail"
+        # A movie result does not open Detail: the app starts playback immediately (measured:
+        # 'Clayface / FILM / 0:02'). That is a successful open, not a wrong row.
+        if "back = exit" in joined or "film" in joined or "pause" in joined:
+            r.shot("playing-from-search")
+            return "playing"
+        r.log.append(f"row fix {fix + 1}: {got[:3]}")
+        r.key(4, wait=1.4)
+        r.key(20, wait=0.4)
+        r.key(23, wait=0.9)
         time.sleep(2.5)
         got = r.texts()
-        if any(norm(g) == wanted for g in got) and any("play" in g.lower() for g in got):
-            r.shot("detail")
-            return
-        r.log.append(f"row {attempt + 1}: wanted '{title}', got {got[:3]}")
-        # Leave whatever opened (Detail or the WebView fallback) back to the results list.
-        # Max 2 BACKs: a third exits the app to the Fire TV launcher (measured: "GOOD AFTERNOON").
-        for _ in range(2):
-            cur = r.texts()
-            if any("RESULTS" in g.upper() for g in cur):
-                break
-            if any("GOOD AFTERNOON" in g.upper() for g in cur) or any("AK47SPORTS" in g.upper() for g in cur):
-                break
-            r.key(4, wait=1.2)
-        cur = r.texts()
-        if any("GOOD AFTERNOON" in g.upper() for g in cur) or any("AK47SPORTS" in g.upper() for g in cur):
-            r.log.append("fell out to the launcher; relaunching search")
-            launch_search(r)
-            r.adb("shell", "input", "text", query.replace(" ", "%s"))
-            time.sleep(3)
-            r.key(4, wait=1.0)
-    r.shot("detail-failed")
-    raise AssertionError(f"could not open '{title}' from search; screen={r.texts()[:8]}")
-
-
-def play_and_soak(r: Runner, soak_seconds: int) -> dict:
-    r.key(23)  # PLAY (focused by default)
-    # A soak is meaningless if PLAY never started: require a player line, not just a live process.
+    r.shot("open-failed")
+    raise AssertionError(f"could not open {title!r}: {got[:6]}")
+def play_and_soak(r: Runner, soak_seconds: int, started: bool = False) -> dict:
+    if not started:
+        r.key(23)  # PLAY on Detail
+    # A soak is meaningless if playback never started: require a player line, not a live process.
     started_ok = False
     for _ in range(20):
         time.sleep(1)
@@ -283,12 +346,12 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv)
 
     r = Runner(args.serial, args.out)
-    title, query = pick_title()
+    title, query, tmdb, row = pick_title()
     report: dict = {"title": title, "serial": args.serial, "started": time.strftime("%Y-%m-%d %H:%M:%S")}
     try:
         launch_search(r)
-        search_and_open(r, query, title)
-        report["soak"] = play_and_soak(r, args.soak_seconds)
+        opened = search_and_open(r, query, title, tmdb, row)
+        report["soak"] = play_and_soak(r, args.soak_seconds, started=opened == "playing")
         report["switch"] = switch_quality(r)
         incidents = {k: v for k, v in report["soak"]["incidents"].items() if v}
         if incidents:

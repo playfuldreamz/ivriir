@@ -1921,7 +1921,16 @@ private fun SearchScreen(
     }
 
     fun doSearch(raw: String) {
-        val q = raw.trim().ifEmpty { "dune" }
+        // No "dune" fallback: an empty query must show an empty field and no results, otherwise
+        // the screen claims 16 results the user never asked for (and every QA search appended
+        // onto it).
+        val q = raw.trim()
+        if (q.isEmpty()) {
+            results = emptyList()
+            loading = false
+            sync()
+            return
+        }
         scope.launch {
             loading = true
             error = null
@@ -2008,19 +2017,14 @@ private fun SearchScreen(
     // the previous query and results. The default query is written INTO the field: the scene's
     // field is a value with a caret, and an empty field showing 16 results for "dune" would lie.
     LaunchedEffect(Unit) {
-        if (!state.loaded && state.query.isBlank()) {
-            query = "dune"
-            doSearch("dune")
-        } else if (state.results.isEmpty() && state.query.isNotBlank()) {
-            doSearch(state.query)
-        }
+        if (state.results.isEmpty() && state.query.isNotBlank()) doSearch(state.query)
     }
 
     // Search as you type. Relying on the IME "search" action is fragile with a TV remote
     // (adb/remote ENTER can insert a newline instead), so debounce the query instead.
     LaunchedEffect(query) {
         val q = query.trim()
-        if (q.length >= 2 && q != "dune") {
+        if (q.length >= 2) {
             kotlinx.coroutines.delay(650)
             doSearch(q)
         }
@@ -2048,7 +2052,21 @@ private fun SearchScreen(
         }
     }
 
-    Column(Modifier.fillMaxSize().background(SG.bg)) {
+    Column(
+        Modifier.fillMaxSize().background(SG.bg).onPreviewKeyEvent { event ->
+            // Root-level preview: the field's own handler does not fire on AFTMM (no log),
+            // so DOWN is intercepted here before the text field swallows it.
+            if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown &&
+                fieldFocused && results.isNotEmpty()
+            ) {
+                val ok = runCatching { firstResultFocus.requestFocus() }.isSuccess
+                android.util.Log.i("IvriirDiag", "search root down ok=$ok results=${results.size}")
+                true
+            } else {
+                false
+            }
+        },
+    ) {
         // Top bar: mark + crumb, live count, HOME. Same grammar as Home's status strip.
         Row(
             Modifier.fillMaxWidth().height(ST.strip).background(SG.panel)
@@ -2118,7 +2136,22 @@ private fun SearchScreen(
                                             // Deterministic: DOWN enters the grid at the FIRST
                                             // result, not whichever column happens to be nearer
                                             // the field's centre (measured: it picked column 2).
-                                            runCatching { firstResultFocus.requestFocus() }
+                                            // requestFocus() silently no-ops when the first row is
+                                            // not bound yet (measured on AFTMM: focus stayed in the
+                                            // field and results were unreachable), so fall back to
+                                            // the focus system and log which path ran.
+                                            val direct = runCatching {
+                                                firstResultFocus.requestFocus()
+                                            }.isSuccess
+                                            val moved = if (!direct) {
+                                                runCatching {
+                                                    focusManager.moveFocus(FocusDirection.Down)
+                                                }.isSuccess
+                                            } else true
+                                            android.util.Log.i(
+                                                "IvriirDiag",
+                                                "search down direct=$direct moved=$moved results=${results.size}",
+                                            )
                                         } else {
                                             suppressResultFocus = true
                                             focusManager.moveFocus(FocusDirection.Up)
