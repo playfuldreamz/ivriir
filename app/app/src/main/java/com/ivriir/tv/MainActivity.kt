@@ -2605,11 +2605,11 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     // What the mint actually delivered. A 'vidfast 4K' switch that opens at
                     // 720p is either a 720-top mirror or a pin that did not hold; this tells
                     // them apart without guessing.
-                    // Compute first, log second: topHeight() performs a network read and throwing
-                    // inside the log expression swallowed the diagnostic entirely.
+                    // Parse the minted master itself. VidfastDirect.topHeight() returned 0 on this
+                    // box (measured: swap-mint asked=2160p top=0p), which tells us nothing.
                     val mintTop = runCatching {
-                        VidfastDirect.topHeight(s.url, s.headers)
-                    }.getOrDefault(-1)
+                        EngineApi.renditions(s.url, s.referer).maxOfOrNull { it.height } ?: 0
+                    }.getOrDefault(0)
                     android.util.Log.i(
                         "IvriirDiag",
                         "swap-mint asked=${height}p top=${mintTop}p",
@@ -4853,6 +4853,14 @@ private fun NativePlayer(
                             when {
                                 open == PlayerMenu.Quality ->
                                     qualityChoices.getOrNull(menuIndex)?.let { choice ->
+                                        // What the user actually picked. Without this, a rail OK that
+                                        // lands on the wrong row looks identical to a mint that
+                                        // silently no-ops.
+                                        android.util.Log.i(
+                                            "IvriirDiag",
+                                            "quality pick index=$menuIndex label=${choice.label} " +
+                                                "height=${choice.height} vidfast=${choice.vidfast}",
+                                        )
                                         // A switch entry is not a rendition of this stream: it asks
                                         // the parent to change the title's SOURCE and pin a height.
                                         if (choice.vidfast) {

@@ -354,6 +354,10 @@ def start_playback(r: Runner) -> None:
 def play_and_soak(r: Runner, soak_seconds: int, started: bool = False) -> dict:
     if not started:
         r.key(23)  # PLAY on Detail
+    else:
+        # The switch tests ran first; their rebuffer/swap lines are expected and must not count as
+        # soak incidents.
+        r.adb("shell", "logcat", "-c")
     # A soak is meaningless if playback never started: require a player line, not a live process.
     started_ok = False
     for _ in range(20):
@@ -398,9 +402,9 @@ def switch_quality(r: Runner, target: str) -> dict:
     # The OSD may not reopen on the first try right after a switch (measured: switch-down landed,
     # switch-up found no rail). Retry the open once before giving up.
     labels: list[str] = []
-    # Only log lines produced by THIS open count: logcat -d returns history, and a stale
-    # 'qualitymenu' line made the retry believe the rail was open when it was not.
-    log_mark = len(r.adb("shell", "logcat", "-d", "-s", "IvriirDiag"))
+    # Clear the log so every line read below was produced by THIS switch. String offsets into a
+    # rotating logcat buffer are not stable (a shorter read made 'indicator logged' lie).
+    r.adb("shell", "logcat", "-c")
     for attempt in range(3):
         r.key(20)   # OSD
         for _ in range(5):
@@ -408,7 +412,7 @@ def switch_quality(r: Runner, target: str) -> dict:
         r.key(23)   # open the rail
         time.sleep(2)
         r.shot("rail")
-        log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")[log_mark:]
+        log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
         m = re.search(r"qualitymenu .*labels=(\[[^\]]*\])", log)
         if m:
             labels = [x.strip() for x in re.findall(r"([^,\[]+)", m.group(1)) if x.strip()]
@@ -422,21 +426,19 @@ def switch_quality(r: Runner, target: str) -> dict:
         r.key(4, wait=1.0)  # close whatever is open so the run can continue
         moves.update({"error": "rail did not open", "landed": False, "indicator_logged": False})
         return moves
-    # The rail can open on Auto or on the previously chosen row (both observed on AFTMM), so
-    # normalise to the top first: UP at Auto is harmless, then move down by the target index.
-    for _ in range(4):
-        r.key(19, wait=0.3)
+    # The rail opens with Auto focused (verified on screenshots). Do NOT press UP: UP from Auto
+    # closes the rail, the following DOWNs then walk the OSD pills, and OK never dispatches a
+    # quality pick (measured: no 'quality pick' log at all on a 2160p vidfast row selection).
     for _ in range(tgt):
-        r.key(20, wait=0.4)
+        r.key(20, wait=0.45)
     moves["moves"] = tgt
     # Only lines produced by THIS switch may be parsed: logcat -d returns history, and the earlier
     # up-switch report reused the down-switch's 'apply done' line (want=1080) verbatim.
-    log_mark = len(r.adb("shell", "logcat", "-d", "-s", "IvriirDiag"))
     r.shot("rail-on-rung")
     r.key(23)
     indicator_logged = False
     for _ in range(10):
-        new_log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")[log_mark:]
+        new_log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
         # A rung change logs 'apply ui target='; a source switch logs 'switch ui phase='.
         if "apply ui target=" in new_log or "switch ui phase=" in new_log:
             indicator_logged = True
@@ -448,7 +450,7 @@ def switch_quality(r: Runner, target: str) -> dict:
     want = rend = dt = None
     for _ in range(30):
         time.sleep(1)
-        log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")[log_mark:]
+        log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
         done = re.findall(r"apply done want=(\d+) rend=(\d+) dt=(\d+)ms", log)
         if done:
             landed = True
@@ -498,6 +500,10 @@ def main(argv: list[str]) -> int:
             report["switch_down"] = switch_quality(r, "1080p")
             report["switch_up"] = switch_quality(r, "2160p")
             report["switch"] = report["switch_up"]
+            # Keep the switch-time log: the soak clears logcat, so the mint/pick evidence would be
+            # lost before anyone can read it.
+            with open(os.path.join(r.out, "switch.logcat"), "w", encoding="utf-8") as fh:
+                fh.write(r.adb("shell", "logcat", "-d", "-s", "IvriirDiag"))
             report["soak"] = play_and_soak(r, args.soak_seconds, started=True)
         else:
             report["soak"] = play_and_soak(r, args.soak_seconds)
