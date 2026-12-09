@@ -516,6 +516,10 @@ private fun App(
                     val climb = climbRungFor(pb)
                     android.util.Log.i(
                         "IvriirDiag",
+                        "qaHook detail after=$qaQualityAfterMs",
+                    )
+                    android.util.Log.i(
+                        "IvriirDiag",
                         "candidates=[${pb.candidates.joinToString { "${it.backend}:${it.variants.maxOfOrNull { v -> v.rung } ?: 0}" }}] " +
                             "hls=${pb.hlsUrl?.takeLast(36)}",
                     )
@@ -602,6 +606,10 @@ private fun App(
                     initialEpisode = s.initialEpisode,
                     initialPositionMs = s.initialPositionMs,
                     autoStart = s.autoStart,
+                    // This is the link that was missing: the Screen.Detail field existed and
+                    // was set from the intent, but the render site never forwarded it, so the QA
+                    // hook always saw 0.
+                    qaQualityAfterMs = s.qaQualityAfterMs,
                     onPlay = { request -> screen = Screen.Player(request) },
                 )
                 is Screen.Player -> PlayerScreen(
@@ -1458,6 +1466,10 @@ private fun DetailScreen(
                     // to pass 0 because the effect had not finished).
                     val contract = contractFor(pb)
                     val climb = climbRungFor(pb)
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "qaHook detail after=$qaQualityAfterMs",
+                    )
                     android.util.Log.i(
                         "IvriirDiag",
                         "candidates=[${pb.candidates.joinToString { "${it.backend}:${it.variants.maxOfOrNull { v -> v.rung } ?: 0}" }}] " +
@@ -3580,6 +3592,10 @@ private fun NativePlayer(
     // decides whether a 1080 -> 2160 climb happens (it needs estimate x 0.7 >= the 4K bitrate,
     // i.e. >= 17.5 Mbps for The Odyssey's 12 256 kbps).
     val bwMeter = remember(attemptKey) { DefaultBandwidthMeter.Builder(context).build() }
+    android.util.Log.i(
+        "IvriirDiag",
+        "qaHook player after=$qaQualityAfterMs",
+    )
     val exoPlayer = remember(attemptKey) {
         // A standby commit already has a prepared, playing player - adopt it instead of building a
         // fresh one (which would drop the decoded frame the whole handoff exists to preserve).
@@ -4635,7 +4651,15 @@ private fun NativePlayer(
             // A small minimum keeps the intent (do not let the ABR drop to 480p mid-playback)
             // without demanding a size the stream cannot actually produce.
             params.setMaxVideoSize(height * 8 / 3, height)
-                .setMinVideoSize(0, 0)
+                // A floor, not (0,0): the forceReset that a manual switch triggers re-selects
+                // from scratch, and with no floor it re-opened at 720p (measured 3/3 on
+                // AFTMM: 'switch rend ... to=720 ... switch ready rend=720' after asking 2160).
+                // pinFloor is width-based (1440), so 720/480 are excluded but 1080 and 2160
+                // stay selectable - the player lands at 1080 and climbs from there.
+                .setMinVideoSize(
+                    PlaybackPolicy.pinFloor(height).first,
+                    PlaybackPolicy.pinFloor(height).second,
+                )
                 .setMaxVideoBitrate(Int.MAX_VALUE)
         }
         params.setForceLowestBitrate(false)
