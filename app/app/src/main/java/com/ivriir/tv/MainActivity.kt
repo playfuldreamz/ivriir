@@ -4550,7 +4550,10 @@ private fun NativePlayer(
             // Restoring the floor IS a selection change: HlsSampleStreamWrapper sets forceReset and
             // clears mediaChunks, wiping the buffer. A 720p stream builds 20 s of buffer even on a
             // slow link, so require real headroom, cap the restores, and space them out.
-            if (pin >= 1080 && nowRend != null && nowRend < pin &&
+            // Only pay the forceReset when ABR is still BELOW 1080. If it already recovered to
+            // 1080/2160 by itself, re-imposing (1440,720) shrinks the track list 3 -> 2 and wipes
+            // the buffer for zero benefit (ABR climbs 1080 -> 2160 on a segment boundary).
+            if (pin >= 1080 && nowRend != null && nowRend < 1080 && nowRend < pin &&
                 (buffered - position) > 20_000 && lastMbps >= needMbps &&
                 lastPinRestoreCount < 2 &&
                 System.currentTimeMillis() - lastPinRestoreMs > 30_000

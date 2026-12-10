@@ -448,21 +448,37 @@ def switch_quality(r: Runner, target: str) -> dict:
             break
         r.log.append(f"rail did not open (attempt {attempt + 1}); retrying")
         r.key(4, wait=1.0)  # close whatever is open
-    tgt = next((i for i, l in enumerate(labels) if l.startswith(target)), None)
-    r.log.append(f"rail rows={labels} target={tgt}")
-    moves: dict = {"labels": labels, "tgt": tgt, "moves": 0}
+    cur_m = re.search(r"cur=(\d+|null)", log)
+    cur = None if (cur_m is None or cur_m.group(1) == "null") else int(cur_m.group(1))
+    # Plain rows only: the active row carries no suffix, "… · playing X" is a different rendition,
+    # and the vidfast row is a source switch, not a rendition of this stream.
+    def plain(lbl: str) -> bool:
+        return "playing" not in lbl and "vidfast" not in lbl.lower()
+
+    cur_idx = 0
+    if cur is not None:
+        cur_idx = next(
+            (i for i, l in enumerate(labels) if plain(l) and l.startswith(f"{cur}p")),
+            0,
+        )
+    # A row for a rung that is not currently decoding carries a " · playing X" suffix, so the
+    # TARGET must match on prefix only; what must be excluded is the vidfast source-switch row.
+    tgt = next(
+        (i for i, l in enumerate(labels)
+         if l.startswith(target) and "vidfast" not in l.lower()),
+        None,
+    )
+    r.log.append(f"rail rows={labels} cur={cur} curIdx={cur_idx} target={target} tgt={tgt}")
+    moves: dict = {"labels": labels, "cur": cur, "cur_idx": cur_idx, "tgt": tgt, "moves": 0}
     if tgt is None:
-        r.key(4, wait=1.0)  # close whatever is open so the run can continue
-        moves.update({"error": "rail did not open", "landed": False, "indicator_logged": False})
+        r.key(4, wait=1.0)
+        moves.update({"error": "row not found", "landed": False, "indicator_logged": False})
         return moves
-    # The rail opens with Auto focused (verified on screenshots). Do NOT press UP: UP from Auto
-    # closes the rail, the following DOWNs then walk the OSD pills, and OK never dispatches a
-    # quality pick (measured: no 'quality pick' log at all on a 2160p vidfast row selection).
-    for _ in range(tgt):
-        r.key(20, wait=0.45)
-    moves["moves"] = tgt
-    # Only lines produced by THIS switch may be parsed: logcat -d returns history, and the earlier
-    # up-switch report reused the down-switch's 'apply done' line (want=1080) verbatim.
+    delta = tgt - cur_idx
+    key = 20 if delta > 0 else 19
+    for _ in range(abs(delta)):
+        r.key(key, wait=0.45)
+    moves["moves"] = delta
     r.shot("rail-on-rung")
     r.key(23)
     indicator_logged = False
@@ -500,6 +516,31 @@ def switch_quality(r: Runner, target: str) -> dict:
     moves.update({"indicator_logged": indicator_logged, "ocr_switch": ocr_switch,
                   "landed": landed, "want": want, "rend": rend, "dt_ms": dt})
     return moves
+
+
+
+def reset_quality(r: Runner) -> None:
+    """Best-effort teardown: put the quality preference back to Auto.
+
+    A switch test picks a rung, and applyQuality PERSISTS it (measured: a blind rail tap left 720 as
+    the device preference). QA must not leave the TV pinned to a test value.
+    """
+    try:
+        r.adb("shell", "logcat", "-c")
+        r.key(20, wait=0.6)
+        for _ in range(5):
+            r.key(22, wait=0.35)
+        r.key(23, wait=0.8)
+        labels = r.texts()
+        if any("QUALITY" in g.upper() for g in labels):
+            r.key(19, wait=0.3)  # normalise to the first row (Auto)
+            r.key(23, wait=0.8)
+            r.log.append("teardown: quality reset to Auto")
+        else:
+            r.key(4, wait=0.5)
+    except Exception as exc:  # noqa: BLE001
+        r.log.append(f"teardown failed: {exc}")
+
 
 
 def main(argv: list[str]) -> int:
@@ -558,6 +599,10 @@ def main(argv: list[str]) -> int:
         except Exception:  # noqa: BLE001
             pass
 
+    try:
+        reset_quality(r)
+    except Exception:  # noqa: BLE001
+        pass
     report["log"] = r.log
     report["launch"] = r.launch_cmd
     shots = [p for p in os.listdir(r.out) if p.lower().endswith(".png")]
