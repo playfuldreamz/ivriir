@@ -496,7 +496,7 @@ def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int, year
     if not any(f"tmdb {tmdb}" in g.lower() for g in got):
         r.shot("fail_detail_wrong")
         raise AssertionError(f"opened wrong Detail for {title!r}: {got[:5]}")
-    r.shot("03_detail_badge")
+    r.shot("03_detail_pills")
     r.log.append(f"detail ok tmdb={tmdb} title={title!r}")
 
 def start_playback(r: Runner) -> None:
@@ -799,6 +799,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--soak-seconds", type=int, default=300)
     ap.add_argument("--prefer-4k", action="store_true")
     ap.add_argument("--title", default=None, help="restrict the pool to this substring")
+    ap.add_argument("--detail-wait", type=int, default=0,
+                    help="seconds to linger on Detail before PLAY (pill readiness capture)")
     ap.add_argument("--no-switch", action="store_true",
                     help="obs mode: play and DO NOT touch the quality rail (auto-upgrade proof)")
     ap.add_argument("--visual", action="store_true",
@@ -832,6 +834,11 @@ def main(argv: list[str]) -> int:
     try:
         launch_search(r)
         opened = search_and_open(r, query, title, tmdb, row, year)
+        if args.detail_wait:
+            # Lingering on Detail is what a real reader does; capture the readiness pill AFTER the
+            # mint has had time to flip from the spinning state to the proven one.
+            time.sleep(args.detail_wait)
+            r.shot("03b_detail_ready")
         if args.no_switch:
             # Automatic-upgrade observation: real flow, press PLAY, then leave the remote alone.
             start_playback(r)
@@ -853,7 +860,7 @@ def main(argv: list[str]) -> int:
                 report["reason"] = f"incidents during auto-upgrade window: {incidents}"
             else:
                 report["result"] = "PASS"
-            r.shot("07-auto-upgraded")
+            r.shot("06_auto_upgrade")
         elif args.visual:
             start_playback(r)
             r.shot("04_play_open")
@@ -891,27 +898,31 @@ def main(argv: list[str]) -> int:
         else:
             report["soak"] = play_and_soak(r, args.soak_seconds)
             report["switch"] = switch_quality(r, "720p")
-        incidents = {k: v for k, v in report["soak"]["incidents"].items() if v}
-        tail = " ".join((report["soak"].get("tail") or [""]))
-        m_rend = re.search(r"rend=(\d+)x(\d+)", tail)
-        final_w = int(m_rend.group(1)) if m_rend else 0
-        final_h = int(m_rend.group(2)) if m_rend else 0
-        # Cinema aspect encodes report 1920x860 (2.23:1), not 1920x1080: judge the class by width OR
-        # height, otherwise a healthy 1080-class picture is scored as a drop.
-        healthy = final_w >= 1920 or final_h >= 1080
-        refused_ok = bool(report.get("switch_refused")) and healthy
-        if incidents:
-            report["result"] = "FAIL"
-            report["reason"] = f"incidents during soak: {incidents}"
-        elif not report["switch"]["landed"] and not refused_ok:
-            report["result"] = "FAIL"
-            report["reason"] = "quality switch never landed and no clean refusal was recorded"
-        else:
-            if args.soak_seconds < 300 and not args.allow_short:
-                report["result"] = "FAIL"
-                report["reason"] = f"soak {args.soak_seconds}s is below the 300s acceptance bar"
-            else:
-                report["result"] = "PASS"
+        # A --no-switch run is an observation of the automatic upgrade, not an acceptance run:
+        # its own result was decided above, so do not re-score it here (the upgrade it is
+        # watching for IS a 'swap trigger=' line and would fail itself).
+        if not args.no_switch:
+                incidents = {k: v for k, v in report["soak"]["incidents"].items() if v}
+                tail = " ".join((report["soak"].get("tail") or [""]))
+                m_rend = re.search(r"rend=(\d+)x(\d+)", tail)
+                final_w = int(m_rend.group(1)) if m_rend else 0
+                final_h = int(m_rend.group(2)) if m_rend else 0
+                # Cinema aspect encodes report 1920x860 (2.23:1), not 1920x1080: judge the class by width OR
+                # height, otherwise a healthy 1080-class picture is scored as a drop.
+                healthy = final_w >= 1920 or final_h >= 1080
+                refused_ok = bool(report.get("switch_refused")) and healthy
+                if incidents:
+                    report["result"] = "FAIL"
+                    report["reason"] = f"incidents during soak: {incidents}"
+                elif not report["switch"]["landed"] and not refused_ok:
+                    report["result"] = "FAIL"
+                    report["reason"] = "quality switch never landed and no clean refusal was recorded"
+                else:
+                    if args.soak_seconds < 300 and not args.allow_short:
+                        report["result"] = "FAIL"
+                        report["reason"] = f"soak {args.soak_seconds}s is below the 300s acceptance bar"
+                    else:
+                        report["result"] = "PASS"
     except Exception as exc:  # noqa: BLE001
         report["result"] = "FAIL"
         report["reason"] = f"{type(exc).__name__}: {exc}"

@@ -1309,6 +1309,26 @@ private fun DetailScreen(
     // 124 samples, 0 rebuffers), pre-minting on every 4K title would burn a 12-17 s WebView on
     // a 1.75 GB/32-bit box for nothing.
     var needsVidfast by remember(item.tmdbId) { mutableStateOf(false) }
+    // Per-rung readiness: contract rung is known from the ladder; the vidfast 4K rung is only
+    // advertised once the mint PROVES top>=2160 (never a fake 4K, never a stuck spinner).
+    var mintState by remember(item.tmdbId) { mutableStateOf(0) }
+    var mintTop by remember(item.tmdbId) { mutableStateOf(0) }
+    // Set by start() right before navigation: DisposableEffect must NOT cancel a mint that is
+    // about to be consumed by the player.
+    var startingPlayback by remember(item.tmdbId) { mutableStateOf(false) }
+    var startOver by remember(item.tmdbId) { mutableStateOf(false) }
+    // Progress is read from history regardless of entry route (Search, Home, long-press Details),
+    // so the bar and RESUME/START OVER are identical everywhere.
+    val historyEntry = remember(item.tmdbId, initialSeason, initialEpisode) {
+        ContinueWatching.find(ctx, item.type, item.tmdbId, initialSeason, initialEpisode)
+    }
+    val progressFrac = remember(historyEntry, startOver) {
+        if (historyEntry == null) 0f
+        else if (startOver) 0f
+        else if (historyEntry.durationMs > 0) {
+            (historyEntry.positionMs.toFloat() / historyEntry.durationMs).coerceIn(0f, 1f)
+        } else 0f
+    }
 
     LaunchedEffect(item.tmdbId) {
         if (isTv) {
@@ -1451,18 +1471,34 @@ private fun DetailScreen(
                     val seasonNo = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
                     val episodeNo = if (isTv) episode else 1
                     VidfastMintCache.start(a, item.tmdbId, item.type, seasonNo, episodeNo)
+                    // Poll until the outcome is known so the pill flips to ✓ 4K or 4K —.
+                    while (true) {
+                        val (s, top) = VidfastMintCache.status(item.tmdbId, item.type, seasonNo, episodeNo)
+                        mintState = s
+                        mintTop = top
+                        if (s == 2 || s == 3) break
+                        kotlinx.coroutines.delay(400)
+                    }
                 }
             }
         }
     }
 
+    DisposableEffect(item.tmdbId) {
+        onDispose {
+            if (!startingPlayback) VidfastMintCache.cancel()
+        }
+    }
+
     fun start(epOverride: Int? = null) {
+        startingPlayback = true
         val seasonNumber = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
         val episodeNumber = if (isTv) (epOverride ?: episode) else 1
         val label = if (isTv) "${item.title}  S$seasonNumber E$episodeNumber" else item.title
         // Resume only the episode the Detail was opened for. Selecting a different episode must
         // not inherit the saved position of the first one.
-        val startAt = if (seasonNumber == initialSeason && episodeNumber == initialEpisode) initialPositionMs else 0L
+        val startAt = if (startOver) 0L
+        else if (seasonNumber == initialSeason && episodeNumber == initialEpisode) initialPositionMs else 0L
         // "Up next" is computed here because this is the only place that has the whole season
         // list; the player then needs no network call when the episode ends.
         val nextEpisode = if (isTv) {
@@ -1689,16 +1725,77 @@ private fun DetailScreen(
                 Spacer(Modifier.height(4.dp))
                 // The promise, before PLAY. Amber below 1080 means the source cannot hold a
                 // real 1080p rung, which is information the old UI only exposed after the fact.
-                SgLabel(
+                Row(
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                ) {
+                    ReadinessPill(
+                        text = when {
+                            contractRung <= 0 -> "… MEASURING"
+                            contractKbps > 0 ->
+                                "✓ ${heightLabel(contractRung).uppercase()} · $contractKbps KBPS"
+                            else -> "✓ ${heightLabel(contractRung).uppercase()}"
+                        },
+                        color = if (contractRung >= 1080) SG.signal else SG.amber,
+                    )
+                    // The 4K pill only appears when 4K is actually reachable: either the ladder has
+                    // it, or the vidfast mint is running/proven. A failed or sub-2160p mint becomes
+                    // a muted "4K —", never a fake check and never a spinner that never stops.
                     when {
-                        contractRung <= 0 -> "QUALITY  MEASURING"
-                        contractKbps > 0 ->
-                            "QUALITY  ${heightLabel(contractRung).uppercase()}  ${contractKbps} KBPS"
-                        else -> "QUALITY  ${heightLabel(contractRung).uppercase()}"
-                    },
-                    color = if (contractRung >= 1080) SG.signal else SG.amber,
-                    size = ST.meta,
-                )
+                        contractRung >= 2160 -> ReadinessPill(
+                            text = "✓ 4K", color = SG.signal,
+                        )
+                        needsVidfast && mintState == 1 -> ReadinessPill(
+                            text = "⟳ 4K", color = SG.amber,
+                        )
+                        needsVidfast && mintState == 2 && mintTop >= 2160 -> ReadinessPill(
+                            text = "✓ 4K", color = SG.signal,
+                        )
+                        needsVidfast -> ReadinessPill(
+                            text = "4K —", color = SG.muted,
+                        )
+                        else -> ReadinessPill(
+                            text = "4K —", color = SG.muted,
+                        )
+                    }
+                }
+                if (historyEntry != null && historyEntry.positionMs > 0) {
+                    Spacer(Modifier.height(8.dp))
+                    // Progress is shown on EVERY route into Detail, not just a resume tap.
+                    Box(
+                        Modifier
+                            .width(240.dp)
+                            .height(3.dp)
+                            .background(SG.muted.copy(alpha = 0.25f)),
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth(progressFrac)
+                                .height(3.dp)
+                                .background(SG.signal),
+                        )
+                    }
+                    Spacer(Modifier.height(5.dp))
+                    Row(
+                        horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    ) {
+                        SgLabel(
+                            "${if (startOver) "START OVER" else "RESUME"} ${fmt(if (startOver) 0L else historyEntry.positionMs)}",
+                            color = if (startOver) SG.amber else SG.signal,
+                            size = ST.meta,
+                        )
+                        Box(
+                            Modifier
+                                .border(1.dp, SG.muted.copy(alpha = 0.5f))
+                                .clickable { startOver = !startOver }
+                                .focusable()
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            SgLabel(if (startOver) "RESUME" else "START OVER", color = SG.muted, size = ST.meta)
+                        }
+                    }
+                }
                 Spacer(Modifier.height(5.dp))
                 Text(
                     item.title,
@@ -2485,6 +2582,24 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         }
     }
     var attempt by remember { mutableStateOf(0) }
+    // A direct-to-player route (Continue Watching) never visits Detail, so it must start the same
+    // pre-mint here. The mint lives in a process-wide cache, so the SwapCoordinator path picks it up
+    // and upgrades 1080p -> 4K ~15 s into the resume without the user touching anything.
+    LaunchedEffect(request.tmdbId, request.season, request.episode) {
+        val pref = PlayerPrefs.quality(context) ?: 0
+        val ladderTop = request.ladderVariants.maxOfOrNull { it.rung } ?: 0
+        // ladderTop == 0 means this route (Continue Watching) never loaded the ladder at all.
+        // Starting the mint then is the safe direction: without it the upgrade can only happen
+        // after onStreamMax, which costs an extra ~13 s. A native-4K title merely wastes one
+        // unused mint; a 1080p title would otherwise stay 1080p for that whole window.
+        val unknownLadder = ladderTop == 0
+        if (pref >= 2160 && (unknownLadder || ladderTop in 1 until 2160) &&
+            VidfastMintCache.peek(request.tmdbId, request.type, request.season, request.episode) == null
+        ) {
+            android.util.Log.i("IvriirDiag", "premint start from player (no Detail): tmdb=${request.tmdbId}")
+            VidfastMintCache.start(context, request.tmdbId, request.type, request.season, request.episode)
+        }
+    }
     var fallbackToWeb by remember { mutableStateOf(attempts.isEmpty()) }
     // Device-minted fallback (see onError): 0 = not tried, 1 = tried.
     var deviceTry by remember { mutableStateOf(0) }
@@ -3369,6 +3484,18 @@ internal object ST {
 
 /** Mono label: every status, count and metadata line in this language is monospace. */
 @Composable
+private fun ReadinessPill(text: String, color: androidx.compose.ui.graphics.Color) {
+    Box(
+        Modifier
+            .border(1.dp, color.copy(alpha = 0.45f))
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    ) {
+        SgLabel(text, color = color, size = ST.meta)
+    }
+}
+
+/** Mono label: every status, count and metadata line in this language is monospace. */
+@Composable
 internal fun SgLabel(
     text: String,
     color: Color = SG.muted,
@@ -3786,12 +3913,41 @@ private object VidfastMintCache {
     @Volatile
     private var job: kotlinx.coroutines.Deferred<Entry?>? = null
 
+    @Volatile
+    private var lastKey: Key? = null
+
+    /** 0 idle, 1 running, 2 ready, 3 failed. Read by the Detail readiness pills. */
+    @Volatile
+    private var lastOutcome: Int = 0
+
+    fun status(tmdbId: Int, type: String, season: Int, episode: Int): Pair<Int, Int> {
+        val key = Key(tmdbId, type, season, episode)
+        peek(tmdbId, type, season, episode)?.let { return 2 to it.top }
+        val running = job
+        if (running != null && jobKey == key && running.isActive) return 1 to 0
+        if (lastKey == key && lastOutcome == 3) return 3 to 0
+        return 0 to 0
+    }
+
+    /** Back-out to Home/Search: stop holding a WebView and a mint for a page the user left. */
+    fun cancel() {
+        job?.cancel()
+        job = null
+        jobKey = null
+        entry = null
+        lastOutcome = 3
+        WebViewPrewarm.release()
+        android.util.Log.i("IvriirDiag", "premint cancel (left Detail without playing)")
+    }
+
     fun start(context: android.content.Context, tmdbId: Int, type: String, season: Int, episode: Int) {
         val key = Key(tmdbId, type, season, episode)
         val running = job
         if (running != null && jobKey == key && running.isActive) return
         if (peek(tmdbId, type, season, episode) != null) return
         jobKey = key
+        lastKey = key
+        lastOutcome = 1
         android.util.Log.i("IvriirDiag", "premint start tmdb=$tmdbId ep=$season/$episode")
         job = scope.async {
             val t0 = System.currentTimeMillis()
@@ -3811,6 +3967,7 @@ private object VidfastMintCache {
                     at = System.currentTimeMillis(),
                 )
                 entry = e
+                lastOutcome = 2
                 android.util.Log.i(
                     "IvriirDiag",
                     "premint done tmdb=$tmdbId ep=$season/$episode top=${top}p " +
@@ -3818,6 +3975,7 @@ private object VidfastMintCache {
                 )
                 e
             } else {
+                lastOutcome = 3
                 android.util.Log.i(
                     "IvriirDiag",
                     "premint failed tmdb=$tmdbId dt=${System.currentTimeMillis() - t0}ms " +
