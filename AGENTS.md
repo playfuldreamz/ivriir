@@ -199,6 +199,12 @@ a PASS without a verifier-clean run directory is not a pass.**
   never describe a screenshot you did not see.
 - A manual quality change must log `apply ui target=` and land (`apply done`); source switches must
   log `switch ui phase=` / `switch rend`. A silent switch is a bug.
+- **Navigation invariants:** read `qa/README.md` section 'Navigation invariants' BEFORE editing
+  the harness. Never press ENTER without a geometric focus assertion; the results grid is two
+  columns with repeated titles (identity = title+year, move UP/DOWN + LEFT/RIGHT); a screen
+  check must match `N RESULTS` and the root package, not the word 'Search'. `python qa/test_nav.py`
+  must pass before device work. Visual gate (`--visual --soak-seconds 25`) first; a 300 s soak is
+  a separate deliberate run, never the first signal.
 - Measured baseline (AFTMM, 2026-12-09): native cinesrc 4K (The Odyssey) 300 s, 0 incidents; rail
   switch 2160->1080 **627 ms**, 1080->2160 **392 ms**, indicator logged both ways. vidfast 4K is
   offered on 1080-cached titles (`2160p (4K) - vidfast (~12s)`): mint+swap commits with

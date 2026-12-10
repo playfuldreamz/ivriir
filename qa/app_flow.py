@@ -156,11 +156,12 @@ def focused_text(xml: str) -> str:
 
 
 
-def result_rows(xml: str) -> list[tuple[str, int | None]]:
-    """Result (title, year) pairs in on-screen order, paired by geometry.
+def result_rows(xml: str) -> list[tuple[str, int | None, int, int]]:
+    """Rendered result cards as (title, year, x, y), ordered like the UI grid.
 
-    Same-named title collisions are real (The Odyssey 1997 series vs 2026 film), so the YEAR comes
-    from the card's meta line and selection must match both.
+    The Search screen is a TWO-COLUMN grid and the same title can appear twice (The Gallerist 2026
+    is left of The Gallerist 2021 on one visual row), so a y-only model is wrong: the card identity
+    is (title, year) and its position is (visual row, column), derived from (y, x).
     """
     nodes = []
     for m in re.finditer(r"<node[^>]*>", xml):
@@ -168,32 +169,89 @@ def result_rows(xml: str) -> list[tuple[str, int | None]]:
         tm = re.search(r'text="([^"]*)"', node)
         bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
         if tm and bm and tm.group(1).strip():
-            nodes.append((int(bm.group(2)), int(bm.group(1)), tm.group(1).strip()))
+            nodes.append((int(bm.group(2)), int(bm.group(1)), int(bm.group(3)), tm.group(1).strip()))
     side_menu = {"HOME", "SEARCH", "CONTINUE", "TRENDING", "POPULAR", "TOP RATED", "SERIES"}
-    rows: list[tuple[int, str, int | None]] = []
-    for y, x, text in nodes:
-        m = re.match(r"^(\d{4})\s*[\u00b7*]", text)
-        if not m:
+    cards: list[tuple[int, int, int, str, int | None]] = []
+    for y, x, x2, text in nodes:
+        meta = re.match(r"^(\d{4})\s*[\u00b7*]", text)
+        if not meta:
             continue
-        year = int(m.group(1))
+        year = int(meta.group(1))
         above = [
             n for n in nodes
             if n[0] < y and y - n[0] < 140
-            and abs(n[1] - x) < 140           # same card column; badges/menus sit elsewhere
-            and n[2].upper() not in side_menu
-            and not re.match(r"^\d", n[2])
-            and len(n[2]) > 3
+            and abs(n[1] - x) < 160
+            and n[3].upper() not in side_menu
+            and not re.match(r"^\d", n[3])
+            and len(n[3]) > 3
         ]
         if above:
-            rows.append((y, max(above, key=lambda n: n[0])[2], year))
-    seen: list[tuple[str, int | None]] = []
-    keys = set()
-    for _, title, year in sorted(rows):
-        key = (title, year)  # same-named titles are different rows (The Odyssey 1997 vs 2026)
-        if key not in keys:
-            keys.add(key)
-            seen.append((title, year))
-    return seen
+            title_node = max(above, key=lambda n: n[0])
+            # Anchor the card on its TITLE node, not the year line: the title's y is what the grid
+            # bucketing and the focus geometry compare against.
+            cards.append((title_node[0], title_node[1], year, title_node[3], x2))
+    out: list[tuple[str, int | None, int, int]] = []
+    seen = set()
+    for y, x, year, title, x2 in sorted(cards):
+        key = (title, year, x // 8)  # two cards on one row share y but not x
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((title, year, x, y))
+    return out
+
+
+def grid_positions(rows: list[tuple[str, int | None, int, int]]) -> list[tuple[int, int]]:
+    """(visual_row, column) for each rendered card, from its (y, x)."""
+    if not rows:
+        return []
+    ys = sorted({y for _, _, _, y in rows})
+    buckets = []
+    for y in ys:
+        if not buckets or abs(y - buckets[-1][-1]) > 60:
+            buckets.append([y])
+        else:
+            buckets[-1].append(y)
+    row_of = {}
+    for i, b in enumerate(buckets):
+        for y in b:
+            row_of[y] = i
+    positions = []
+    for title, year, x, y in rows:
+        r = row_of[y]
+        same = sorted([(xx, tt) for tt, yy, xx, yyy in rows if yyy in buckets[r]])
+        col = next((k for k, (xx, _) in enumerate(same) if xx == x), 0)
+        positions.append((r, col))
+    return positions
+
+
+def card_index_at(xml: str, rows: list[tuple[str, int | None, int, int]]) -> int | None:
+    """Which rendered card the focused node covers, by geometry (works for same-title twins)."""
+    rects = []
+    for m in re.finditer(r"<node[^>]*>", xml):
+        node = m.group(0)
+        tm = re.search(r'text="([^"]*)"', node)
+        bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
+        if not bm:
+            continue
+        rects.append((tm.group(1).strip() if tm else "",
+                      (int(bm.group(1)), int(bm.group(2)), int(bm.group(3)), int(bm.group(4))),
+                      'focused="true"' in node))
+    focused = [r for _, r, f in rects if f]
+    if not focused:
+        return None
+    for i, (title, year, x, y) in enumerate(rows):
+        want = norm(title)
+        for text, rect, _ in rects:
+            if norm(text) != want:
+                continue
+            cx, cy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+            if abs(cx - x) > 220:  # the twin sits in the other column
+                continue
+            for fx1, fy1, fx2, fy2 in focused:
+                if fx1 - 8 <= cx <= fx2 + 8 and fy1 - 8 <= cy <= fy2 + 8:
+                    return i
+    return None
 
 def norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
@@ -325,7 +383,7 @@ def launch_search(r: Runner) -> None:
 
 
 def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int, year: int | None = None) -> None:
-    r.require("search", "search screen")
+    r.require("RESULTS", "search screen with results")
 
     # Field is empty thanks to pm clear; type once and verify from the visible text.
     typed = False
@@ -372,41 +430,50 @@ def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int, year
     for attempt in range(3):
         r.key(4, wait=1.5)
         vis = r.texts()
-        if any("SEARCH" in g.upper() for g in vis):
+        if on_results(vis):
             break
         r.log.append(f"back {attempt + 1} left Search ({vis[:3]}); reopening and retyping")
         launch_search(r)
         r.adb("shell", "input", "text", query.replace(" ", "%s"))
         time.sleep(2.5)
-    if not any("SEARCH" in g.upper() for g in r.texts()):
+    if not on_results(r.texts()):
         raise AssertionError(f"not on Search after IME recovery; screen={r.texts()[:6]}")
 
-    # Row comes from the rendered list (geometry), not from the engine's order.
+    # Row identity = (title, year) from the rendered grid; movement is grid-aware (row/column).
     rows = result_rows(r.dump())
-    cands = [i for i, (g, y) in enumerate(rows) if norm(g) == norm(title)]
+    cands = [i for i, (g, y, _x, _y) in enumerate(rows) if norm(g) == norm(title)]
     idx = next((i for i in cands if year and rows[i][1] == year), cands[0] if cands else None)
-    r.log.append(f"screen rows={rows[:10]} target={title!r} year={year} idx={idx}")
+    r.log.append(f"screen rows={rows[:12]} target={title!r} year={year} idx={idx}")
     if idx is None:
         r.shot("results-missing")
-        raise AssertionError(f"{title!r} not in rendered results: {rows[:10]}")
-    # 02 result-focused: leave the text field, then PROVE focus sits on the TARGET card before
-    # pressing ENTER. Focus is not where the handoff implies (measured: one DOWN landed on row 2),
-    # so move by delta from the row that actually has focus and re-check.
-    for attempt in range(min(len(rows) + 3, 12)):
-        fidx = focused_row_index(r.dump(), rows)
-        if fidx == idx:
+        raise AssertionError(f"{title!r} not in rendered results: {rows[:12]}")
+
+    # 02 result-focused: move by delta from the card that ACTUALLY has focus, then prove it.
+    pos = grid_positions(rows)
+    tr, tc = pos[idx]
+    for attempt in range(10):
+        cur = card_index_at(r.dump(), rows)
+        if cur == idx:
             break
-        if fidx is None:
-            r.key(20, wait=0.5)          # enter the grid
+        if cur is None:
+            r.key(20, wait=0.5)  # enter the grid
+            continue
+        cr, cc = pos[cur]
+        if tr < cr:
+            r.key(19, wait=0.35)
+        elif tr > cr:
+            r.key(20, wait=0.35)
+        elif tc < cc:
+            r.key(21, wait=0.35)
         else:
-            r.key(19 if idx < fidx else 20, wait=0.4)
-        r.log.append(f"focus move attempt {attempt + 1}: fidx={fidx} want={idx}")
+            r.key(22, wait=0.35)
     xml = r.dump()
     r.shot("02_result_focused")
-    if focused_row_index(xml, rows) != idx:
+    if card_index_at(xml, rows) != idx:
         r.shot("fail_result_focus")
         raise AssertionError(
-            f"focus is not on {title!r} (row {idx}) after navigation; refusing ENTER. screen={r.texts()[:6]}"
+            f"focus is not on {title!r} (row {idx}) after grid navigation; refusing ENTER. "
+            f"screen={r.texts()[:6]}"
         )
     # 03 detail-badge
     r.key(23, wait=0.9)
@@ -531,13 +598,17 @@ def switch_quality(r: Runner, target: str, wait_s: int = 30) -> dict:
             (i for i, l in enumerate(labels) if plain(l) and l.startswith(f"{cur}p")),
             0,
         )
-    # A row for a rung that is not currently decoding carries a " · playing X" suffix, so the
-    # TARGET must match on prefix only; what must be excluded is the vidfast source-switch row.
+    # A row for a rung that is not currently decoding carries a " · playing X" suffix, so the TARGET
+    # matches on prefix. Prefer a native rendition row, but FALL BACK to the vidfast source-switch
+    # row: on a 1080p-ladder title that row is the ONLY 2160 option (measured: Wildwood's rail is
+    # Auto/1080/720/2160-vidfast and the first implementation refused it as "row not found").
     tgt = next(
         (i for i, l in enumerate(labels)
          if l.startswith(target) and "vidfast" not in l.lower()),
         None,
     )
+    if tgt is None:
+        tgt = next((i for i, l in enumerate(labels) if l.startswith(target)), None)
     r.log.append(f"rail rows={labels} cur={cur} curIdx={cur_idx} target={target} tgt={tgt}")
     moves: dict = {"labels": labels, "cur": cur, "cur_idx": cur_idx, "tgt": tgt, "moves": 0}
     if tgt is None:
@@ -613,6 +684,13 @@ def reset_quality(r: Runner) -> None:
 
 
 
+
+def on_results(vis: list[str]) -> bool:
+    """True only on the Search screen WITH a result count. Home also contains the word 'Search'
+    (side rail) - that false positive sent one run down the Home rail and opened a hero card."""
+    return any(re.search(r"\b\d+ RESULTS\b", g.upper()) for g in vis)
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--serial", required=True)
@@ -641,6 +719,19 @@ def main(argv: list[str]) -> int:
             # Sources switches (vidfast mint + standby handoff) run 20-35 s; 55 s is the bounded wait.
             sw = switch_quality(r, "2160p", wait_s=55)
             report["switch_up"] = sw
+            # A title with no 4K anywhere (e.g. a new cinema rip) MUST refuse cleanly and keep the
+            # healthy source. That is a product PASS, not a test failure - but only if the picture
+            # never dropped below the contract and nothing crashed.
+            if not sw.get("landed"):
+                log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
+                refused = any(k in log for k in ("switch-failed", "outcome=aborted", "vidfast_max_"))
+                report["switch_outcome"] = (
+                    "no-4k-available: refused cleanly, stayed on source" if refused
+                    else "switch did not land and no refusal was logged"
+                )
+                report["switch_refused"] = refused
+            else:
+                report["switch_outcome"] = "switched"
             report["switch"] = sw
             r.shot("06_switched")
             report["soak"] = play_and_soak(r, args.soak_seconds, started=True)
@@ -660,12 +751,20 @@ def main(argv: list[str]) -> int:
             report["soak"] = play_and_soak(r, args.soak_seconds)
             report["switch"] = switch_quality(r, "720p")
         incidents = {k: v for k, v in report["soak"]["incidents"].items() if v}
+        tail = " ".join((report["soak"].get("tail") or [""]))
+        m_rend = re.search(r"rend=(\d+)x(\d+)", tail)
+        final_w = int(m_rend.group(1)) if m_rend else 0
+        final_h = int(m_rend.group(2)) if m_rend else 0
+        # Cinema aspect encodes report 1920x860 (2.23:1), not 1920x1080: judge the class by width OR
+        # height, otherwise a healthy 1080-class picture is scored as a drop.
+        healthy = final_w >= 1920 or final_h >= 1080
+        refused_ok = bool(report.get("switch_refused")) and healthy
         if incidents:
             report["result"] = "FAIL"
             report["reason"] = f"incidents during soak: {incidents}"
-        elif not report["switch"]["landed"]:
+        elif not report["switch"]["landed"] and not refused_ok:
             report["result"] = "FAIL"
-            report["reason"] = "quality switch never landed"
+            report["reason"] = "quality switch never landed and no clean refusal was recorded"
         else:
             if args.soak_seconds < 300 and not args.allow_short:
                 report["result"] = "FAIL"

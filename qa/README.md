@@ -64,3 +64,26 @@ Watching a flow is not only asserting its goal. Every run reports what it *saw*:
 result instead of the film, a keyboard that swallows the D-pad, a fallback WebView player, a
 `FAILED` switch phase. Those go in `report.json: log` (the harness already records them) and the
 verifier requires the log to be present, not empty.
+
+## Navigation invariants (learned the hard way - encode these, do not rediscover)
+
+1. **Never press ENTER without a focus assertion.** Every action is `screenshot -> assert -> act`.
+   The gate must be geometric: the focused node's bounds contain the target's title node. A blind
+   ENTER opened a featured hero, then a wrong film, then soaked it for 5 minutes.
+2. **The Search screen is a TWO-COLUMN grid and titles repeat.** The Gallerist (2026) sits left of
+   The Gallerist (2021) on one visual row. Card identity is `(title, year)`; position is
+   `(visual row, column)` derived from `(y, x)`. Move UP/DOWN between rows, LEFT/RIGHT between
+   columns. `qa/test_nav.py` pins this model offline - run it before any device work
+   (`python qa/test_nav.py`).
+3. **A screen check must match `N RESULTS`, not the word "Search".** Home's side rail contains
+   "Search", so a substring check passes on the wrong screen and the next ENTER leaves the app.
+   Also assert the dump's root `package` is `com.ivriir.tv`.
+4. **Cinema aspect:** encodes report `1920x860`/`3840x1600`. Judge a rung by WIDTH or HEIGHT, never
+   height alone, or a healthy 1080/4K picture scores as a drop.
+5. **"No 4K available" is a PASS when it refuses cleanly.** New cinema rips have no 4K anywhere;
+   the correct behaviour is to keep the healthy source (`switch-failed` + still 1080-class). The
+   harness records `switch_outcome: no-4k-available`.
+6. **Visual gate first, endurance second.** `--visual --soak-seconds 25` gives six reviewable PNGs
+   per title in ~1-2 minutes; a 300 s soak is a separate, deliberate run on flagship paths only,
+   after the visual step-through is green. A 5-minute blind soak must never be the first signal.
+
