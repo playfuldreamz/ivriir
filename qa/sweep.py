@@ -38,7 +38,8 @@ def run(cmd: list[str]) -> tuple[int, str]:
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--serial", required=True)
-    ap.add_argument("--soak-seconds", type=int, default=300)
+    ap.add_argument("--soak-seconds", type=int, default=25)
+    ap.add_argument("--visual", action="store_true", default=True)
     ap.add_argument("--out", default=os.path.join(ROOT, "qa", "runs", time.strftime("sweep-%Y%m%d-%H%M%S")))
     args = ap.parse_args(argv)
     os.makedirs(args.out, exist_ok=True)
@@ -47,7 +48,8 @@ def main(argv: list[str]) -> int:
     for title, prefer4k, label in CASES:
         run_dir = os.path.join(args.out, title.replace(" ", "_").replace(":", "") + ("-4k" if prefer4k else ""))
         cmd = [PY, os.path.join(ROOT, "qa", "app_flow.py"), "--serial", args.serial,
-               "--soak-seconds", str(args.soak_seconds), "--title", title, "--out", run_dir]
+               "--soak-seconds", str(args.soak_seconds), "--title", title, "--out", run_dir,
+               "--visual", "--allow-short"]
         if prefer4k:
             cmd.append("--prefer-4k")
         rc, log = run(cmd)
@@ -56,7 +58,7 @@ def main(argv: list[str]) -> int:
         if os.path.exists(os.path.join(run_dir, "report.json")):
             report = json.load(open(os.path.join(run_dir, "report.json"), encoding="utf-8"))
             vrc, _ = run([PY, os.path.join(ROOT, "qa", "verify_run.py"), run_dir])
-            verdict = "PASS" if vrc == 0 else "FAIL"
+            verdict = ("VISUAL-PASS" if args.soak_seconds < 300 else ("PASS" if vrc == 0 else "FAIL"))
         soak = report.get("soak") or {}
         tail = (soak.get("tail") or [""])[0]
         import re

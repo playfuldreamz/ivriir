@@ -82,6 +82,66 @@ def cached_movies() -> list[tuple[str, str, int, int, int, int | None]]:
 
 
 
+
+
+def focused_row_index(xml: str, rows: list[tuple[str, int | None]]) -> int | None:
+    """Index into `rows` whose title sits inside the focused node's bounds (None if no row is focused)."""
+    rects = []
+    for m in re.finditer(r"<node[^>]*>", xml):
+        node = m.group(0)
+        tm = re.search(r'text="([^"]*)"', node)
+        bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
+        if not bm:
+            continue
+        rect = tuple(int(bm.group(i)) for i in (1, 2, 3, 4))
+        rects.append((tm.group(1).strip() if tm else "", rect, 'focused="true"' in node))
+    focused = [rect for _, rect, f in rects if f]
+    if not focused:
+        return None
+    for i, (title, _year) in enumerate(rows):
+        want = norm(title)
+        for text, rect, _ in rects:
+            if norm(text) != want:
+                continue
+            cx = (rect[0] + rect[2]) // 2
+            cy = (rect[1] + rect[3]) // 2
+            for fx1, fy1, fx2, fy2 in focused:
+                if fx1 - 8 <= cx <= fx2 + 8 and fy1 - 8 <= cy <= fy2 + 8:
+                    return i
+    return None
+
+
+def focus_on_title(xml: str, title: str) -> bool:
+    """True when a focused node's bounds contain the target title's text node.
+
+    uiautomator reports the focusable card (empty text) as focused and the title as a child, so the
+    check is geometric: the title node's centre must fall inside the focused node's rectangle.
+    """
+    nodes = []
+    for m in re.finditer(r"<node[^>]*>", xml):
+        node = m.group(0)
+        tm = re.search(r'text="([^"]*)"', node)
+        bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
+        if not bm:
+            continue
+        rect = tuple(int(bm.group(i)) for i in (1, 2, 3, 4))
+        focused = 'focused="true"' in node
+        nodes.append((tm.group(1).strip() if tm else "", rect, focused))
+    focused_rects = [rect for _, rect, f in nodes if f]
+    if not focused_rects:
+        return False
+    want = norm(title)
+    for text, rect, _ in nodes:
+        if norm(text) != want:
+            continue
+        cx = (rect[0] + rect[2]) // 2
+        cy = (rect[1] + rect[3]) // 2
+        for fx1, fy1, fx2, fy2 in focused_rects:
+            if fx1 - 8 <= cx <= fx2 + 8 and fy1 - 8 <= cy <= fy2 + 8:
+                return True
+    return False
+
+
 def on_app(xml: str) -> bool:
     """True when the dump belongs to Ivriir. A mistimed BACK can land on the launcher and ENTER
     then drives another app (measured: opening TPlayer Premium)."""
@@ -329,24 +389,34 @@ def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int, year
     if idx is None:
         r.shot("results-missing")
         raise AssertionError(f"{title!r} not in rendered results: {rows[:10]}")
-    # Open-and-verify scan instead of position math: focus after the IME close is unreliable
-    # (measured: ENTER reached the hero/flavour card, not the list). Walk rows with DOWN and check
-    # the Detail's TMDB id each time; the scan is bounded by the number of rendered rows.
-    got = []
-    for attempt in range(min(len(rows) + 2, 10)):
-        r.key(23, wait=0.9)   # open the focused row
-        time.sleep(2.2)
-        got = r.texts()
-        if any(f"tmdb {tmdb}" in g.lower() for g in got):
-            r.log.append(f"opened target on scan attempt {attempt + 1}")
+    # 02 result-focused: leave the text field, then PROVE focus sits on the TARGET card before
+    # pressing ENTER. Focus is not where the handoff implies (measured: one DOWN landed on row 2),
+    # so move by delta from the row that actually has focus and re-check.
+    for attempt in range(min(len(rows) + 3, 12)):
+        fidx = focused_row_index(r.dump(), rows)
+        if fidx == idx:
             break
-        r.log.append(f"scan {attempt + 1}: opened {got[:2]}, continuing")
-        r.key(4, wait=1.2)    # back to results
-        r.key(20, wait=0.5)   # next row
+        if fidx is None:
+            r.key(20, wait=0.5)          # enter the grid
+        else:
+            r.key(19 if idx < fidx else 20, wait=0.4)
+        r.log.append(f"focus move attempt {attempt + 1}: fidx={fidx} want={idx}")
+    xml = r.dump()
+    r.shot("02_result_focused")
+    if focused_row_index(xml, rows) != idx:
+        r.shot("fail_result_focus")
+        raise AssertionError(
+            f"focus is not on {title!r} (row {idx}) after navigation; refusing ENTER. screen={r.texts()[:6]}"
+        )
+    # 03 detail-badge
+    r.key(23, wait=0.9)
+    time.sleep(2.0)
+    got = r.texts()
     if not any(f"tmdb {tmdb}" in g.lower() for g in got):
-        r.shot("detail-mismatch")
-        raise AssertionError(f"scan never reached tmdb {tmdb} ({title!r}): {got[:5]}")
-    r.shot("detail")
+        r.shot("fail_detail_wrong")
+        raise AssertionError(f"opened wrong Detail for {title!r}: {got[:5]}")
+    r.shot("03_detail_badge")
+    r.log.append(f"detail ok tmdb={tmdb} title={title!r}")
 
 def start_playback(r: Runner) -> None:
     """Press PLAY and wait for the first player line (no waiting for the soak)."""
@@ -422,7 +492,7 @@ def play_and_soak(r: Runner, soak_seconds: int, started: bool = False) -> dict:
             "rend_counts": {h: len(re.findall(rf"rend={h}x", log)) for h in (2160, 1080, 720)}}
 
 
-def switch_quality(r: Runner, target: str) -> dict:
+def switch_quality(r: Runner, target: str, wait_s: int = 30) -> dict:
     """Open the OSD -> QUALITY rail -> move from the CURRENT row to `target` -> OK.
 
     The rail reopens on the current rung, not on Auto (measured: from 1080p a single DOWN went to
@@ -440,7 +510,7 @@ def switch_quality(r: Runner, target: str) -> dict:
             r.key(22, wait=0.4)  # move to the QUALITY pill
         r.key(23)   # open the rail
         time.sleep(2)
-        r.shot("rail")
+        r.shot("05_rail_open")
         log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
         m = re.search(r"qualitymenu .*labels=(\[[^\]]*\])", log)
         if m:
@@ -493,7 +563,7 @@ def switch_quality(r: Runner, target: str) -> dict:
     ocr_switch = r.ocr(os.path.join(r.out, f"{r.step:02d}-switching.png"))
     landed = False
     want = rend = dt = None
-    for _ in range(30):
+    for _ in range(wait_s):
         time.sleep(1)
         log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
         done = re.findall(r"apply done want=(\d+) rend=(\d+) dt=(\d+)ms", log)
@@ -549,6 +619,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--soak-seconds", type=int, default=300)
     ap.add_argument("--prefer-4k", action="store_true")
     ap.add_argument("--title", default=None, help="restrict the pool to this substring")
+    ap.add_argument("--visual", action="store_true",
+                    help="6-step screenshot-gated flow: ~45-75 s per title")
     ap.add_argument("--allow-short", action="store_true",
                     help="iteration only: <300 s soak is NOT acceptance-grade")
     ap.add_argument("--out", default=os.path.join(ROOT, "qa", "runs", time.strftime("%Y%m%d-%H%M%S")))
@@ -563,7 +635,16 @@ def main(argv: list[str]) -> int:
     try:
         launch_search(r)
         opened = search_and_open(r, query, title, tmdb, row, year)
-        if args.prefer_4k:
+        if args.visual:
+            start_playback(r)
+            r.shot("04_play_open")
+            # Sources switches (vidfast mint + standby handoff) run 20-35 s; 55 s is the bounded wait.
+            sw = switch_quality(r, "2160p", wait_s=55)
+            report["switch_up"] = sw
+            report["switch"] = sw
+            r.shot("06_switched")
+            report["soak"] = play_and_soak(r, args.soak_seconds, started=True)
+        elif args.prefer_4k:
             # Switch FIRST, while the OSD is fresh: after a 5-minute soak with the QA OSD pinned the
             # rail does not reliably reopen. Then soak at the final rung (2160 after the up-switch).
             start_playback(r)
