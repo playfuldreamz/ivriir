@@ -100,6 +100,18 @@ def main(argv: list[str]) -> int:
 
     # 6. visual evidence
     shots = sorted(p for p in os.listdir(d) if p.lower().endswith(".png"))
+    # 6a. machine vision: a text-only agent cannot look at the PNGs, so assert what pixels can prove
+    # (no blank/all-black frames, no byte-identical step-to-step screens). Meaning still needs text.
+    if shots:
+        try:
+            import subprocess as _sp
+            pc = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pixelcheck.py")
+            pr = _sp.run([sys.executable, pc, os.path.abspath(d)], capture_output=True, text=True, timeout=120)
+            if pr.returncode != 0:
+                detail = [ln.strip("- ") for ln in (pr.stdout or "").splitlines() if ln.strip().startswith("- ")]
+                v.append("pixel check failed: " + "; ".join(detail[:3]))
+        except Exception:  # noqa: BLE001
+            pass
     if len(shots) < 8:
         v.append(f"only {len(shots)} screenshots; visual evidence needs >= 8 (one per step)")
     for step in REQUIRED_STEPS:

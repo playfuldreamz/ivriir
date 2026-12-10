@@ -115,6 +115,26 @@ def run(cmd: list[str], timeout: int = 360) -> tuple[int, str]:
         return 125, f"spawn failed: {exc}"
 
 
+def reset_device(serial: str) -> None:
+    """Clean slate between cases: force-stop, wipe app data (the search field keeps its query),
+    dismiss a stuck leanback IME, wake the panel, and drop any stale harness lock."""
+    steps = [
+        ["shell", "am", "force-stop", "com.ivriir.tv"],
+        ["shell", "pm", "clear", "com.ivriir.tv"],
+        ["shell", "input", "keyevent", "4"],
+        ["shell", "input", "keyevent", "224"],
+    ]
+    for s in steps:
+        try:
+            subprocess.run([ADB, "-s", serial] + s, capture_output=True, text=True, timeout=30)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        os.remove(os.path.join(ROOT, "qa", ".harness.lock"))
+    except OSError:
+        pass
+
+
 def kill_stale_harnesses() -> None:
     """Preflight: reap orphaned app_flow children from earlier attempts (Windows)."""
     try:
@@ -157,7 +177,11 @@ def main(argv: list[str]) -> int:
                "--visual", "--allow-short"]
         if prefer4k:
             cmd.append("--prefer-4k")
+        reset_device(args.serial)
         rc, log = run(cmd, timeout=360)
+        with open(os.path.join(args.out, f"case-{os.path.basename(run_dir)}.log"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(log or "")
         # A child killed by the timeout cannot release its lock, and every later case would then
         # exit 3 without touching the TV (measured: 3 of 4 cases 'no-report', rc=3).
         try:
@@ -188,6 +212,7 @@ def main(argv: list[str]) -> int:
             "indicator": bool((report.get("switch") or {}).get("indicator_logged")),
             "title": report.get("title") or title,
             "rc": rc,
+            "exit": ("ok" if rc == 0 else f"rc={rc}"),
         })
         print(json.dumps(rows[-1], ensure_ascii=False), flush=True)
 
@@ -197,7 +222,7 @@ def main(argv: list[str]) -> int:
           "|---|---|---|---|---|---|---|---|"]
     for r in rows:
         md.append(f"| {r['case']} | {r['run']} | {r['decode']} | {r['incidents'] or 'none'} | "
-                  f"{r['down']} | {r['up']} | {r['indicator']} | **{r['verdict']}** |")
+                  f"{r['down']} | {r['up']} | {r['indicator']} | **{r['verdict']}** ({r['exit']}) |")
     with open(os.path.join(args.out, "TABLE.md"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(md) + "\n")
     with open(os.path.join(args.out, "table.json"), "w", encoding="utf-8") as fh:

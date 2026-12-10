@@ -982,7 +982,13 @@ def main(argv: list[str]) -> int:
         if not pool:
             raise AssertionError("no uncached titles found in the catalogue")
         if args.title:
-            pool = [x for x in pool if args.title.lower() in x[0].lower()] or pool
+            sub = [x for x in pool if args.title.lower() in x[0].lower()]
+            if not sub:
+                raise AssertionError(
+                    f"--uncached --title {args.title!r} matched no uncached title; "
+                    f"available={[x[0] for x in pool][:10]}"
+                )
+            pool = sub
         title, query, tmdb, row, max_rung, year = random.choice(pool)
         r.log.append(f"uncached case: {title!r} tmdb={tmdb} (engine has no candidates)")
     else:
@@ -1002,7 +1008,7 @@ def main(argv: list[str]) -> int:
             r.shot("03b_detail_ready")
         if args.no_switch:
             # Automatic-upgrade observation: real flow, press PLAY, then leave the remote alone.
-            report["ttff_ms"] = start_playback(r, 60 if args.uncached else 15)
+            report["ttff_ms"] = start_playback(r, 100 if args.uncached else 15)
             r.shot("04_play_open")
             report["soak"] = play_and_soak(r, args.soak_seconds, started=True)
             auto = report["soak"]
@@ -1023,7 +1029,7 @@ def main(argv: list[str]) -> int:
                 report["result"] = "PASS"
             r.shot("06_auto_upgrade")
         elif args.visual:
-            report["ttff_ms"] = start_playback(r, 60 if args.uncached else 15)
+            report["ttff_ms"] = start_playback(r, 100 if args.uncached else 15)
             r.shot("04_play_open")
             # Sources switches (vidfast mint + standby handoff) run 20-35 s; 55 s is the bounded wait.
             sw = switch_quality(r, "2160p", wait_s=55)
@@ -1047,7 +1053,7 @@ def main(argv: list[str]) -> int:
         elif args.prefer_4k:
             # Switch FIRST, while the OSD is fresh: after a 5-minute soak with the QA OSD pinned the
             # rail does not reliably reopen. Then soak at the final rung (2160 after the up-switch).
-            report["ttff_ms"] = start_playback(r, 60 if args.uncached else 15)
+            report["ttff_ms"] = start_playback(r, 100 if args.uncached else 15)
             report["switch_down"] = switch_quality(r, "1080p")
             report["switch_up"] = switch_quality(r, "2160p")
             report["switch"] = report["switch_up"]

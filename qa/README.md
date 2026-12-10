@@ -122,3 +122,20 @@ If you need to observe a path in isolation, use `--no-switch` (real flow: search
 then leave the remote alone and let the logcat show the automatic behaviour). That mode is for
 observation, never for acceptance.
 
+## Vision: a text-only model must say so, and pixels are checked mechanically
+
+Some harness models cannot read images (`read_image` answers "model does not declare image input").
+That is a real limitation - the tree and OCR tell you WHAT is on screen, not whether it LOOKS right.
+
+What the suite does about it:
+
+1. `qa/pixelcheck.py <run-dir>` asserts what pixels can prove without a VLM: no blank/all-black
+   frames, no byte-identical step-to-step screens (a stuck screen), and a steady player frame that is
+   not mostly black. `qa/verify_run.py` runs it as part of acceptance, so a blank or frozen run
+   cannot pass on text alone.
+2. `uiautomator` XML + OCR still supply meaning (labels, pill states, rail rows, TMDB ids).
+3. **A human (or a vision model) remains the only judge of visual polish.** When a reply makes a UI
+   claim under a text-only model, it must say so and present the PNGs by path so the user can look.
+
+A model that says "the pills look good" without image input is guessing; say "tree says the pill
+text is X; I cannot see the rendering".

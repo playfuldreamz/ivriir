@@ -630,18 +630,31 @@ private fun App(
                     onBack = { railActive = "home"; screen = Screen.Home },
                     railFocus = railEntryFocus,
                 )
-                is Screen.Detail -> DetailScreen(
-                    item = s.item,
-                    initialSeason = s.initialSeason,
-                    initialEpisode = s.initialEpisode,
-                    initialPositionMs = s.initialPositionMs,
-                    autoStart = s.autoStart,
-                    // This is the link that was missing: the Screen.Detail field existed and
-                    // was set from the intent, but the render site never forwarded it, so the QA
-                    // hook always saw 0.
-                    qaQualityAfterMs = s.qaQualityAfterMs,
-                    onPlay = { request -> screen = Screen.Player(request) },
-                )
+                is Screen.Detail -> {
+                    // One breadcrumb per transition: 'how did we get to the player' must be answerable
+                    // from the log instead of inferred (a Search tap once landed in playback with no
+                    // Detail at all and there was no line saying so).
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "nav detail tmdb=${s.item.tmdbId} type=${s.item.type} " +
+                            "ep=${s.initialSeason}/${s.initialEpisode} autoStart=${s.autoStart}",
+                    )
+                    DetailScreen(
+                        item = s.item,
+                        initialSeason = s.initialSeason,
+                        initialEpisode = s.initialEpisode,
+                        initialPositionMs = s.initialPositionMs,
+                        autoStart = s.autoStart,
+                        // This is the link that was missing: the Screen.Detail field existed and
+                        // was set from the intent, but the render site never forwarded it, so the QA
+                        // hook always saw 0.
+                        qaQualityAfterMs = s.qaQualityAfterMs,
+                        onPlay = { request ->
+                            android.util.Log.i("IvriirDiag", "nav play tmdb=${request.tmdbId} from=detail")
+                            screen = Screen.Player(request)
+                        },
+                    )
+                }
                 is Screen.Player -> PlayerScreen(
                     request = s.request,
                     onExit = { railActive = "home"; screen = Screen.Home },
@@ -1445,7 +1458,14 @@ private fun DetailScreen(
         }
     }
 
-    LaunchedEffect(Unit) { runCatching { playFocus.requestFocus() } }
+    // Do NOT grab focus before the contract resolves: a stray or slightly-held ENTER from the
+    // previous screen then starts playback within the first frames (measured: Search -> player with
+    // no Detail/TMDB badge). Focusing after the ladder is known keeps the visible PLAY authoritative.
+    LaunchedEffect(contractRung, tvInfo) {
+        if (contractRung > 0 || item.type == "tv") {
+            runCatching { playFocus.requestFocus() }
+        }
+    }
 
     // Scoped WebView pre-warm: ONLY when the user's saved quality is 4K. The first WebView in a
     // process costs ~20 s on this box (provider load), which is what made a cold 4K mint take
