@@ -350,6 +350,41 @@ class Runner:
         return self.adb("shell", "pidof", "com.ivriir.tv").strip()
 
 
+
+def uncached_movies(limit: int = 12) -> list[tuple[str, str, int, int, int, int | None]]:
+    """Titles from the catalogue that the engine has NOT resolved yet (no /v1/play candidates).
+
+    cached_movies() only covers what the probe has already warmed, which is the easy half: an
+    uncached title goes through the request queue and an on-demand resolve, a completely different
+    code path (and the one most new releases take). Each entry is still search-checked so the app's
+    own Search can find it.
+    """
+    rows = engine_get("/v1/rows") or {}
+    out = []
+    for row in (rows.get("rows") or []):
+        for item in (row.get("items") or []):
+            if len(out) >= limit:
+                return out
+            if item.get("type") != "movie" or not item.get("title"):
+                continue
+            tmdb = int(item.get("tmdbId") or 0)
+            if not tmdb:
+                continue
+            play = engine_get(f"/v1/play?id={tmdb}&type=movie")
+            if play.get("candidates"):
+                continue
+            items = engine_search(item["title"])
+            idx = next((i for i, it in enumerate(items) if int(it.get("tmdbId") or 0) == tmdb), None)
+            if idx is None or idx > 7:
+                continue
+            if norm(str(items[idx].get("title") or "")) != norm(item["title"]):
+                continue
+            if any(o[2] == tmdb for o in out):
+                continue
+            out.append((item["title"], item["title"], tmdb, idx, 0, None))
+    return out
+
+
 def pick_title(prefer_4k: bool = False, only: str | None = None) -> tuple[str, str, int, int, int, int | None]:
     pool = cached_movies()
     if not pool:
@@ -539,13 +574,14 @@ def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int, year
     raise AssertionError(f"opened wrong Detail for {title!r}: {got[:5]}")
 
 
-def start_playback(r: Runner) -> None:
-    """Press PLAY and wait for the first player line (no waiting for the soak)."""
+def start_playback(r: Runner, wait_s: int = 15) -> int:
+    """Press PLAY and wait for the first player line. Returns time-to-first-frame-ish ms."""
+    t0 = time.time()
     r.key(23)
-    for _ in range(20):
-        time.sleep(1)
+    for _ in range(wait_s * 2):
+        time.sleep(0.5)
         if "player attempt=" in r.adb("shell", "logcat", "-d", "-s", "IvriirDiag"):
-            return
+            return int((time.time() - t0) * 1000)
     raise AssertionError(f"PLAY did not start playback; screen={r.texts()[:8]}")
 
 
@@ -669,11 +705,84 @@ def switch_quality(r: Runner, target: str, wait_s: int = 30) -> dict:
         r.key(4, wait=1.0)
         moves.update({"error": "row not found", "landed": False, "indicator_logged": False})
         return moves
-    delta = tgt - cur_idx
-    key = 20 if delta > 0 else 19
+    # The rail's label list SHIFTS as the "playing X" marker follows the current rendition, so a
+    # blind delta computed from the first snapshot lands on the wrong row (measured: curIdx=1, tgt=3,
+    # two DOWNs, and the pick logged index=0 'Auto'). Move one step at a time and re-read the focused
+    # label from the UI tree until it actually starts with the target.
+    def focused_rail_label() -> str:
+        xml = r.dump()
+        for m in re.finditer(r"<node[^>]*>", xml):
+            n = m.group(0)
+            if 'focused="true"' not in n:
+                continue
+            b = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', n)
+            if not b:
+                continue
+            x1, y1, x2, y2 = (int(b.group(i)) for i in (1, 2, 3, 4))
+            for m2 in re.finditer(r"<node[^>]*>", xml):
+                n2 = m2.group(0)
+                tt = re.search(r'text="([^"]*)"', n2)
+                bb = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', n2)
+                if not (tt and bb and tt.group(1).strip()):
+                    continue
+                cx = (int(bb.group(1)) + int(bb.group(3))) // 2
+                cy = (int(bb.group(2)) + int(bb.group(4))) // 2
+                if x1 - 8 <= cx <= x2 + 8 and y1 - 8 <= cy <= y2 + 8:
+                    return tt.group(1)
+        return ""
+
+    # The rail is HORIZONTAL: RIGHT(22)/LEFT(21) move between rows (UP/DOWN only leave it), and the
+    # label list shifts as the "playing X" marker follows the rendition. Navigate horizontally from
+    # the CURRENT row, then verify from the index the app itself reports on OK. Never press BACK
+    # unless the rail is actually open: a stray BACK exits the player and drops to the launcher.
+    delta = (tgt or 0) - (cur_idx or 0)
+    key = 22 if delta > 0 else 21
     for _ in range(abs(delta)):
-        r.key(key, wait=0.45)
-    moves["moves"] = delta
+        r.key(key, wait=0.4)
+    r.shot("rail-on-rung")
+    r.key(23, wait=1.0)
+    picked = None
+    for _try in range(2):
+        log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
+        picks = re.findall(r"quality pick index=(\d+) label=([^\n]*?) height=", log)
+        if picks:
+            picked = (int(picks[-1][0]), picks[-1][1])
+        if picked and picked[1].startswith(target):
+            break
+        # Wrong row: only reopen when the rail is genuinely closed (the OSD shows the rail while open).
+        if not any("QUALITY" in x.upper() for x in r.texts()):
+            r.key(20, wait=0.6)
+            for _ in range(5):
+                r.key(22, wait=0.3)
+            r.key(23, wait=1.0)
+        step = 22 if (tgt or 0) > (picked[0] if picked else cur_idx) else 21
+        for _ in range(abs((tgt or 0) - (picked[0] if picked else cur_idx))):
+            r.key(step, wait=0.35)
+        r.key(23, wait=0.9)
+    moves["moves"] = picked
+    r.shot("rail-on-rung")
+    r.key(23)
+    picked = None
+    for _try in range(3):
+        log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
+        picks = re.findall(r"quality pick index=(\d+) label=([^\n]*?) height=", log)
+        if picks:
+            picked = (int(picks[-1][0]), picks[-1][1])
+        if picked and picked[1].startswith(target):
+            break
+        # reopen the rail and correct from where the app actually landed
+        r.key(4, wait=0.8)
+        r.key(20)
+        for _ in range(5):
+            r.key(22, wait=0.35)
+        r.key(23, wait=1.2)
+        base = picked[0] if picked else cur_idx
+        delta = tgt - base
+        key = 22 if delta > 0 else 21
+        for _ in range(abs(delta)):
+            r.key(key, wait=0.4)
+        r.key(23, wait=1.0)
+    moves["moves"] = picked
     r.shot("rail-on-rung")
     r.key(23)
     indicator_logged = False
@@ -841,6 +950,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--title", default=None, help="restrict the pool to this substring")
     ap.add_argument("--detail-wait", type=int, default=0,
                     help="seconds to linger on Detail before PLAY (pill readiness capture)")
+    ap.add_argument("--uncached", action="store_true",
+                    help="pick a title the engine has NOT resolved (request-queue path)")
     ap.add_argument("--no-switch", action="store_true",
                     help="obs mode: play and DO NOT touch the quality rail (auto-upgrade proof)")
     ap.add_argument("--visual", action="store_true",
@@ -866,10 +977,20 @@ def main(argv: list[str]) -> int:
         return 3
     r = Runner(args.serial, args.out)
     ensure_awake(r)
-    title, query, tmdb, row, max_rung, year = pick_title(args.prefer_4k, args.title)
+    if args.uncached:
+        pool = uncached_movies()
+        if not pool:
+            raise AssertionError("no uncached titles found in the catalogue")
+        if args.title:
+            pool = [x for x in pool if args.title.lower() in x[0].lower()] or pool
+        title, query, tmdb, row, max_rung, year = random.choice(pool)
+        r.log.append(f"uncached case: {title!r} tmdb={tmdb} (engine has no candidates)")
+    else:
+        title, query, tmdb, row, max_rung, year = pick_title(args.prefer_4k, args.title)
     report: dict = {"title": title, "serial": args.serial,
                     "started": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "args": {k: v for k, v in vars(args).items()}}
+    report["uncached"] = bool(args.uncached)
     r.launch_cmd = ""
     try:
         launch_search(r)
@@ -881,7 +1002,7 @@ def main(argv: list[str]) -> int:
             r.shot("03b_detail_ready")
         if args.no_switch:
             # Automatic-upgrade observation: real flow, press PLAY, then leave the remote alone.
-            start_playback(r)
+            report["ttff_ms"] = start_playback(r, 60 if args.uncached else 15)
             r.shot("04_play_open")
             report["soak"] = play_and_soak(r, args.soak_seconds, started=True)
             auto = report["soak"]
@@ -902,7 +1023,7 @@ def main(argv: list[str]) -> int:
                 report["result"] = "PASS"
             r.shot("06_auto_upgrade")
         elif args.visual:
-            start_playback(r)
+            report["ttff_ms"] = start_playback(r, 60 if args.uncached else 15)
             r.shot("04_play_open")
             # Sources switches (vidfast mint + standby handoff) run 20-35 s; 55 s is the bounded wait.
             sw = switch_quality(r, "2160p", wait_s=55)
@@ -926,7 +1047,7 @@ def main(argv: list[str]) -> int:
         elif args.prefer_4k:
             # Switch FIRST, while the OSD is fresh: after a 5-minute soak with the QA OSD pinned the
             # rail does not reliably reopen. Then soak at the final rung (2160 after the up-switch).
-            start_playback(r)
+            report["ttff_ms"] = start_playback(r, 60 if args.uncached else 15)
             report["switch_down"] = switch_quality(r, "1080p")
             report["switch_up"] = switch_quality(r, "2160p")
             report["switch"] = report["switch_up"]
@@ -949,7 +1070,10 @@ def main(argv: list[str]) -> int:
                 final_h = int(m_rend.group(2)) if m_rend else 0
                 # Cinema aspect encodes report 1920x860 (2.23:1), not 1920x1080: judge the class by width OR
                 # height, otherwise a healthy 1080-class picture is scored as a drop.
-                healthy = final_w >= 1920 or final_h >= 1080
+                # A refusal only has to keep a SANE picture, not 1080p: a 720-ladder or uncached title is
+                # A refusal only has to keep a SANE picture, not 1080p: a 720-ladder or
+                # uncached title is legitimately 1280x694 and was being scored as a drop.
+                healthy = final_w >= 1280 or final_h >= 720
                 refused_ok = bool(report.get("switch_refused")) and healthy
                 if incidents:
                     report["result"] = "FAIL"
