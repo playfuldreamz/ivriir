@@ -270,9 +270,18 @@ INCIDENT_PATTERNS = [
 
 
 def sh(args: list[str], timeout: int = 60) -> str:
-    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
-                       encoding="utf-8", errors="replace")
-    return (p.stdout or "") + (p.stderr or "")
+    """Run adb with a HARD timeout. A wedged adb must never hang a run for 20 minutes: on timeout
+    this returns an empty string and logs it, so the step fails fast and visibly."""
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
+                           encoding="utf-8", errors="replace")
+        return (p.stdout or "") + (p.stderr or "")
+    except subprocess.TimeoutExpired:
+        print(f"[adb-timeout {timeout}s] {' '.join(str(a) for a in args[-4:])}", flush=True)
+        return ""
+    except Exception as exc:  # noqa: BLE001
+        print(f"[adb-error] {exc}", flush=True)
+        return ""
 
 
 class Runner:
@@ -691,6 +700,76 @@ def on_results(vis: list[str]) -> bool:
     return any(re.search(r"\b\d+ RESULTS\b", g.upper()) for g in vis)
 
 
+
+LOCK_PATH = os.path.join(ROOT, "qa", ".harness.lock")
+
+
+def acquire_lock() -> bool:
+    """Refuse to run two harnesses against one TV (that is how a sweep wedged for 20 minutes)."""
+    try:
+        if os.path.exists(LOCK_PATH):
+            old = open(LOCK_PATH, encoding="utf-8").read().strip()
+            if old.isdigit() and os.path.exists(f"/proc/{old}"):
+                pass  # Linux path is not used here; fall through to the age check below
+        if os.path.exists(LOCK_PATH):
+            age = time.time() - os.path.getmtime(LOCK_PATH)
+            if age < 900:  # a live run holds the lock; a stale one is ignored
+                print(f"[harness-lock] another run holds {LOCK_PATH} ({int(age)}s old); refusing",
+                      flush=True)
+                return False
+        open(LOCK_PATH, "w", encoding="utf-8").write(str(os.getpid()))
+        return True
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def release_lock() -> None:
+    try:
+        if os.path.exists(LOCK_PATH):
+            os.remove(LOCK_PATH)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+
+def keycode_for(ch: str) -> int | None:
+    if "a" <= ch <= "z":
+        return 29 + (ord(ch) - ord("a"))
+    if ch == " ":
+        return 62
+    if "0" <= ch <= "9":
+        return 7 + (ord(ch) - ord("0"))
+    if ch == "-":
+        return 69
+    return None
+
+
+def type_query(r: Runner, query: str) -> None:
+    """Type the query and VERIFY it landed. `input text` occasionally does nothing (measured: the
+    field stayed empty with the keyboard open, and the run sat there); fall back to per-character
+    key events, which the leanback keyboard always accepts."""
+    field_ok = False
+    for _ in range(2):
+        r.adb("shell", "input", "text", query.replace(" ", "%s"))
+        time.sleep(2.0)
+        if any(norm(query) in norm(g) for g in r.texts()):
+            field_ok = True
+            break
+        r.log.append("input text did not land; falling back to key events")
+        for ch in query:
+            code = keycode_for(ch.lower())
+            if code is not None:
+                r.adb("shell", "input", "keyevent", str(code))
+                time.sleep(0.06)
+        time.sleep(1.5)
+        if any(norm(query) in norm(g) for g in r.texts()):
+            field_ok = True
+            break
+    if not field_ok:
+        r.shot("fail_type")
+        raise AssertionError(f"search field never held {query!r}")
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--serial", required=True)
@@ -704,6 +783,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--out", default=os.path.join(ROOT, "qa", "runs", time.strftime("%Y%m%d-%H%M%S")))
     args = ap.parse_args(argv)
 
+    if not acquire_lock():
+        return 3
     r = Runner(args.serial, args.out)
     title, query, tmdb, row, max_rung, year = pick_title(args.prefer_4k, args.title)
     report: dict = {"title": title, "serial": args.serial,
@@ -783,6 +864,7 @@ def main(argv: list[str]) -> int:
         reset_quality(r)
     except Exception:  # noqa: BLE001
         pass
+    release_lock()
     report["log"] = r.log
     report["launch"] = r.launch_cmd
     shots = [p for p in os.listdir(r.out) if p.lower().endswith(".png")]

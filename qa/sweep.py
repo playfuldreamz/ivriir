@@ -44,6 +44,14 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv)
     os.makedirs(args.out, exist_ok=True)
 
+    # Navigation self-tests are a gate: a broken grid model must not touch the TV.
+    trc, tlog = run([PY, os.path.join(ROOT, "qa", "test_nav.py")])
+    if trc != 0:
+        print("navigation self-tests FAILED; refusing to drive the TV:", tlog[-800:])
+        return 2
+    with open(os.path.join(args.out, "selftest.txt"), "w", encoding="utf-8") as fh:
+        fh.write(tlog)
+
     rows = []
     for title, prefer4k, label in CASES:
         run_dir = os.path.join(args.out, title.replace(" ", "_").replace(":", "") + ("-4k" if prefer4k else ""))
