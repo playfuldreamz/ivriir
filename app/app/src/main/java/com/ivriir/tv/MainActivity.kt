@@ -4095,10 +4095,16 @@ private fun NativePlayer(
     val warmToken = remember(attemptKey) {
         java.util.concurrent.atomic.AtomicReference<java.util.concurrent.atomic.AtomicBoolean?>(null)
     }
+    // Started at most once per attempt. The loop returns after 5 consecutive fetch failures, and a
+    // restart merely re-runs those failures: measured 2026-12-09, 'warm 1/12 .. 6/12' repeated 287
+    // times in two minutes, each cycle rewriting UI state until the main thread starved.
+    var warmStarted by remember(attemptKey) { mutableStateOf(false) }
+    var lastWarmWriteMs by remember(attemptKey) { mutableStateOf(0L) }
     LaunchedEffect(warmVariant) {
-        // Stop whatever ran before this change, then take ownership.
         warmToken.getAndSet(null)?.set(true)
         val variant = warmVariant ?: return@LaunchedEffect
+        if (warmStarted) return@LaunchedEffect
+        warmStarted = true
         val stop = java.util.concurrent.atomic.AtomicBoolean(false)
         warmToken.set(stop)
         withContext(Dispatchers.IO) {
@@ -4108,10 +4114,14 @@ private fun NativePlayer(
                 positionMs = { warmPosMs.get() },
                 shouldStop = { stop.get() || warmEnded.get() },
             ) { aheadNow ->
-                // A superseded loop must not write UI state.
                 if (warmToken.get() === stop) {
                     warmAhead.set(aheadNow)
-                    warming = "warm ${if (aheadNow < promoteAt) "$aheadNow/$promoteAt" else "ready"}"
+                    // Throttle the UI write: progress is cosmetic and fires per segment.
+                    val now = System.currentTimeMillis()
+                    if (now - lastWarmWriteMs >= 500 || aheadNow >= promoteAt) {
+                        lastWarmWriteMs = now
+                        warming = "warm ${if (aheadNow < promoteAt) "$aheadNow/$promoteAt" else "ready"}"
+                    }
                 }
             }
         }
