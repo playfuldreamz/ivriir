@@ -356,8 +356,12 @@ def play_and_soak(r: Runner, soak_seconds: int, started: bool = False) -> dict:
         r.key(23)  # PLAY on Detail
     else:
         # The switch tests ran first; their rebuffer/swap lines are expected and must not count as
-        # soak incidents.
+        # soak incidents. Settle first: the swap's own 'swap trigger=' line is written when the
+        # commit completes, which can be AFTER the switches return (measured: it landed inside the
+        # soak window and failed an otherwise clean run).
+        time.sleep(4)
         r.adb("shell", "logcat", "-c")
+        time.sleep(1)
     # A soak is meaningless if playback never started: require a player line, not a live process.
     started_ok = False
     for _ in range(20):

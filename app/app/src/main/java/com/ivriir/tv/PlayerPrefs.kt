@@ -23,9 +23,11 @@ object PlayerPrefs {
      * 0 WITH the chosen flag, so picking Auto is respected on the next launch.
      */
     fun quality(context: Context): Int? {
-        val p = prefs(context)
-        if (!p.getBoolean(KEY_QUALITY_SET, false)) return 2160
-        val v = p.getInt(KEY_QUALITY, 0)
+        // No explicit choice = Auto, which opens the measured contract: cinesrc 4K where its
+        // ladder has it, 1080p otherwise. Defaulting to 2160 made every fresh install run the
+        // 12-17 s vidfast WebView pre-mint on nearly every Detail page (~97% of cinesrc titles cap
+        // at 1080p). vidfast 4K stays the explicit rail opt-in.
+        val v = prefs(context).getInt(KEY_QUALITY, 0)
         return if (v > 0) v else null
     }
 

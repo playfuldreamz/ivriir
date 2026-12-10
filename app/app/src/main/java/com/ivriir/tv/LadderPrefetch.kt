@@ -162,6 +162,54 @@ object LadderPrefetch {
         }
     }
 
+    /**
+     * Cache ONLY the media playlist of a fallback rung (a few KB), not its segments.
+     *
+     * A 3-tier segment prefetch costs ~32 MB per Detail visit (2160 ~18.8 MB + 1080 ~9 + 720 ~4.5),
+     * evicts neighbouring titles and competes with PLAY. The opening rung keeps its segments; the
+     * other tiers only need their playlist warm so a later switch skips one round trip.
+     */
+    fun prefetchPlaylist(
+        context: Context,
+        cacheKey: String,
+        masterUrl: String,
+        referer: String,
+        extraHeaders: Map<String, String>,
+        rung: Int,
+        shouldStop: () -> Boolean = { false },
+    ): Boolean {
+        if (rung <= 0 || masterUrl.isEmpty()) return false
+        val cache = SwapCache.get() ?: return false
+        val upstream = OkHttpDataSource.Factory(HttpEngine.client).apply {
+            val headers = LinkedHashMap<String, String>()
+            headers["User-Agent"] = UA
+            if (referer.isNotEmpty()) headers["Referer"] = referer
+            headers.putAll(extraHeaders)
+            setDefaultRequestProperties(headers)
+        }
+        val factory: DataSource.Factory = CacheDataSource.Factory()
+            .setCache(cache)
+            .setUpstreamDataSourceFactory(upstream)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        return try {
+            val (master, masterBase) = readAll(factory, masterUrl) ?: return false
+            if (shouldStop()) return false
+            val variants = parseVariants(master)
+            if (variants.isEmpty()) return false
+            val target = variants
+                .filter { PlaybackPolicy.standardRung(it.width, it.height)?.let { r -> r <= rung } == true }
+                .maxByOrNull { PlaybackPolicy.standardRung(it.width, it.height) ?: 0 }
+                ?: variants.minByOrNull { PlaybackPolicy.standardRung(it.width, it.height) ?: 0 }
+                ?: return false
+            val variantUrl = resolve(masterBase, target.uri) ?: return false
+            if (shouldStop()) return false
+            readAll(factory, variantUrl) != null
+        } catch (e: Exception) {
+            Log.w(TAG, "prefetchPlaylist rung=$rung failed: ${e.javaClass.simpleName}")
+            false
+        }
+    }
+
     private data class Variant(val width: Int, val height: Int, val uri: String)
 
     private fun parseVariants(body: String): List<Variant> {

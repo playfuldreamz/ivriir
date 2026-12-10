@@ -1368,6 +1368,26 @@ private fun DetailScreen(
                         rung = contract.first,
                         shouldStop = { job?.isActive == false },
                     )
+                    // Fallback tiers: cache only their MEDIA PLAYLIST (a few KB), never their
+                    // segments. Three-tier segment prefetching costs ~32 MB per Detail visit
+                    // (2160 ~18.8 MB + 1080 ~9 + 720 ~4.5), evicts neighbouring titles and competes
+                    // with PLAY; a warm playlist still saves a round trip when the user switches.
+                    pb.variants.map { it.rung }
+                        .filter { it > 0 && it != contract.first }
+                        .distinct()
+                        .sortedDescending()
+                        .forEach { rung ->
+                            if (job?.isActive == false) return@forEach
+                            LadderPrefetch.prefetchPlaylist(
+                                context = ctx,
+                                cacheKey = prefetchKey + "|$rung",
+                                masterUrl = master,
+                                referer = pb.hlsReferer ?: "",
+                                extraHeaders = emptyMap(),
+                                rung = rung,
+                                shouldStop = { job?.isActive == false },
+                            )
+                        }
                 }
                 // `top in 1 until 2160`, not `top < 2160`: an UNPROBED title reports 0, and
                 // `0 < 2160` would pre-mint a vidfast WebView for a title we know nothing about.

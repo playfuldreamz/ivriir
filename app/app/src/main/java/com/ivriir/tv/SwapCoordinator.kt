@@ -42,6 +42,44 @@ class SwapCoordinator(
         private set
     private var committed = false
     private var pinnedHeight = 0
+    private var standbyVideoSize: Pair<Int, Int>? = null
+    private var sawFirstFrame = false
+    private var decided = false
+
+    /** Best known resolution of the standby player: size callback first, then videoFormat. */
+    private fun resolveRung(player: ExoPlayer): Int {
+        val size = standbyVideoSize ?: player.videoFormat?.let { it.width to it.height }
+        val h = size?.second ?: 0
+        val w = size?.first ?: 0
+        if (h <= 0) return 0
+        return PlaybackPolicy.standardRung(w, h) ?: h
+    }
+
+    /** Commit when B reached the target; otherwise release B and keep A. Never fails open. */
+    private fun decide(player: ExoPlayer, resolved: Int) {
+        if (decided || committed) return
+        decided = true
+        val target = pinnedHeight
+        if (target > 0 && (resolved <= 0 || resolved < target)) {
+            committed = true
+            android.util.Log.w(
+                TAG,
+                "standby rejected resolved=${resolved}p target=${target}p - keeping current player",
+            )
+            release()
+            onRejected(resolved)
+            return
+        }
+        committed = true
+        try {
+            android.util.Log.i(TAG, "standby commit enter")
+            onCommitted(player)
+            android.util.Log.i(TAG, "standby commit done")
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "commit threw ${e.javaClass.simpleName}: ${e.message}")
+            onFallback("commit-error")
+        }
+    }
 
     /** Last surface size B reported, so the state log says whether it has one at all. */
     private var surfaceSize = "none"
@@ -64,38 +102,31 @@ class SwapCoordinator(
         }
         standbyPlayer = player
         player.addListener(object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                // This fires from MediaCodec's output format as the frame decodes; player.videoFormat
+                // can still be null at the instant onRenderedFirstFrame fires.
+                if (videoSize.height > 0) standbyVideoSize = videoSize.width to videoSize.height
+            }
+
             override fun onRenderedFirstFrame() {
-                if (committed) return
-                // VERIFY BEFORE COMMIT. B used to be committed here and checked afterwards, so a
-                // 720p B produced 'READY' then 'FAILED' 84 ms later - with A already gone and the
-                // 720p stream left on screen.
-                val fmt = player.videoFormat
-                val resolved = if (fmt != null && fmt.height > 0) {
-                    PlaybackPolicy.standardRung(fmt.width, fmt.height) ?: fmt.height
-                } else 0
-                val target = pinnedHeight
-                if (target > 0 && resolved > 0 && resolved < target) {
-                    committed = true
-                    android.util.Log.w(
-                        TAG,
-                        "standby rejected resolved=${resolved}p target=${target}p - keeping current player",
-                    )
-                    release()
-                    onRejected(resolved)
-                    return
-                }
-                committed = true
+                if (sawFirstFrame) return
+                sawFirstFrame = true
+                // FAIL CLOSED. The old gate was 'resolved > 0 && resolved < target', which silently
+                // accepted B when the format was unknown at this instant (measured: a vidfast mint
+                // with kind=master top=2160 committed at 720p because videoFormat read null here).
+                val resolved = resolveRung(player)
                 android.util.Log.i(
                     TAG,
-                    "standby firstFrame posMs=${player.currentPosition} resolved=${resolved}p target=${target}p",
+                    "standby firstFrame posMs=${player.currentPosition} resolved=${resolved}p " +
+                        "target=${pinnedHeight}p size=$standbyVideoSize",
                 )
-                try {
-                    android.util.Log.i(TAG, "standby commit enter")
-                    onCommitted(player)
-                    android.util.Log.i(TAG, "standby commit done")
-                } catch (e: Exception) {
-                    android.util.Log.e(TAG, "commit threw ${e.javaClass.simpleName}: ${e.message}")
-                    onFallback("commit-error")
+                if (resolved > 0) {
+                    decide(player, resolved)
+                } else {
+                    // Give MediaCodec ~2 s to report its output size before judging.
+                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                        decide(player, resolveRung(player))
+                    }, 2_000)
                 }
             }
 
