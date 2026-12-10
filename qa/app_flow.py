@@ -801,6 +801,18 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--out", default=os.path.join(ROOT, "qa", "runs", time.strftime("%Y%m%d-%H%M%S")))
     args = ap.parse_args(argv)
 
+    # MACHINE GATE: even if the agent skipped qa/README.md, the grid model must be proven before a
+    # single key reaches the TV (a wrong model presses ENTER on the wrong card).
+    nav = os.path.join(ROOT, "qa", "test_nav.py")
+    if os.path.exists(nav):
+        rc, out = (lambda p: (p.returncode, (p.stdout or "") + (p.stderr or "")))(
+            subprocess.run([sys.executable, nav], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=120)
+        )
+        if rc != 0:
+            print("qa/test_nav.py FAILED - refusing to drive the TV:\n" + out[-1200:])
+            return 2
+
     if not acquire_lock():
         return 3
     r = Runner(args.serial, args.out)
