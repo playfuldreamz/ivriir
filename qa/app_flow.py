@@ -396,6 +396,34 @@ def launch_search(r: Runner) -> None:
     r.shot("search")
 
 
+
+def _focus_and_open(r: Runner, rows, pos, idx: int, title: str) -> bool:
+    """Move grid focus onto card `idx`, prove it geometrically, then press ENTER."""
+    tr, tc = pos[idx]
+    for _attempt in range(10):
+        cur = card_index_at(r.dump(), rows)
+        if cur == idx:
+            break
+        if cur is None:
+            r.key(20, wait=0.5)
+            continue
+        cr, cc = pos[cur]
+        if tr < cr:
+            r.key(19, wait=0.35)
+        elif tr > cr:
+            r.key(20, wait=0.35)
+        elif tc < cc:
+            r.key(21, wait=0.35)
+        else:
+            r.key(22, wait=0.35)
+    if card_index_at(r.dump(), rows) != idx:
+        return False
+    r.shot("02_result_focused")
+    r.key(23, wait=0.9)
+    time.sleep(2.0)
+    return True
+
+
 def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int, year: int | None = None) -> None:
     r.require("RESULTS", "search screen with results")
 
@@ -456,43 +484,38 @@ def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int, year
     # Row identity = (title, year) from the rendered grid; movement is grid-aware (row/column).
     rows = result_rows(r.dump())
     cands = [i for i, (g, y, _x, _y) in enumerate(rows) if norm(g) == norm(title)]
-    idx = next((i for i in cands if year and rows[i][1] == year), cands[0] if cands else None)
-    r.log.append(f"screen rows={rows[:12]} target={title!r} year={year} idx={idx}")
-    if idx is None:
+    # Two different films can share a title AND a year (measured: two 'The Odyssey' 2026 entries),
+    # so a (title, year) identity is not enough. Try every candidate card in year-first order and
+    # accept the one whose Detail carries the expected TMDB id.
+    ordered = [i for i in cands if year and rows[i][1] == year] + [i for i in cands if not (year and rows[i][1] == year)]
+    r.log.append(f"screen rows={rows[:12]} target={title!r} year={year} cands={ordered}")
+    if not ordered:
         r.shot("results-missing")
         raise AssertionError(f"{title!r} not in rendered results: {rows[:12]}")
 
-    # 02 result-focused: move by delta from the card that ACTUALLY has focus, then prove it.
     pos = grid_positions(rows)
-    tr, tc = pos[idx]
-    for attempt in range(10):
-        cur = card_index_at(r.dump(), rows)
-        if cur == idx:
-            break
-        if cur is None:
-            r.key(20, wait=0.5)  # enter the grid
+    got = []
+    idx = None
+    for cand in ordered:
+        idx = cand
+        try:
+            if not _focus_and_open(r, rows, pos, idx, title):
+                continue
+            got = r.texts()
+            if any(f"tmdb {tmdb}" in g.lower() for g in got):
+                break
+            r.log.append(f"candidate {idx} opened tmdb!= {tmdb}: {got[:2]}; trying next same-title card")
+            r.key(4, wait=1.4)  # BACK to results
+            if not on_results(r.texts()):
+                launch_search(r)
+                r.adb("shell", "input", "text", query.replace(" ", "%s"))
+                time.sleep(2.5)
+                if r.ime_shown():
+                    r.key(4, wait=1.5)
+                rows = result_rows(r.dump())
+                pos = grid_positions(rows)
+        except AssertionError:
             continue
-        cr, cc = pos[cur]
-        if tr < cr:
-            r.key(19, wait=0.35)
-        elif tr > cr:
-            r.key(20, wait=0.35)
-        elif tc < cc:
-            r.key(21, wait=0.35)
-        else:
-            r.key(22, wait=0.35)
-    xml = r.dump()
-    r.shot("02_result_focused")
-    if card_index_at(xml, rows) != idx:
-        r.shot("fail_result_focus")
-        raise AssertionError(
-            f"focus is not on {title!r} (row {idx}) after grid navigation; refusing ENTER. "
-            f"screen={r.texts()[:6]}"
-        )
-    # 03 detail-badge
-    r.key(23, wait=0.9)
-    time.sleep(2.0)
-    got = r.texts()
     if not any(f"tmdb {tmdb}" in g.lower() for g in got):
         r.shot("fail_detail_wrong")
         raise AssertionError(f"opened wrong Detail for {title!r}: {got[:5]}")

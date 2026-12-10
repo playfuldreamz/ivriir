@@ -2582,24 +2582,6 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         }
     }
     var attempt by remember { mutableStateOf(0) }
-    // A direct-to-player route (Continue Watching) never visits Detail, so it must start the same
-    // pre-mint here. The mint lives in a process-wide cache, so the SwapCoordinator path picks it up
-    // and upgrades 1080p -> 4K ~15 s into the resume without the user touching anything.
-    LaunchedEffect(request.tmdbId, request.season, request.episode) {
-        val pref = PlayerPrefs.quality(context) ?: 0
-        val ladderTop = request.ladderVariants.maxOfOrNull { it.rung } ?: 0
-        // ladderTop == 0 means this route (Continue Watching) never loaded the ladder at all.
-        // Starting the mint then is the safe direction: without it the upgrade can only happen
-        // after onStreamMax, which costs an extra ~13 s. A native-4K title merely wastes one
-        // unused mint; a 1080p title would otherwise stay 1080p for that whole window.
-        val unknownLadder = ladderTop == 0
-        if (pref >= 2160 && (unknownLadder || ladderTop in 1 until 2160) &&
-            VidfastMintCache.peek(request.tmdbId, request.type, request.season, request.episode) == null
-        ) {
-            android.util.Log.i("IvriirDiag", "premint start from player (no Detail): tmdb=${request.tmdbId}")
-            VidfastMintCache.start(context, request.tmdbId, request.type, request.season, request.episode)
-        }
-    }
     var fallbackToWeb by remember { mutableStateOf(attempts.isEmpty()) }
     // Device-minted fallback (see onError): 0 = not tried, 1 = tried.
     var deviceTry by remember { mutableStateOf(0) }
@@ -2693,6 +2675,33 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // 4K is "wanted" when the user explicitly picked 2160p, or the engine says this stream has a
     // 2160p rendition. Recomputed once the rendition list is known (see the clamp block below).
     var wants4k by remember { mutableStateOf((PlayerPrefs.quality(context) ?: 0) >= 2160) }
+    // The source's real ceiling, reported once the renditions parse. 0 = not known yet. Both the
+    // "start a 4K mint" decision and the "never downgrade a healthy native 4K" guard need it.
+    var streamCeiling by remember { mutableStateOf(0) }
+    // A direct-to-player route (Continue Watching) never visits Detail, so it must start the same
+    // pre-mint here. It waits for streamCeiling (the first renditions parse) instead of the ladder,
+    // because Continue Watching PlayRequests carry no variants: on a native cinesrc 4K title that
+    // saves a pointless ~25 s vidfast WebView mint, and on a 1080p title the mint still lands long
+    // before the resume needs it. The mint lives in a process-wide cache, so the SwapCoordinator
+    // path picks it up without the user touching anything.
+    LaunchedEffect(request.tmdbId, request.season, request.episode, streamCeiling) {
+        val pref = PlayerPrefs.quality(context) ?: 0
+        if (pref >= 2160 && streamCeiling in 1 until 1440 &&
+            VidfastMintCache.peek(request.tmdbId, request.type, request.season, request.episode) == null
+        ) {
+            android.util.Log.i(
+                "IvriirDiag",
+                "premint start from player (no Detail): tmdb=${request.tmdbId} ceiling=${streamCeiling}p",
+            )
+            VidfastMintCache.start(context, request.tmdbId, request.type, request.season, request.episode)
+        } else if (pref >= 2160 && streamCeiling >= 2160) {
+            // Positive evidence that a native-4K source skipped the ~25 s WebView mint.
+            android.util.Log.i(
+                "IvriirDiag",
+                "premint skip from player: source already ${streamCeiling}p, no vidfast needed",
+            )
+        }
+    }
     // Height the pending vidfast swap should pin. 0 = "let the player decide" (4K path).
     var vidfastPin by remember { mutableStateOf(0) }
     // Candidates minted DURING playback (vidfast rescue, vixsrc rescue, device sources). A growing
@@ -2784,6 +2793,15 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         // The proactive 4K upgrade must never override a pin the user made after pressing PLAY.
         if (trigger == "proactive4k" && (PlayerPrefs.quality(context) ?: 0) < 2160) {
             android.util.Log.i("IvriirDiag", "proactive4k skipped: user pinned below 2160")
+            return
+        }
+        // Defense in depth: if the source already tops at 2160 the swap would only cost a blackout
+        // (~2.6 s measured) and change nothing. A mint that ran anyway is dropped here.
+        if (trigger == "proactive4k" && streamCeiling >= 2160) {
+            android.util.Log.i(
+                "IvriirDiag",
+                "proactive4k skipped: source already 2160p (ceiling=${streamCeiling}p)",
+            )
             return
         }
         // Provisional resume point; replaced by the pre-cue target once the window is known.
@@ -3123,6 +3141,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 heldFrame = heldFrameBitmap,
                 onSurface = { primarySurface = it },
                 onStreamMax = { max ->
+            if (max > 0) streamCeiling = max
                     // 4K is worth the vidfast mint when the user asked for it and the cached
                     // source cannot deliver it. Two ways to act on that:
                     //  - onError (below) when the cached source actually fails;
