@@ -55,3 +55,4 @@ qa/pc-emulator/*
 !qa/pc-emulator/PARITY.md
 # QA tooling that MUST ship: the testing contract and its verifier.
 !qa/verify_run.py
+!qa/sweep.py
