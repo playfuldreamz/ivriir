@@ -18,6 +18,7 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ADB = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Android", "Sdk", "platform-tools", "adb.exe")
 PY = sys.executable
 
 # (title filter, prefer-4k, label)
@@ -29,10 +30,89 @@ CASES = [
 ]
 
 
-def run(cmd: list[str]) -> tuple[int, str]:
-    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", cwd=ROOT)
-    return p.returncode, (p.stdout or "") + (p.stderr or "")
+def _job_object():
+    """Windows Job Object with KILL_ON_JOB_CLOSE.
+
+    taskkill /T against the venv launcher misses grandchildren started under a different python.exe
+    (measured: orphaned harnesses kept typing into the TV for 40+ minutes after their parent died).
+    A job handle guarantees the whole tree dies when this process lets go.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint64) for n in
+                        ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                         "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                        ("IoInfo", IO_COUNTERS),
+                        ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        job = k32.CreateJobObjectW(None, None)
+        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        return (k32, job)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def run(cmd: list[str], timeout: int = 420) -> tuple[int, str]:
+    """Run a child under a kill-on-close Job Object with a hard timeout."""
+    job = _job_object()
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, encoding="utf-8", errors="replace", cwd=ROOT)
+        if job is not None:
+            try:
+                job[0].AssignProcessToJobObject(job[1], int(p._handle))
+            except Exception:  # noqa: BLE001
+                pass
+        out, _ = p.communicate(timeout=timeout)
+        return p.returncode, out or ""
+    except subprocess.TimeoutExpired:
+        try:
+            p.kill()
+            p.communicate(timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+        return 124, f"TIMEOUT after {timeout}s: {' '.join(cmd[-6:])}"
+    except Exception as exc:  # noqa: BLE001
+        return 125, f"spawn failed: {exc}"
+
+
+def kill_stale_harnesses() -> None:
+    """Preflight: reap orphaned app_flow children from earlier attempts (Windows)."""
+    try:
+        ps = ("Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+              "Where-Object { $_.CommandLine -match 'app_flow' } | "
+              "ForEach-Object { taskkill /PID $_.ProcessId /T /F }")
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                       capture_output=True, text=True, timeout=60)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def main(argv: list[str]) -> int:
@@ -51,6 +131,11 @@ def main(argv: list[str]) -> int:
         return 2
     with open(os.path.join(args.out, "selftest.txt"), "w", encoding="utf-8") as fh:
         fh.write(tlog)
+
+    kill_stale_harnesses()
+    # Wake the panel between cases: a sleeping TV makes uiautomator dumps hang.
+    subprocess.run([ADB, "-s", args.serial, "shell", "input", "keyevent", "224"],
+                   capture_output=True, text=True, timeout=30)
 
     rows = []
     for title, prefer4k, label in CASES:

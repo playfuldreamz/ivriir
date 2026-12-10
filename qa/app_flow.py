@@ -770,6 +770,24 @@ def type_query(r: Runner, query: str) -> None:
         raise AssertionError(f"search field never held {query!r}")
 
 
+
+def ensure_awake(r: Runner) -> None:
+    """The TV sleeps between runs; a harness that dumps against a dark screen hangs.
+
+    Measured: a sweep started with the panel off sat on `uiautomator dump` until killed.
+    """
+    for attempt in range(3):
+        out = r.adb("shell", "dumpsys", "power")
+        if "mWakefulness=Awake" in out:
+            return
+        r.adb("shell", "input", "keyevent", "224")  # KEYCODE_WAKEUP
+        time.sleep(0.8)
+        r.adb("shell", "input", "keyevent", "82")   # MENU dismisses the screensaver
+        time.sleep(0.8)
+    if "mWakefulness=Awake" not in r.adb("shell", "dumpsys", "power"):
+        raise AssertionError("device did not wake up")
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--serial", required=True)
@@ -786,6 +804,7 @@ def main(argv: list[str]) -> int:
     if not acquire_lock():
         return 3
     r = Runner(args.serial, args.out)
+    ensure_awake(r)
     title, query, tmdb, row, max_rung, year = pick_title(args.prefer_4k, args.title)
     report: dict = {"title": title, "serial": args.serial,
                     "started": time.strftime("%Y-%m-%d %H:%M:%S"),

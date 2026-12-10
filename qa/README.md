@@ -87,3 +87,23 @@ verifier requires the log to be present, not empty.
    per title in ~1-2 minutes; a 300 s soak is a separate, deliberate run on flagship paths only,
    after the visual step-through is green. A 5-minute blind soak must never be the first signal.
 
+## Known limitation: repeated runs can poison the leanback IME
+
+Measured 2026-12-10 across several back-to-back runs: after a few Start/Stop cycles the search field
+stops accepting text (`TYPE A TITLE` stays empty with the keyboard up, query UPPERCASE), and the run
+then fails or appears to hang in the typing step. It is the IME's state, not the app or the network.
+
+Rules that keep the next agent out of that trap:
+
+1. Run **one title per shell invocation** and reset state between them:
+   `am force-stop com.ivriir.tv`, `pm clear com.ivriir.tv`, remove `qa/.harness.lock`, wake the panel
+   (`input keyevent 224`), then run. The single-title visual flow is the reliable gate.
+2. Never start a second harness while one is running. `qa/app_flow.py` holds `qa/.harness.lock`, and
+   `qa/sweep.py` reaps stale children under a kill-on-close Windows Job Object, but two shells
+   started by hand still collide.
+3. If the field will not accept text: `BACK` once (dismiss IME), then retry the run — do not add
+   more key events. A permanently wedged IME needs a device reboot; document it rather than pushing
+   on.
+4. A multi-title sweep is therefore a *sequence of independent single-title runs*, not one long
+   process: the sweep script is correct, but the device's IME is not reusable indefinitely.
+
