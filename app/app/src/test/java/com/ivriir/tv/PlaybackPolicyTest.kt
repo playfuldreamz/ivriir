@@ -153,4 +153,27 @@ class PlaybackPolicyTest {
         assertTrue("1080 must stay selectable", 1920 >= uw && 1080 >= uh)
         assertTrue("720 must be excluded", !(1280 >= uw && 720 >= uh))
     }
+
+    @Test
+    fun `watchdog rescue prefers a different native backend`() {
+        // Measured 2026-12-09 18:52: a stalled vidfast 4K re-minted vidfast, timed out for 30 s and
+        // left the viewer on 720p while cinesrc sat healthy in the candidate list.
+        val attempts = listOf("cinesrc", "vidfast-direct")
+        assertEquals(0, PlaybackPolicy.watchdogAlternate(attempts, 1))
+    }
+
+    @Test
+    fun `watchdog never bounces back to a backend that already stalled`() {
+        val attempts = listOf("cinesrc", "vidfast-direct")
+        // vidfast stalled, we moved to cinesrc; when cinesrc later stalls there is nothing to try -
+        // re-minting vidfast is exactly the ping-pong this set exists to prevent.
+        assertEquals(null, PlaybackPolicy.watchdogAlternate(attempts, 0, setOf("vidfast-direct", "cinesrc")))
+    }
+
+    @Test
+    fun `watchdog ignores ip-bound sources and the current attempt`() {
+        assertEquals(null, PlaybackPolicy.watchdogAlternate(listOf("vidfast-direct"), 0))
+        assertEquals(null, PlaybackPolicy.watchdogAlternate(listOf("vixsrc-direct", "vidfast-direct"), 0))
+        assertEquals(1, PlaybackPolicy.watchdogAlternate(listOf("cinesrc", "vidlink"), 0))
+    }
 }

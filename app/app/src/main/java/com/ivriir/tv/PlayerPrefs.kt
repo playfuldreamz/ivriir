@@ -12,16 +12,28 @@ import android.content.Context
 object PlayerPrefs {
     private const val PREFS = "ivriir_player"
     private const val KEY_QUALITY = "quality_height"
+    private const val KEY_QUALITY_SET = "quality_chosen"
     private const val KEY_DEBUG_OSD = "debug_osd"
 
-    /** Pinned rendition height in pixels, or null for Auto (adaptive). */
+    /**
+     * Pinned rendition height in pixels, or null for Auto (adaptive).
+     *
+     * Highest quality by default: with no explicit choice yet this reports 4K, and the source
+     * ladder plus the device clamp decide what is actually reachable. An explicit Auto is stored as
+     * 0 WITH the chosen flag, so picking Auto is respected on the next launch.
+     */
     fun quality(context: Context): Int? {
-        val v = prefs(context).getInt(KEY_QUALITY, 0)
+        val p = prefs(context)
+        if (!p.getBoolean(KEY_QUALITY_SET, false)) return 2160
+        val v = p.getInt(KEY_QUALITY, 0)
         return if (v > 0) v else null
     }
 
     fun setQuality(context: Context, height: Int?) {
-        prefs(context).edit().putInt(KEY_QUALITY, height ?: 0).apply()
+        prefs(context).edit()
+            .putInt(KEY_QUALITY, height ?: 0)
+            .putBoolean(KEY_QUALITY_SET, true)
+            .apply()
     }
 
     /**

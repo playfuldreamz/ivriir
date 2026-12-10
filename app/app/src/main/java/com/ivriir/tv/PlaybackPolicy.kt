@@ -7,6 +7,27 @@ package com.ivriir.tv
  * measured failure behind it; see the comments on the constants.
  */
 object PlaybackPolicy {
+    /**
+     * A stalled player's rescue target: prefer a DIFFERENT native backend over re-minting the one
+     * that just stalled.
+     *
+     * Measured 2026-12-09 18:52: vidfast 4K stalled on a 38.9 s segment (0.42 Mbps); the watchdog
+     * re-minted vidfast, timed out after 30 s, and left the viewer on 720p while cinesrc sat healthy
+     * in the candidate list. IP-bound backends (vidfast/vixsrc) are minted per device, so a stall on
+     * one is no evidence the other works - but re-asking the SAME one is the worst option.
+     *
+     * @return index of the alternate candidate, or null when there is none.
+     */
+    fun watchdogAlternate(
+        backends: List<String>,
+        current: Int,
+        exclude: Set<String> = emptySet(),
+    ): Int? = backends.indices.firstOrNull { i ->
+        i != current &&
+            backends[i] !in exclude &&
+            backends[i] !in setOf("vidfast-direct", "vixsrc-direct")
+    }
+
 
     /** Below this the current origin cannot carry a 1080p-class rendition at all. */
     const val COLD_1080_KBPS = 6_000

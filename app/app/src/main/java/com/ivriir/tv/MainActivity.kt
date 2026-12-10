@@ -2435,6 +2435,8 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // A first frame proves the source is actually rendering; before that, a slow cold open is
     // expected, not a stall (see the startup grace in the watchdog).
     var sawFrame by remember(attempt) { mutableStateOf(false) }
+    // Backends that stalled during this playback: never bounce a rescue back to one.
+    var stalledBackends by remember { mutableStateOf(emptySet<String>()) }
     // Timing for the in-flight swap, or null. Emitted exactly once when the swap resolves.
     var swapTiming by remember { mutableStateOf<SwapTiming?>(null) }
     // The attempt index the in-flight swap will install. Only a first frame from THIS attempt
@@ -3034,11 +3036,17 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                 // mint timed out after 30 s, and the viewer was left on 720p while
                                 // cinesrc sat healthy in allAttempts. Re-minting a stalled origin is
                                 // the one rescue least likely to work.
-                                val alternate = allAttempts.indices.firstOrNull { i ->
-                                    i != attempt &&
-                                        allAttempts[i].backend !in setOf("vidfast-direct", "vixsrc-direct") &&
-                                        allAttempts[i].url.isNotBlank()
+                                val stalledNow = allAttempts.getOrNull(attempt)?.backend
+                                if (!stalledNow.isNullOrBlank()) {
+                                    stalledBackends = stalledBackends + stalledNow
                                 }
+                                val alternate = PlaybackPolicy
+                                    .watchdogAlternate(
+                                        allAttempts.map { it.backend },
+                                        attempt,
+                                        stalledBackends,
+                                    )
+                                    ?.takeIf { allAttempts[it].url.isNotBlank() }
                                 if (alternate != null) {
                                     android.util.Log.i(
                                         "IvriirDiag",
@@ -4132,12 +4140,19 @@ private fun NativePlayer(
                 // 96-150 Mbps on the same titles, so it can carry 1080p. The 720p step-down stays
                 // so the user is never frozen while the mint runs underneath.
                 val askedFor = (currentQuality ?: 0)
+                // Do NOT cap max to 720 and do NOT rewrite currentQuality: that made the step-down
+                // permanent (measured 2026-12-09: a vidfast 4K stall left the session at 720p with
+                // the good source healthy). Releasing the MIN floor lets ABR drop while the CDN is
+                // bad and climb back by itself when it recovers; the source rescue runs underneath.
                 exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
                     .buildUpon()
                     .setMinVideoSize(0, 0)
-                    .setMaxVideoSize(1280, 720)
+                    .setMaxVideoSize(
+                        PlaybackPolicy.ceilingFor(askedFor.takeIf { it > 0 } ?: 2160).first,
+                        PlaybackPolicy.ceilingFor(askedFor.takeIf { it > 0 } ?: 2160).second,
+                    )
+                    .setMaxVideoBitrate(Int.MAX_VALUE)
                     .build()
-                currentQuality = 720
                 if (onRescueAt != null && !rescueRequested && !alreadyVidfast) {
                     rescueRequested = true
                     onRescueAt(askedFor)
