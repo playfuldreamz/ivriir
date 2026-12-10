@@ -479,3 +479,30 @@ is ever wanted, prefetch the target rung's current segment on rail focus.
 0 swaps, buffer 55 s at pos=186 s.
 Per-title memory ships with the guardrail: only involuntary ABR drops are recorded, 4 h TTL,
 intersected with the live D1 variants, and a manual rail pick clears it (4 unit tests).
+
+### Rev 8 - 2026-12-10, P0-P4 verified on hardware; P5 parked; P6 sweep running
+
+Verified on AFTMM through the real app flow (Search -> Detail -> PLAY -> rail -> 300 s soak),
+each with a verifier-clean run directory (`qa/verify_run.py` exits 0):
+
+- **P0/P1**: engine ladder + coverage; `stream_variants` keyed `variant_key` (NOT NULL).
+- **P2**: contract rung opens playback; Detail prefetches the opening rung's segments and the
+  fallback tiers' media playlists only (three-tier segments cost ~32 MB/visit).
+- **P3**: TTFF 1.53 s @2160 / 1.63 s @1080 cold; manual switch 2160->1080 **306 ms**, 1080->2160
+  **424 ms**, indicator logged both ways; 180 s and 300 s soaks clean.
+- **P4**: native cinesrc 4K (`acc-od5`: 300 s at 3840x2160, 0 incidents) and vidfast 4K
+  (`acc-vf-4k`: 300 s at 3840x2160, 0 incidents). vidfast 4K is the explicit rail opt-in; the
+  default is the measured contract because ~97% of cinesrc titles cap at 1080p.
+
+Defects found and fixed while verifying, all with measured evidence: warmer death spiral
+(287 restarts/2 min froze the app twice), 84 ms READY/FAILED race (verify-before-commit),
+fail-open verification when `videoFormat` was null (now `onVideoSizeChanged` + 2 s grace),
+720p persisting after a step-down (pin restore, now bandwidth-gated and capped), and stale
+ladder clamping an adopted 4K source.
+
+**P5 (debrid) parked**: only needed if guaranteed 4K HEVC is required where neither cinesrc
+nor vidfast serves 4K; it also crosses the personal-vs-BYO-key product boundary.
+
+**P6**: `qa/sweep.py` runs the multi-title table (video/1080p tiers) with the same verifier;
+the optional `vidsrc.sh` 20-title hit-rate check is deferred - cinesrc already supplies the
+1080p tier with portable URLs, and the check measures a backend we no longer route to.
