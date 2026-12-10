@@ -482,45 +482,50 @@ def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int, year
         raise AssertionError(f"not on Search after IME recovery; screen={r.texts()[:6]}")
 
     # Row identity = (title, year) from the rendered grid; movement is grid-aware (row/column).
-    rows = result_rows(r.dump())
-    cands = [i for i, (g, y, _x, _y) in enumerate(rows) if norm(g) == norm(title)]
-    # Two different films can share a title AND a year (measured: two 'The Odyssey' 2026 entries),
-    # so a (title, year) identity is not enough. Try every candidate card in year-first order and
-    # accept the one whose Detail carries the expected TMDB id.
-    ordered = [i for i in cands if year and rows[i][1] == year] + [i for i in cands if not (year and rows[i][1] == year)]
-    r.log.append(f"screen rows={rows[:12]} target={title!r} year={year} cands={ordered}")
-    if not ordered:
-        r.shot("results-missing")
-        raise AssertionError(f"{title!r} not in rendered results: {rows[:12]}")
-
-    pos = grid_positions(rows)
-    got = []
-    idx = None
-    for cand in ordered:
-        idx = cand
-        try:
+    # Two different films can share a title AND a year (measured: two 'The Odyssey' 2026 entries), so
+    # a single (title, year) match is ambiguous. Open each same-title card in year-first order and
+    # accept the one whose Detail carries the expected TMDB id. Indices are recomputed after every
+    # BACK: a stale index list made an earlier version loop until the sweep's timeout.
+    got: list[str] = []
+    opened: set[tuple[str, int | None]] = set()
+    for _round in range(3):
+        rows = result_rows(r.dump())
+        if not rows:
+            r.log.append("result grid empty; retrying")
+            continue
+        cands = [i for i, (g, y, _x, _y) in enumerate(rows) if norm(g) == norm(title)]
+        ordered = ([i for i in cands if year and rows[i][1] == year]
+                   + [i for i in cands if not (year and rows[i][1] == year)])
+        r.log.append(f"screen rows={rows[:12]} target={title!r} year={year} cands={ordered}")
+        if not ordered:
+            r.shot("results-missing")
+            raise AssertionError(f"{title!r} not in rendered results: {rows[:12]}")
+        pos = grid_positions(rows)
+        for idx in ordered:
+            key = (rows[idx][0], rows[idx][1])
+            if key in opened:
+                continue
+            opened.add(key)
             if not _focus_and_open(r, rows, pos, idx, title):
+                r.log.append(f"focus refused on card {idx} {key}; skipping")
                 continue
             got = r.texts()
             if any(f"tmdb {tmdb}" in g.lower() for g in got):
-                break
-            r.log.append(f"candidate {idx} opened tmdb!= {tmdb}: {got[:2]}; trying next same-title card")
-            r.key(4, wait=1.4)  # BACK to results
+                r.shot("03_detail_pills")
+                r.log.append(f"detail ok tmdb={tmdb} title={title!r} card={key}")
+                return
+            r.log.append(f"card {key} opened tmdb!= {tmdb}: {got[:2]}")
+            r.key(4, wait=1.4)
             if not on_results(r.texts()):
                 launch_search(r)
                 r.adb("shell", "input", "text", query.replace(" ", "%s"))
                 time.sleep(2.5)
                 if r.ime_shown():
                     r.key(4, wait=1.5)
-                rows = result_rows(r.dump())
-                pos = grid_positions(rows)
-        except AssertionError:
-            continue
-    if not any(f"tmdb {tmdb}" in g.lower() for g in got):
-        r.shot("fail_detail_wrong")
-        raise AssertionError(f"opened wrong Detail for {title!r}: {got[:5]}")
-    r.shot("03_detail_pills")
-    r.log.append(f"detail ok tmdb={tmdb} title={title!r}")
+                break  # rows are stale: restart the outer round
+    r.shot("fail_detail_wrong")
+    raise AssertionError(f"opened wrong Detail for {title!r}: {got[:5]}")
+
 
 def start_playback(r: Runner) -> None:
     """Press PLAY and wait for the first player line (no waiting for the soak)."""

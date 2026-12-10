@@ -79,7 +79,17 @@ def _job_object():
         return None
 
 
-def run(cmd: list[str], timeout: int = 420) -> tuple[int, str]:
+
+def _git_head() -> str:
+    try:
+        import subprocess as sp
+        return sp.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True,
+                      text=True, timeout=20).stdout.strip() or "unknown"
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def run(cmd: list[str], timeout: int = 360) -> tuple[int, str]:
     """Run a child under a kill-on-close Job Object with a hard timeout."""
     job = _job_object()
     try:
@@ -145,7 +155,13 @@ def main(argv: list[str]) -> int:
                "--visual", "--allow-short"]
         if prefer4k:
             cmd.append("--prefer-4k")
-        rc, log = run(cmd)
+        rc, log = run(cmd, timeout=360)
+        # A child killed by the timeout cannot release its lock, and every later case would then
+        # exit 3 without touching the TV (measured: 3 of 4 cases 'no-report', rc=3).
+        try:
+            os.remove(os.path.join(ROOT, "qa", ".harness.lock"))
+        except OSError:
+            pass
         verdict = "no-report"
         report = {}
         if os.path.exists(os.path.join(run_dir, "report.json")):
@@ -174,7 +190,7 @@ def main(argv: list[str]) -> int:
         print(json.dumps(rows[-1], ensure_ascii=False), flush=True)
 
     md = ["# P6 regression & catalogue sweep", "",
-          f"Build under test: `14af76e` · soak {args.soak_seconds}s per title · real app flow only", "",
+          f"Build under test: `{_git_head()}` · soak {args.soak_seconds}s per title · real app flow only", "",
           "| case | run | decode | incidents | switch down | switch up | indicator | verifier |",
           "|---|---|---|---|---|---|---|---|"]
     for r in rows:
