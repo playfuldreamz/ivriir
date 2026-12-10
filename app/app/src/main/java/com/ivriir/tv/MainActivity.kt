@@ -3981,6 +3981,7 @@ private fun NativePlayer(
     // A quality change the user asked for, shown in the footer until the rung lands.
     var applyTarget by remember(attemptKey) { mutableStateOf<Int?>(null) }
     var applyStartMs by remember(attemptKey) { mutableStateOf(0L) }
+    var lastPinRestoreMs by remember(attemptKey) { mutableStateOf(0L) }
     var applyLandedMs by remember(attemptKey) { mutableStateOf(0L) }
     val debugOsd = remember { PlayerPrefs.debugOsd(context) }
     // Split a manual switch into network time vs decoder time: -1 = no switch in flight.
@@ -4540,6 +4541,28 @@ private fun NativePlayer(
             }
             prevPlaybackState = exoPlayer.playbackState
             activeHeight = nowRend
+            // The stall path releases the MIN floor so ABR can drop while the CDN is bad; nothing
+            // used to put it back, so one dip left a pinned session on 720 for good (measured: a
+            // 300 s run ended rend=1280x720 with the pin still 2160). Restore it when healthy.
+            val pin = savedQuality ?: 0
+            if (pin >= 1080 && nowRend != null && nowRend < pin &&
+                (buffered - position) > 20_000 &&
+                System.currentTimeMillis() - lastPinRestoreMs > 10_000
+            ) {
+                lastPinRestoreMs = System.currentTimeMillis()
+                val (fw, fh) = PlaybackPolicy.pinFloor(pin)
+                val (cw, ch) = PlaybackPolicy.ceilingFor(pin)
+                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                    .buildUpon()
+                    .setMinVideoSize(fw, fh)
+                    .setMaxVideoSize(cw, ch)
+                    .setMaxVideoBitrate(Int.MAX_VALUE)
+                    .build()
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "pin restore target=${pin}p rend=${nowRend}p buf=${buffered - position}ms",
+                )
+            }
             // NOTE: `currentQuality` is the PIN (null = Auto), never the decoded rung.
             // Overwriting it with ABR's current rung turned Auto into a pin (the rail then
             // highlighted 1080p as if chosen) and let a transient dip move the user's target.
