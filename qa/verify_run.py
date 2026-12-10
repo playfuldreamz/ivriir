@@ -16,7 +16,7 @@ import re
 import sys
 
 REQUIRED_STEPS = ("search", "results")
-INCIDENTS = ("rebuffer", "player error", "watchdog swap", "source swap", "crash", "ANR")
+INCIDENTS = ("rebuffer", "player error", "watchdog swap", "source swap", "crash", "ANR", "freeze")
 
 
 def fail(violations: list[str]) -> int:

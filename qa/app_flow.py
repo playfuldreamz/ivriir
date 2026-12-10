@@ -375,14 +375,32 @@ def play_and_soak(r: Runner, soak_seconds: int, started: bool = False) -> dict:
     r.shot("playing")
     started = time.time()
     seen: dict[str, int] = {}
+    frozen_pos: int | None = None
+    frozen_streak = 0
     probe: list[dict] = []
     while time.time() - started < soak_seconds:
         time.sleep(10)
         log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag", timeout=90)
         for pat, label in INCIDENT_PATTERNS:
             seen[label] = len(re.findall(pat, log))
+        # A frozen app writes NO log lines, which the pattern scan above cannot see (measured
+        # 2026-12-09: OSD said PLAYING/BUF HEALTHY while the position sat at 2:59 for 20 min).
+        # Treat a position that stops advancing as an incident.
+        pos = None
+        m = re.findall(r"player attempt=.*?pos=(\d+)", log)
+        if m:
+            pos = int(m[-1])
+        if pos is not None and frozen_pos == pos:
+            frozen_streak += 1
+        else:
+            frozen_streak = 0
+        frozen_pos = pos
+        if frozen_streak >= 3:
+            seen["freeze"] = seen.get("freeze", 0) + 1
+            r.shot("frozen")
+            r.log.append(f"FROZEN: position stuck at {pos}ms for {frozen_streak * 10}s")
         probe.append({"t": round(time.time() - started, 1), "pid": r.pid(),
-                      "incidents": dict(seen)})
+                      "incidents": dict(seen), "pos": pos})
         if not r.pid():
             raise AssertionError("player pid disappeared mid-soak")
     log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag", timeout=90)
