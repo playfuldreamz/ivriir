@@ -362,9 +362,21 @@ def pick_title(prefer_4k: bool = False, only: str | None = None) -> tuple[str, s
             last = None
     if only:
         sub = [x for x in pool if only.lower() in x[0].lower()]
-        if sub:
-            pool = sub
-    if prefer_4k:
+        if not sub:
+            # A filter that matches nothing used to fall through to the FULL pool and pick at random,
+            # so '--title Gallerist' silently tested a different film (measured: the sweep's Gallerist
+            # row actually opened Wildwood). Fail loudly instead.
+            raise AssertionError(
+                f"--title {only!r} matched no cached title; pool sample="
+                + str([x[0] for x in pool[:8]])
+            )
+        pool = sub
+        # prefer_4k must not silently drop the title the caller pinned.
+        if prefer_4k:
+            pool4 = [x for x in pool if x[4] >= 2160]
+            if pool4:
+                pool = pool4
+    elif prefer_4k:
         pool4 = [x for x in pool if x[4] >= 2160]
         if pool4:
             pool = pool4

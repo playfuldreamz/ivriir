@@ -23,10 +23,12 @@ PY = sys.executable
 
 # (title filter, prefer-4k, label)
 CASES = [
-    ("Odyssey", True, "The Odyssey (cinesrc native 4K)"),
-    ("Gallerist", True, "The Gallerist (vidfast 4K, cached ladder 1080)"),
-    ("Wildwood", False, "Wildwood (1080p tier)"),
-    ("Spider-Man", False, "Spider-Man: Brand New Day (1080p tier)"),
+    # Titles that the engine's cached pool actually contains (verified with pick_title). A name that
+    # matches nothing now raises instead of silently testing a different film.
+    ("Odyssey", True, "The Odyssey (native cinesrc 4K ladder)"),
+    ("Spider-Man: Brand New Day", False, "Spider-Man: Brand New Day (1080p tier)"),
+    ("Wildwood", False, "Wildwood (1080p tier, no 4K anywhere)"),
+    ("Clayface", False, "Clayface (1080p tier)"),
 ]
 
 
