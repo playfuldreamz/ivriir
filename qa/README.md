@@ -107,3 +107,18 @@ Rules that keep the next agent out of that trap:
 4. A multi-title sweep is therefore a *sequence of independent single-title runs*, not one long
    process: the sweep script is correct, but the device's IME is not reusable indefinitely.
 
+## No diagnostics exemption (added 2026-12-10)
+
+`--ei tmdb`, `--ei vidfastPlay`, `--ei startAt`, `--ei qualityAfterMs`, `--ei swapAfterMs` and the
+`--es hls` shortcut are **not** a debugging tool for this repo, not even to isolate one code path.
+A session used `--ei tmdb` "just to diagnose" the automatic 4K upgrade and that is exactly how a
+test suite drifts into fiction. The guard is now mechanical:
+
+- the app logs `diag deeplink launch <extras>` for every such extra;
+- `qa/app_flow.py` aborts the run the moment it sees that marker;
+- `qa/verify_run.py` scans the run directory's logs and rejects any run containing it.
+
+If you need to observe a path in isolation, use `--no-switch` (real flow: search -> detail -> PLAY,
+then leave the remote alone and let the logcat show the automatic behaviour). That mode is for
+observation, never for acceptance.
+

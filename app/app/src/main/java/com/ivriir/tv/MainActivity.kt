@@ -139,6 +139,23 @@ class MainActivity : ComponentActivity() {
         // (e.g. does this box really decode 2160p AVC without dropping frames?).
         val qaHls = intent?.getStringExtra("hls")
         val qaRef = intent?.getStringExtra("ref")
+
+        // Any title/stream extra is DIAGNOSTIC ONLY and must never appear in an acceptance run.
+        // Logged so the harness AND the verifier can reject a run launched this way, instead of
+        // trusting a harness's own description of how it launched (a real gap: --ei tmdb was used
+        // during a debugging session and nothing in the pipeline objected).
+        val diagExtras = buildList {
+            if (qaTmdb > 0) add("tmdb=$qaTmdb")
+            if (qaHls != null) add("hls")
+            if (qaStartMs > 0) add("startAt=$qaStartMs")
+            for (k in listOf("vidfastPlay", "vidfastProbe", "qualityAfterMs", "swapAfterMs",
+                             "forceFallback", "setQuality")) {
+                if (intent?.hasExtra(k) == true) add(k)
+            }
+        }
+        if (diagExtras.isNotEmpty()) {
+            android.util.Log.w("IvriirDiag", "diag deeplink launch ${diagExtras.joinToString(" ")}")
+        }
         // --ei setQuality <height>: set the device quality preference (0 = Auto) before any UI is
         // built. The installed build is release-signed, so `run-as` cannot edit shared_prefs from
         // the host; this is how a test drives Auto vs 2160p without a debuggable APK.
@@ -368,6 +385,8 @@ private data class PlayRequest(
     val contractRung: Int = 0,
     /** That rung's measured bitrate, for the badge and diagnostics (0 = unknown). */
     val contractKbps: Int = 0,
+    /** A 4K upgrade is expected (pre-mint in flight or wanted): the per-source clamp defers. */
+    val proactive4k: Boolean = false,
     /** The engine's stored ladder; the menu/clamp read it instead of fetching a master. */
     val ladderVariants: List<EngineApi.Variant> = emptyList(),
     /** Highest rung the DEVICE can decode; the ceiling lets ABR climb to it naturally. */
@@ -1549,16 +1568,17 @@ private fun DetailScreen(
                     val ladderTop4k = pb.variants.maxOfOrNull { it.rung } ?: 0
                     val wants4kNow = (PlayerPrefs.quality(ctx) ?: 0) >= 2160
                     val pre4k = if (wants4kNow && ladderTop4k in 1 until 2160) {
-                        // Bounded spinner: highest quality first, as requested. Opening 1080 and
-                        // switching later was the bug (10-20 s of 720/1080 before 4K).
-                        val waited = VidfastMintCache.await(
-                            item.tmdbId, item.type, seasonNumber, episodeNumber, 20_000,
-                        )
+                        // ZERO-WAIT PLAY. If the Detail pre-mint already finished, open 4K as
+                        // attempt=0. If it is still running, open the contract rung NOW and let the
+                        // in-flight mint hand itself to SwapCoordinator when it lands (see
+                        // mintVidfast, which consumes VidfastMintCache instead of minting again).
+                        val ready = VidfastMintCache.peek(item.tmdbId, item.type, seasonNumber, episodeNumber)
                         android.util.Log.i(
                             "IvriirDiag",
-                            "premint await tmdb=${item.tmdbId} got=${waited?.top ?: 0}p",
+                            "premint peek tmdb=${item.tmdbId} ready=${ready?.top ?: 0}p -> " +
+                                if (ready != null) "open 4K now" else "open contract, upgrade when mint lands",
                         )
-                        waited?.let { VidfastMintCache.take(item.tmdbId, item.type, seasonNumber, episodeNumber) }
+                        ready?.let { VidfastMintCache.take(item.tmdbId, item.type, seasonNumber, episodeNumber) }
                     } else {
                         null
                     }
@@ -1609,6 +1629,7 @@ private fun DetailScreen(
                             startPositionMs = startAt,
                             qaQualityAfterMs = qaQualityAfterMs,
                             contractRung = if (pre4k != null && pre4k.top >= 2160) 2160 else contract.first,
+                            proactive4k = wants4kNow || pre4k != null,
                             contractKbps = contract.second,
                             ladderVariants = pb.variants,
                             climbRung = climb,
@@ -2528,15 +2549,30 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // coroutine deadlocks - measured 2026-12-05: the gate fired, the main thread sat in the latch,
     // no WebView was ever created and not one vidfast request appeared.
     val mintVidfast: suspend (Int, String, Int, Int) -> VidfastDirect.Attempt = { tmdb, t, se, ep ->
-        withContext(Dispatchers.IO) {
-            VidfastDirect.resolveAttempt(
-                context = context,
-                tmdbId = tmdb,
-                type = t,
-                season = se,
-                episode = ep,
-                timeoutMs = 30_000L, // cold WebView + provider protection can pass 20 s
+        // Consume the Detail pre-mint instead of building a SECOND WebView. It is already in
+        // flight (or done); awaiting it here only costs the remaining mint time, and the
+        // resolveAttempt that produced it has already destroyed its WebView before the standby
+        // player needs that memory (AFTMM: 1.79 GB, 32-bit, instances=5).
+        val pre = VidfastMintCache.await(tmdb, t, se, ep, 30_000L)
+        if (pre != null && pre.top >= 2160) {
+            android.util.Log.i("IvriirDiag", "premint consumed by swap top=${pre.top}p")
+            VidfastDirect.Attempt(
+                stream = VidfastDirect.Stream(pre.url, pre.referer, pre.headers, 0L),
+                elapsedMs = 0L,
+                stage = "premint",
+                detail = "minted while on Detail",
             )
+        } else {
+            withContext(Dispatchers.IO) {
+                VidfastDirect.resolveAttempt(
+                    context = context,
+                    tmdbId = tmdb,
+                    type = t,
+                    season = se,
+                    episode = ep,
+                    timeoutMs = 30_000L, // cold WebView + provider protection can pass 20 s
+                )
+            }
         }
     }
     // 4K is "wanted" when the user explicitly picked 2160p, or the engine says this stream has a
@@ -2630,6 +2666,11 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     }
 
     fun startVidfastSwitch(height: Int, trigger: String = "rescue") {
+        // The proactive 4K upgrade must never override a pin the user made after pressing PLAY.
+        if (trigger == "proactive4k" && (PlayerPrefs.quality(context) ?: 0) < 2160) {
+            android.util.Log.i("IvriirDiag", "proactive4k skipped: user pinned below 2160")
+            return
+        }
         // Provisional resume point; replaced by the pre-cue target once the window is known.
         resumeAfterSwitchMs = latestPos
         prefetchTargetMs = 0L
@@ -2954,6 +2995,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 subtitle = if (request.type == "tv") "S${request.season} E${request.episode}" else "FILM",
                 extraHeaders = current.headers,
                 contractRung = request.contractRung,
+                proactive4k = request.proactive4k,
                 contractKbps = request.contractKbps,
                 ladderVariants = request.ladderVariants,
                 qaQualityAfterMs = request.qaQualityAfterMs,
@@ -3843,6 +3885,8 @@ private fun NativePlayer(
     pinHeight: Int = 0,
     /** The engine's guaranteed rung for this source (0 = unknown). Opens playback here. */
     contractRung: Int = 0,
+    /** True while a 4K upgrade is expected on a source that tops out below it. */
+    proactive4k: Boolean = false,
     /** That rung's measured bitrate, for the diagnostic line (0 = unknown). */
     contractKbps: Int = 0,
     /** The engine's stored ladder; the menu and clamp read it instead of fetching a master. */
@@ -4503,7 +4547,12 @@ private fun NativePlayer(
             // on a minted master that is 2160 (measured: switch-clamp target=2160 streamMax=1080
             // right after a verified 2160 handoff). Trust the pin for that case.
             val adopted4k = vidfastPin >= 2160
-            if (streamMax > 0 && !adopted4k) {
+            // A 1080-cached source with a 4K preference is NOT "this title has no 4K": the vidfast
+            // mint is already running (or about to). Clamping here forced max=720 and painted a
+            // FAILED "tops out at 1080p" while that upgrade was in flight, and a racing rescue then
+            // swapped to vidfast at 1080p (measured). Defer to the upgrade instead.
+            val awaiting4k = savedQuality >= 2160 && proactive4k
+            if (streamMax > 0 && !adopted4k && !awaiting4k) {
                 when {
                     // A UHD preference on a source that tops out below UHD means "4K isn't
                     // available here", so fall back to the smooth default rather than forcing

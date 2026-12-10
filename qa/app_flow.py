@@ -388,6 +388,11 @@ def launch_search(r: Runner) -> None:
     r.adb("shell", "am", "start", "-n", "com.ivriir.tv/.MainActivity",
           "--es", "screen", "search", "--ei", "debugOsd", "1")
     time.sleep(4)
+    # The app logs a marker for ANY title/stream diagnostic extra. If one is present, this is not
+    # the real flow: abort instead of producing a run that looks legitimate.
+    if "diag deeplink launch" in r.adb("shell", "logcat", "-d", "-s", "IvriirDiag"):
+        r.shot("fail_deeplink_launch")
+        raise AssertionError("diagnostic deep-link launch detected; run is not acceptance-grade")
     r.shot("search")
 
 
@@ -794,6 +799,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--soak-seconds", type=int, default=300)
     ap.add_argument("--prefer-4k", action="store_true")
     ap.add_argument("--title", default=None, help="restrict the pool to this substring")
+    ap.add_argument("--no-switch", action="store_true",
+                    help="obs mode: play and DO NOT touch the quality rail (auto-upgrade proof)")
     ap.add_argument("--visual", action="store_true",
                     help="6-step screenshot-gated flow: ~45-75 s per title")
     ap.add_argument("--allow-short", action="store_true",
@@ -825,7 +832,29 @@ def main(argv: list[str]) -> int:
     try:
         launch_search(r)
         opened = search_and_open(r, query, title, tmdb, row, year)
-        if args.visual:
+        if args.no_switch:
+            # Automatic-upgrade observation: real flow, press PLAY, then leave the remote alone.
+            start_playback(r)
+            r.shot("04_play_open")
+            report["soak"] = play_and_soak(r, args.soak_seconds, started=True)
+            auto = report["soak"]
+            tail = " ".join(auto.get("tail") or [""])
+            m = re.search(r"rend=(\d+)x(\d+)", tail)
+            h = int(m.group(2)) if m else 0
+            w = int(m.group(1)) if m else 0
+            incidents = {k: v for k, v in auto["incidents"].items() if v}
+            # The observed upgrade IS the point of this mode: its own 'swap trigger=' line is not
+            # an incident. Everything else (rebuffer, error, watchdog, crash, ANR) still counts.
+            incidents.pop("source swap", None)
+            report["switch"] = {"landed": None, "skipped": True, "auto_observed": w >= 3840 or h >= 2160}
+            report["switch_outcome"] = "auto-upgrade observed" if (w >= 3840 or h >= 2160) else "no 4K without interaction"
+            if incidents:
+                report["result"] = "FAIL"
+                report["reason"] = f"incidents during auto-upgrade window: {incidents}"
+            else:
+                report["result"] = "PASS"
+            r.shot("07-auto-upgraded")
+        elif args.visual:
             start_playback(r)
             r.shot("04_play_open")
             # Sources switches (vidfast mint + standby handoff) run 20-35 s; 55 s is the bounded wait.

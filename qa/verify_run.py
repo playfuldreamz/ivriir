@@ -58,6 +58,17 @@ def main(argv: list[str]) -> int:
         v.append(f"launch used diagnostic/deep-link extras: {bad}")
     if "--es screen search" not in launch:
         v.append("launch does not open the app's Search screen (real app flow required)")
+    # The device log is the authority, not the harness's description of itself: the app marks every
+    # diagnostic extra as 'diag deeplink launch', and any run containing that marker is rejected.
+    import glob as _glob
+    for log_path in _glob.glob(os.path.join(os.path.abspath(d), "**", "*.log*"), recursive=True):
+        try:
+            blob = open(log_path, encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        if "diag deeplink launch" in blob:
+            v.append(f"device log shows a diagnostic deep-link launch ({os.path.basename(log_path)})")
+            break
 
     # 3. incidents across the whole soak
     soak = r.get("soak") or {}

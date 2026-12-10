@@ -187,7 +187,10 @@ a PASS without a verifier-clean run directory is not a pass.**
 
 - Real app flow only: Home/Search -> title searched in the app's own Search -> Detail -> PLAY (Home
   *resume* is the only shortcut). `--ei tmdb`, `--ei vidfastPlay`, `--ei qualityAfterMs` and
-  `--ei swapAfterMs` are diagnostics; the verifier rejects acceptance runs that used them.
+  `--ei swapAfterMs` are diagnostics and are **not exempt when debugging**. The app logs
+  `diag deeplink launch ...` for every such extra, `qa/app_flow.py` aborts on it, and
+  `qa/verify_run.py` rejects any run whose logs contain it. If you need to isolate a code path,
+  reproduce it through the visual flow and read that run's logcat - never launch by title.
 - Random cached title, never the same twice in a row; the pool is play-checked (`/v1/play` returns
   candidates) and search-checked at pick time.
 - **5-minute soak minimum**, zero incidents: `rebufferStart`, `playerError`, `watchdog trigger`,
