@@ -81,6 +81,13 @@ def cached_movies() -> list[tuple[str, str, int, int, int, int | None]]:
 
 
 
+
+def on_app(xml: str) -> bool:
+    """True when the dump belongs to Ivriir. A mistimed BACK can land on the launcher and ENTER
+    then drives another app (measured: opening TPlayer Premium)."""
+    return 'package="com.ivriir.tv"' in xml
+
+
 def focused_text(xml: str) -> str:
     m = re.search(r'<node[^>]*focused="true"[^>]*text="([^"]*)"', xml)
     if not m:

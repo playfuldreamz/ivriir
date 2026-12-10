@@ -3982,6 +3982,7 @@ private fun NativePlayer(
     var applyTarget by remember(attemptKey) { mutableStateOf<Int?>(null) }
     var applyStartMs by remember(attemptKey) { mutableStateOf(0L) }
     var lastPinRestoreMs by remember(attemptKey) { mutableStateOf(0L) }
+    var lastPinRestoreCount by remember(attemptKey) { mutableStateOf(0) }
     var applyLandedMs by remember(attemptKey) { mutableStateOf(0L) }
     val debugOsd = remember { PlayerPrefs.debugOsd(context) }
     // Split a manual switch into network time vs decoder time: -1 = no switch in flight.
@@ -4545,11 +4546,17 @@ private fun NativePlayer(
             // used to put it back, so one dip left a pinned session on 720 for good (measured: a
             // 300 s run ended rend=1280x720 with the pin still 2160). Restore it when healthy.
             val pin = savedQuality ?: 0
+            val needMbps = if (pin >= 2160) 18.0 else 10.0  // a restore forceResets the buffer
+            // Restoring the floor IS a selection change: HlsSampleStreamWrapper sets forceReset and
+            // clears mediaChunks, wiping the buffer. A 720p stream builds 20 s of buffer even on a
+            // slow link, so require real headroom, cap the restores, and space them out.
             if (pin >= 1080 && nowRend != null && nowRend < pin &&
-                (buffered - position) > 20_000 &&
-                System.currentTimeMillis() - lastPinRestoreMs > 10_000
+                (buffered - position) > 20_000 && lastMbps >= needMbps &&
+                lastPinRestoreCount < 2 &&
+                System.currentTimeMillis() - lastPinRestoreMs > 30_000
             ) {
                 lastPinRestoreMs = System.currentTimeMillis()
+                lastPinRestoreCount += 1
                 val (fw, fh) = PlaybackPolicy.pinFloor(pin)
                 val (cw, ch) = PlaybackPolicy.ceilingFor(pin)
                 exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
@@ -4560,7 +4567,8 @@ private fun NativePlayer(
                     .build()
                 android.util.Log.i(
                     "IvriirDiag",
-                    "pin restore target=${pin}p rend=${nowRend}p buf=${buffered - position}ms",
+                    "pin restore target=${pin}p rend=${nowRend}p bw=${lastMbps}Mbps " +
+                        "buf=${buffered - position}ms n=$lastPinRestoreCount",
                 )
             }
             // NOTE: `currentQuality` is the PIN (null = Auto), never the decoded rung.
