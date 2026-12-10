@@ -100,6 +100,7 @@ import androidx.tv.material3.CardDefaults
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import androidx.tv.material3.darkColorScheme
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -1424,7 +1425,14 @@ private fun DetailScreen(
         if (WebViewPrewarm.wants4k(ctx) && needsVidfast) {
             when (val a = activity) {
                 null -> android.util.Log.w("IvriirDiag", "prewarm-gate: no Activity, cannot warm")
-                else -> WebViewPrewarm.warm(a)
+                else -> {
+                    WebViewPrewarm.warm(a)
+                    // Start (or reuse) the mint here; PLAY awaits this same deferred, so the
+                    // user is never shown 1080p while a 4K stream is on its way.
+                    val seasonNo = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
+                    val episodeNo = if (isTv) episode else 1
+                    VidfastMintCache.start(a, item.tmdbId, item.type, seasonNo, episodeNo)
+                }
             }
         }
     }
@@ -1538,7 +1546,37 @@ private fun DetailScreen(
                             EngineApi.rankCandidates(pb.candidates)
                         }
                     }
+                    val ladderTop4k = pb.variants.maxOfOrNull { it.rung } ?: 0
+                    val wants4kNow = (PlayerPrefs.quality(ctx) ?: 0) >= 2160
+                    val pre4k = if (wants4kNow && ladderTop4k in 1 until 2160) {
+                        // Bounded spinner: highest quality first, as requested. Opening 1080 and
+                        // switching later was the bug (10-20 s of 720/1080 before 4K).
+                        val waited = VidfastMintCache.await(
+                            item.tmdbId, item.type, seasonNumber, episodeNumber, 20_000,
+                        )
+                        android.util.Log.i(
+                            "IvriirDiag",
+                            "premint await tmdb=${item.tmdbId} got=${waited?.top ?: 0}p",
+                        )
+                        waited?.let { VidfastMintCache.take(item.tmdbId, item.type, seasonNumber, episodeNumber) }
+                    } else {
+                        null
+                    }
+                    if (pre4k != null) {
+                        android.util.Log.i(
+                            "IvriirDiag",
+                            "premint hit tmdb=${item.tmdbId} top=${pre4k.top}p -> opening vidfast first",
+                        )
+                    }
                     val candidates = buildList {
+                        pre4k?.let {
+                            add(
+                                EngineApi.Candidate(
+                                    "vidfast-direct", it.url, it.referer,
+                                    "application/x-mpegURL", it.headers,
+                                ),
+                            )
+                        }
                         direct?.let {
                             // Try the device-minted stream first; the engine's cached backends are
                             // the failover, not the other way round.
@@ -1567,10 +1605,10 @@ private fun DetailScreen(
                             hlsMimeType = mime,
                             candidates = candidates,
                             subtitles = pb.subtitles,
-                            provider = provider,
+                            provider = if (pre4k != null) "vidfast (pre-minted)" else provider,
                             startPositionMs = startAt,
                             qaQualityAfterMs = qaQualityAfterMs,
-                            contractRung = contract.first,
+                            contractRung = if (pre4k != null && pre4k.top >= 2160) 2160 else contract.first,
                             contractKbps = contract.second,
                             ladderVariants = pb.variants,
                             climbRung = climb,
@@ -3612,17 +3650,22 @@ private data class SwitchUi(
  * Returns (rung, kbps); (0, 0) when the title has no stored ladder.
  */
 private fun contractFor(pb: EngineApi.Playback): Pair<Int, Int> {
-    val engineRung = pb.guaranteedRung ?: 0
-    if (engineRung <= 0) return 0 to 0
-    val top = pb.variants.maxByOrNull { it.rung }
-    val avc = top?.codecs?.startsWith("avc", ignoreCase = true) == true
+    // HIGHEST QUALITY FIRST: the contract is the TOP of the MEASURED ladder, capped by what this
+    // device can decode. It used to be the engine's `guaranteedRung`, so a title whose ladder
+    // includes 2160 still opened at 1080 (measured: The Odyssey ladder [2160,1080,720] opened
+    // 1080 because the engine guaranteed only 1080).
+    val top = pb.variants.maxByOrNull { it.rung } ?: return 0 to 0
+    val ladderTop = top.rung
+    if (ladderTop <= 0) return 0 to 0
+    val avc = top.codecs.startsWith("avc", ignoreCase = true)
     val decoderCap = when {
-        engineRung < 2160 -> engineRung
-        avc -> if (DeviceCapabilities.supportsUhd24("video/avc")) engineRung else 1080
-        else -> if (DeviceCapabilities.supportsUhd24("video/hevc")) engineRung else 1080
+        ladderTop < 2160 -> ladderTop
+        avc -> if (DeviceCapabilities.supportsUhd24("video/avc")) ladderTop else 1080
+        else -> if (DeviceCapabilities.supportsUhd24("video/hevc")) ladderTop else 1080
     }
-    val rung = minOf(engineRung, decoderCap)
-    return rung to (pb.variants.firstOrNull { it.rung == rung }?.kbps ?: 0)
+    val rung = minOf(ladderTop, decoderCap)
+    return rung to (pb.variants.firstOrNull { it.rung == rung }?.kbps
+        ?: pb.variants.firstOrNull { it.rung == ladderTop }?.kbps ?: 0)
 }
 
 /** Highest rung this device can decode, so the ceiling can open above the contract and let
@@ -3665,6 +3708,114 @@ private fun android.content.Context.findActivity(): android.app.Activity? {
  * One playable source attempt. Carries extra headers because a device-minted source (vidfast) needs
  * the WebView's own Referer/Origin/User-Agent on every request, not just a referer.
  */
+
+/**
+ * A vidfast stream minted while the user is still on the Detail page, and awaited by PLAY.
+ *
+ * vidfast is IP-bound and needs a WebView (~12-17 s), so minting only after PLAY can only produce a
+ * mid-playback switch (1080p for the first 10-20 s). Detail starts the mint; PLAY awaits the SAME
+ * deferred with a bounded spinner and then opens the 4K stream directly.
+ */
+private object VidfastMintCache {
+    data class Entry(
+        val tmdbId: Int,
+        val type: String,
+        val season: Int,
+        val episode: Int,
+        val url: String,
+        val referer: String,
+        val headers: Map<String, String>,
+        val top: Int,
+        val at: Long,
+    )
+
+    private data class Key(val tmdbId: Int, val type: String, val season: Int, val episode: Int)
+
+    private val scope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO,
+    )
+
+    @Volatile
+    private var entry: Entry? = null
+
+    @Volatile
+    private var jobKey: Key? = null
+
+    @Volatile
+    private var job: kotlinx.coroutines.Deferred<Entry?>? = null
+
+    fun start(context: android.content.Context, tmdbId: Int, type: String, season: Int, episode: Int) {
+        val key = Key(tmdbId, type, season, episode)
+        val running = job
+        if (running != null && jobKey == key && running.isActive) return
+        if (peek(tmdbId, type, season, episode) != null) return
+        jobKey = key
+        android.util.Log.i("IvriirDiag", "premint start tmdb=$tmdbId ep=$season/$episode")
+        job = scope.async {
+            val t0 = System.currentTimeMillis()
+            android.util.Log.i("IvriirDiag", "premint mint-begin tmdb=$tmdbId")
+            val a = runCatching {
+                // Pass the ACTIVITY, not applicationContext: resolveAttempt attaches the WebView to
+                // the window, and an unattached one has its renderer reaped mid-mint (that is why
+                // the first attempt never produced a stream and PLAY fell back to cinesrc).
+                VidfastDirect.resolveAttempt(context, tmdbId, type, season, episode)
+            }.getOrNull()
+            val st = a?.stream
+            if (st != null) {
+                val top = VidfastDirect.topHeight(st.url, st.headers)
+                val e = Entry(
+                    tmdbId = tmdbId, type = type, season = season, episode = episode,
+                    url = st.url, referer = st.referer, headers = st.headers, top = top,
+                    at = System.currentTimeMillis(),
+                )
+                entry = e
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "premint done tmdb=$tmdbId ep=$season/$episode top=${top}p " +
+                        "dt=${System.currentTimeMillis() - t0}ms",
+                )
+                e
+            } else {
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "premint failed tmdb=$tmdbId dt=${System.currentTimeMillis() - t0}ms " +
+                        "stage=${a?.stage} detail=${a?.detail}",
+                )
+                null
+            }
+        }
+    }
+
+    /** Wait for the in-flight mint for this exact title, bounded. The user sees a short spinner. */
+    suspend fun await(
+        tmdbId: Int,
+        type: String,
+        season: Int,
+        episode: Int,
+        timeoutMs: Long,
+    ): Entry? {
+        val key = Key(tmdbId, type, season, episode)
+        val j = job
+        if (j == null || jobKey != key) return peek(tmdbId, type, season, episode)
+        kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { runCatching { j.await() } }
+        return peek(tmdbId, type, season, episode)
+    }
+
+    fun peek(tmdbId: Int, type: String, season: Int, episode: Int): Entry? {
+        val e = entry ?: return null
+        if (e.tmdbId != tmdbId || e.type != type || e.season != season || e.episode != episode) return null
+        if (System.currentTimeMillis() - e.at > 8 * 60_000) return null
+        return e
+    }
+
+    /** Returns and clears, so the next episode cannot inherit this stream. */
+    fun take(tmdbId: Int, type: String, season: Int, episode: Int): Entry? {
+        val e = peek(tmdbId, type, season, episode) ?: return null
+        entry = null
+        return e
+    }
+}
+
 private data class PlayAttempt(
     /** Real backend name from the Candidate, so the OSD can name the source actually playing. */
     val backend: String,
