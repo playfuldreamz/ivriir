@@ -4087,17 +4087,32 @@ private fun NativePlayer(
     // rebuffers on a cold title (measured), so the switch waits for real lead.
     val promoteAt = 12
 
+    // One live warmer at a time. warmLoop is a BLOCKING loop: cancelling its coroutine does not
+    // interrupt it, and it only stops when shouldStop flips - but warmEnded is per-attempt, so a
+    // changed warmVariant used to leave the previous loop running. Measured 2026-12-09: after a
+    // source switch, `warm-ui: warm 1/12 ... 6/12 ... 1/12` restarted while old loops kept running,
+    // the state writes and GC churn starved the main thread and the app froze mid-playback.
+    val warmToken = remember(attemptKey) {
+        java.util.concurrent.atomic.AtomicReference<java.util.concurrent.atomic.AtomicBoolean?>(null)
+    }
     LaunchedEffect(warmVariant) {
+        // Stop whatever ran before this change, then take ownership.
+        warmToken.getAndSet(null)?.set(true)
         val variant = warmVariant ?: return@LaunchedEffect
+        val stop = java.util.concurrent.atomic.AtomicBoolean(false)
+        warmToken.set(stop)
         withContext(Dispatchers.IO) {
             SegmentWarmer.warmLoop(
                 variantUrl = variant,
                 referer = referer,
                 positionMs = { warmPosMs.get() },
-                shouldStop = { warmEnded.get() },
+                shouldStop = { stop.get() || warmEnded.get() },
             ) { aheadNow ->
-                warmAhead.set(aheadNow)
-                warming = "warm ${if (aheadNow < promoteAt) "$aheadNow/$promoteAt" else "ready"}"
+                // A superseded loop must not write UI state.
+                if (warmToken.get() === stop) {
+                    warmAhead.set(aheadNow)
+                    warming = "warm ${if (aheadNow < promoteAt) "$aheadNow/$promoteAt" else "ready"}"
+                }
             }
         }
     }
