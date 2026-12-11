@@ -1317,6 +1317,13 @@ private fun DetailScreen(
     // source can actually hold, so PLAY opens there instead of discovering it afterwards.
     var contractRung by remember(item.tmdbId) { mutableStateOf(0) }
     var contractKbps by remember(item.tmdbId) { mutableStateOf(0) }
+    // A stream can exist without a stored ladder: a freshly resolved queue title is cached before
+    // the ladder backfill parses its master. Readiness is "a source exists", never "a rung is
+    // known", or such a title could never be played at all.
+    var hasPlayableStream by remember(item.tmdbId) { mutableStateOf(false) }
+    // 0 = measuring/ready, 1 = asked the runner and polling, 2 = checked, nothing cached.
+    var resolveState by remember(item.tmdbId) { mutableStateOf(0) }
+    var resolveRetry by remember(item.tmdbId) { mutableStateOf(0) }
     // True only when 4K is wanted AND this title's primary ladder cannot supply it, i.e. the
     // case that needs a vidfast WebView mint. Now that cinesrc carries 2160 on AFTMM (measured
     // 124 samples, 0 rebuffers), pre-minting on every 4K title would burn a 12-17 s WebView on
@@ -1333,9 +1340,12 @@ private fun DetailScreen(
     // this title needs the vidfast 4K mint, that mint has finished (ready or proven unavailable).
     // Before that the button is inert - a stray or slightly-held ENTER from the previous screen used
     // to start playback on a Detail page the user had only just opened.
-    val qualitiesReady = contractRung > 0 &&
+    val qualitiesReady = hasPlayableStream &&
         (!needsVidfast || mintState == 2 || mintState == 3) &&
         !loading && error == null
+    // An uncached title gets CHECK AGAIN once the bounded wait has elapsed, so the action is
+    // never a dead button and a second press re-queues the resolve.
+    val canRetry = !qualitiesReady && resolveState == 2
     var playArmed by remember { mutableStateOf(false) }
     LaunchedEffect(qualitiesReady) {
         if (qualitiesReady) {
@@ -1397,22 +1407,69 @@ private fun DetailScreen(
     }
 
     // A series' ladder is per EPISODE, so the contract is keyed on the selection as well.
-    LaunchedEffect(item.tmdbId, item.type, seasonIdx, episode, tvInfo) {
+    //
+    // An UNCACHED title used to be a dead end: this effect made one /v1/play call, found no
+    // ladder, and the PLAY gate then left the button reading "… LOADING QUALITY" forever without
+    // a request ever being sent. Detail now queues the title with the runner itself, polls while
+    // the user is here, and turns the action into CHECK AGAIN after a bounded wait.
+    LaunchedEffect(item.tmdbId, item.type, seasonIdx, episode, tvInfo, resolveRetry) {
         val seasonNumber = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
         val episodeNumber = if (isTv) episode else 1
-        runCatching {
+        resolveState = 0
+        hasPlayableStream = false
+        contractRung = 0
+        contractKbps = 0
+        try {
+            var current = withContext(Dispatchers.IO) {
+                EngineApi.playback(item.tmdbId, item.type, seasonNumber, episodeNumber)
+            }
+            var rawContract = contractFor(current)
+            // No master and no candidate = the engine has never cached this title. Ask now, on
+            // Detail, instead of waiting for PLAY: the runner resolves cinesrc in ~5-60 s.
+            if (rawContract.first <= 0 && current.hlsUrl == null && current.candidates.isEmpty()) {
+                resolveState = 1
+                withContext(Dispatchers.IO) {
+                    EngineApi.requestTitle(item.tmdbId, item.type, item.title, seasonNumber, episodeNumber)
+                }
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "resolve queued tmdb=${item.tmdbId} season=$seasonNumber ep=$episodeNumber",
+                )
+                var waitedS = 0
+                // 36 polls x 5 s = three minutes: enough for the dispatched runner to drain the
+                // queue and ingest (measured cinesrc resolution ~5 s; GitHub startup dominates).
+                while (waitedS < 180) {
+                    kotlinx.coroutines.delay(5000)
+                    waitedS += 5
+                    current = withContext(Dispatchers.IO) {
+                        EngineApi.playback(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                    }
+                    rawContract = contractFor(current)
+                    if (rawContract.first > 0 || current.hlsUrl != null || current.candidates.isNotEmpty()) break
+                }
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "resolve done tmdb=${item.tmdbId} waited=${waitedS}s " +
+                        "hls=${current.hlsUrl != null} candidates=${current.candidates.size} " +
+                        "rung=${rawContract.first}",
+                )
+            }
+            if (rawContract.first <= 0 && current.hlsUrl == null && current.candidates.isEmpty()) {
+                resolveState = 2
+                return@LaunchedEffect
+            }
+            val pb = current
+            hasPlayableStream = true
+            val contract0 = rawContract
+            val contract = RungMemory.cap(
+                contract0.first,
+                RungMemory.remembered(ctx, item.tmdbId, item.type),
+                pb.variants.map { it.rung },
+            ) to contract0.second
+            // Prefetch the rung we are about to promise: master, variant playlist, init
+            // map and segment 0, all through SwapCache, so PLAY is a local HIT and the
+            // player's own master read is cached too.
             withContext(Dispatchers.IO) {
-                val pb = EngineApi.playback(item.tmdbId, item.type, seasonNumber, episodeNumber)
-                val rawContract = contractFor(pb)
-                val contract0 = rawContract
-                val contract = RungMemory.cap(
-                    contract0.first,
-                    RungMemory.remembered(ctx, item.tmdbId, item.type),
-                    pb.variants.map { it.rung },
-                ) to contract0.second
-                // Prefetch the rung we are about to promise: master, variant playlist, init
-                // map and segment 0, all through SwapCache, so PLAY is a local HIT and the
-                // player's own master read is cached too.
                 val master = pb.hlsUrl
                 val prefetchKey = master?.let { m ->
                     LadderPrefetch.key(item.tmdbId, item.type, seasonNumber, episodeNumber, m)
@@ -1458,27 +1515,35 @@ private fun DetailScreen(
                             )
                         }
                 }
-                // `top in 1 until 2160`, not `top < 2160`: an UNPROBED title reports 0, and
-                // `0 < 2160` would pre-mint a vidfast WebView for a title we know nothing about.
-                val top = pb.variants.maxOfOrNull { it.rung } ?: 0
-                needsVidfast = (PlayerPrefs.quality(ctx) ?: 0) >= 2160 && top in 1 until 2160
-                contract
             }
-        }.onSuccess { (r, k) ->
-            contractRung = r
-            contractKbps = k
-            android.util.Log.i("IvriirDiag", "contract detail rung=$r kbps=$k season=$seasonNumber ep=$episodeNumber")
-        }.onFailure {
+            // `top in 1 until 2160`, not `top < 2160`: an UNPROBED title reports 0, and
+            // `0 < 2160` would pre-mint a vidfast WebView for a title we know nothing about.
+            val top = pb.variants.maxOfOrNull { it.rung } ?: 0
+            needsVidfast = (PlayerPrefs.quality(ctx) ?: 0) >= 2160 && top in 1 until 2160
+            contractRung = contract.first
+            contractKbps = contract.second
+            android.util.Log.i(
+                "IvriirDiag",
+                "contract detail rung=${contract.first} kbps=${contract.second} " +
+                    "season=$seasonNumber ep=$episodeNumber",
+            )
+        } catch (e: Exception) {
             contractRung = 0
             contractKbps = 0
+            resolveState = 2
+            android.util.Log.w("IvriirDiag", "detail resolve failed: ${e.message}")
         }
     }
 
     // Do NOT grab focus before the contract resolves: a stray or slightly-held ENTER from the
     // previous screen then starts playback within the first frames (measured: Search -> player with
     // no Detail/TMDB badge). Focusing after the ladder is known keeps the visible PLAY authoritative.
-    LaunchedEffect(qualitiesReady, tvInfo) {
-        if (qualitiesReady || (item.type == "tv" && tvInfo != null)) {
+    LaunchedEffect(qualitiesReady, canRetry, playArmed, tvInfo) {
+        // playArmed is the key that matters for PLAY: it flips 400 ms after qualitiesReady, when
+        // the button becomes enabled/focusable. Requesting focus on the qualitiesReady edge ran
+        // while the button was still disabled, so requestFocus() no-opped and the next ENTER hit
+        // the rail (measured 2026-12-11 on the uncached path: CHECK AGAIN -> PLAYABLE -> Home).
+        if ((qualitiesReady && playArmed) || canRetry || (item.type == "tv" && tvInfo != null)) {
             runCatching { playFocus.requestFocus() }
         }
     }
@@ -1767,12 +1832,17 @@ private fun DetailScreen(
                 ) {
                     ReadinessPill(
                         text = when {
-                            contractRung <= 0 -> "… MEASURING"
-                            contractKbps > 0 ->
+                            resolveState == 1 -> "… CHECKING SOURCES"
+                            resolveState == 2 -> "NO CACHED SOURCE"
+                            contractRung > 0 && contractKbps > 0 ->
                                 "✓ ${heightLabel(contractRung).uppercase()} · $contractKbps KBPS"
-                            else -> "✓ ${heightLabel(contractRung).uppercase()}"
+                            contractRung > 0 -> "✓ ${heightLabel(contractRung).uppercase()}"
+                            // A cached stream with no stored ladder is still playable; the player
+                            // opens on Auto and ABR climbs once the master is parsed.
+                            hasPlayableStream -> "✓ PLAYABLE"
+                            else -> "… MEASURING"
                         },
-                        color = if (contractRung >= 1080) SG.signal else SG.amber,
+                        color = if (contractRung >= 1080 || hasPlayableStream) SG.signal else SG.amber,
                     )
                     // The 4K pill only appears when 4K is actually reachable: either the ladder has
                     // it, or the vidfast mint is running/proven. A failed or sub-2160p mint becomes
@@ -1899,6 +1969,8 @@ private fun DetailScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     SgPrimaryButton(
                         label = when {
+                            resolveState == 1 -> "\u2026 CHECKING SOURCES"
+                            canRetry -> "CHECK AGAIN"
                             !qualitiesReady -> "\u2026 LOADING QUALITY"
                             isTv -> "\u25b6 PLAY S$playSeason E$episode"
                             else -> "\u25b6 PLAY"
@@ -1906,13 +1978,14 @@ private fun DetailScreen(
                         onClick = {
                             android.util.Log.i(
                                 "IvriirDiag",
-                                "play tap ready=$qualitiesReady armed=$playArmed " +
-                                    "contract=${contractRung}p mint=$mintState",
+                                "play tap ready=$qualitiesReady armed=$playArmed retry=$canRetry " +
+                                    "contract=${contractRung}p mint=$mintState state=$resolveState",
                             )
                             if (qualitiesReady && playArmed) start()
+                            else if (canRetry) resolveRetry += 1
                         },
                         focusRequester = playFocus,
-                        enabled = qualitiesReady && playArmed,
+                        enabled = (qualitiesReady && playArmed) || canRetry,
                     )
                     Spacer(Modifier.width(16.dp))
                     SgLabel(if (isTv) "DOWN = EPISODES   \u00b7   BACK = HOME" else "BACK = HOME", size = 10)

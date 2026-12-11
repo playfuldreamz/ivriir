@@ -1375,31 +1375,51 @@ export default {
       // A TV request is for ONE episode: S2E3 must never be answered by S1E1's stream.
       const season = type === 'tv' ? Math.max(0, Number(body?.season ?? 1) || 1) : 0
       const episode = type === 'tv' ? Math.max(0, Number(body?.episode ?? 1) || 1) : 0
+      // A resolved request only means anything while its stream is still SERVABLE. /v1/play
+      // filters portable rows to a 12-hour window, so a title whose only cache row is older than
+      // that is unplayable even though resolved_at says done. Asking again must re-queue it, not
+      // answer alreadyResolved:true and leave Detail dead forever. Measured 2026-12-11: tmdb 238
+      // (The Godfather) had resolved_at 12-03 and a cinesrc row from 12-07; /v1/play was empty
+      // and every request short-circuited.
+      const live = await env.DB.prepare(
+        `SELECT 1 AS live FROM stream_cache
+         WHERE tmdb_id = ? AND media_type = ? AND season = ? AND episode = ?
+           AND portable = 1 AND checked_at >= datetime('now', '-12 hours')
+         LIMIT 1`,
+      )
+        .bind(tmdbId, type, season, episode)
+        .first<{ live: number }>()
+      const hasLiveStream = live !== null
       await env.DB.prepare(
         `INSERT INTO stream_requests (tmdb_id, media_type, season, episode, title, requested_at)
          VALUES (?, ?, ?, ?, ?, datetime('now'))
          ON CONFLICT(tmdb_id, media_type, season, episode) DO UPDATE SET
-           requested_at = CASE WHEN resolved_at IS NULL THEN datetime('now') ELSE requested_at END,
+           requested_at = datetime('now'),
            -- A real user asking again means "retry": attempts may have been burned against
            -- a backend that has since been joined by others.
-           attempts = CASE WHEN resolved_at IS NULL THEN 0 ELSE attempts END,
+           attempts = 0,
+           -- Keep resolved_at only when a fresh portable row still backs it; otherwise the
+           -- queue must see this title again.
+           resolved_at = CASE WHEN ? THEN stream_requests.resolved_at ELSE NULL END,
            title = COALESCE(excluded.title, title)`,
       )
-        .bind(tmdbId, type, season, episode, String(body?.title ?? '').slice(0, 160) || null)
+        .bind(
+          tmdbId,
+          type,
+          season,
+          episode,
+          String(body?.title ?? '').slice(0, 160) || null,
+          hasLiveStream ? 1 : 0,
+        )
         .run()
-      const row = await env.DB.prepare(
-        'SELECT resolved_at FROM stream_requests WHERE tmdb_id = ? AND media_type = ? AND season = ? AND episode = ?',
-      )
-        .bind(tmdbId, type, season, episode)
-        .first<{ resolved_at: string | null }>()
       // A real user is waiting: dispatch the resolver now instead of waiting for the cron.
-      ctx.waitUntil(kickRunner(env))
+      if (!hasLiveStream) ctx.waitUntil(kickRunner(env))
       return json({
         queued: true,
-        dispatched: true,
+        dispatched: !hasLiveStream,
         season,
         episode,
-        alreadyResolved: row?.resolved_at !== null && row?.resolved_at !== undefined,
+        alreadyResolved: hasLiveStream,
       })
     }
 
