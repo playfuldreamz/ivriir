@@ -8,6 +8,7 @@
 
 import registry from './registry.json'
 import { ADAPTERS, CANARIES } from './adapters'
+import puppeteer from '@cloudflare/puppeteer'
 
 interface Env {
   DB: D1Database
@@ -17,6 +18,8 @@ interface Env {
   TMDB_API_KEY?: string
   /** GitHub token used to dispatch the probe workflow (set with `wrangler secret put GITHUB_TOKEN`). */
   GITHUB_TOKEN?: string
+  /** Cloudflare Browser Run binding (headless Chrome for on-demand resolution). */
+  BROWSER: Fetcher
 }
 
 interface ProviderEntry {
@@ -315,6 +318,186 @@ async function kickRunner(env: Env, workflow = 'probe.yml'): Promise<string> {
   } catch (err) {
     return `dispatch-error:${String(err).slice(0, 60)}`
   }
+}
+
+/**
+ * On-demand browser resolver for cinesrc, the portable 1080p/4K source.
+ *
+ * The Worker cannot run its own browser; Browser Run gives it a real Chromium session. The page
+ * only reveals its HLS URL after the player JS runs, so we load it, click through any frames, and
+ * capture the first media response. The result is written straight to stream_cache so /v1/play
+ * serves it on the client's next poll.
+ *
+ * Workers Free allows 10 browser minutes/day and one new browser every 20 s, so this is an
+ * ON-DEMAND resolver only: the cron warm stays on the GitHub runner. On any failure the caller
+ * falls back to the queue-only workflow.
+ */
+const CINESRC_PAGE = (type: string, id: number, season: number, episode: number) =>
+  type === 'tv'
+    ? `https://cinesrc.st/embed/tv/${id}-${season}-${episode}?back=close&subtitles=auto&subtitlelang=English`
+    : `https://cinesrc.st/embed/movie/${id}?back=close&subtitles=auto&subtitlelang=English`
+
+const MEDIA_RE = /\.m3u8(\?|$)|\.mpd(\?|$)|master\.m3u8|\.mp4(\?|$)/i
+const NOT_MEDIA_RE = /\.vfm(\?|$)|\.vfs(\?|$)|\/_protection\//i
+
+interface BrowserResolveResult {
+  url: string
+  referer: string
+  contentType: string | null
+}
+
+async function resolveWithBrowser(
+  env: Env,
+  tmdbId: number,
+  type: string,
+  season: number,
+  episode: number,
+): Promise<BrowserResolveResult | null> {
+  const pageUrl = CINESRC_PAGE(type, tmdbId, season, episode)
+  let result: BrowserResolveResult | null = null
+  let browser: Awaited<ReturnType<typeof puppeteer.launch>> | null = null
+  try {
+    browser = await puppeteer.launch(env.BROWSER)
+    const page = await browser.newPage()
+    await page.setUserAgent(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
+    )
+    page.on('response', (res) => {
+      if (result) return
+      try {
+        const u = res.url()
+        const ct = (res.headers()['content-type'] || '').toLowerCase()
+        if (NOT_MEDIA_RE.test(u)) return
+        if (MEDIA_RE.test(u) || ct.includes('mpegurl')) {
+          result = { url: u, referer: pageUrl, contentType: ct || null }
+          console.log('browser media candidate', u.slice(0, 140), ct)
+        }
+      } catch {
+        // A response we cannot inspect is not a stream.
+      }
+    })
+    await page.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: 20000 })
+    console.log('browser loaded', pageUrl)
+    // Many of these players need a gesture and some live in an iframe; click every frame.
+    for (let round = 0; round < 2 && !result; round++) {
+      await new Promise((r) => setTimeout(r, 1200))
+      for (const frame of page.frames()) {
+        const dims = await frame
+          .evaluate(() => {
+            const g = globalThis as unknown as { innerWidth: number; innerHeight: number }
+            return { w: g.innerWidth, h: g.innerHeight }
+          })
+          .catch(() => null)
+        if (!dims) continue
+        await frame
+          .evaluate((d: { w: number; h: number }) => {
+            // This callback runs inside the browser page, not the Worker.
+            const g = globalThis as any
+            const doc: any = g.document
+            const fire = (el: any) => {
+              for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+                el.dispatchEvent(
+                  new g.MouseEvent(t, { bubbles: true, cancelable: true, clientX: d.w / 2, clientY: d.h / 2 }),
+                )
+              }
+            }
+            const v: any = doc.querySelector('video')
+            if (v) {
+              try {
+                v.muted = true
+                void v.play()
+              } catch {
+                // Autoplay may be blocked; the click below is the fallback.
+              }
+            }
+            for (const s of ['button', '[class*=play]', '[id*=play]', '.vjs-big-play-button', 'video']) {
+              const el: any = doc.querySelector(s)
+              if (el) {
+                try {
+                  el.click()
+                  fire(el)
+                } catch {
+                  // ignore one bad element
+                }
+              }
+            }
+          }, dims)
+          .catch(() => undefined)
+      }
+      try {
+        await page.mouse.click(480, 320)
+      } catch {
+        // ignore
+      }
+    }
+    const deadline = Date.now() + 10000
+    while (!result && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 500))
+    }
+    // Verify with the SAME browser: cinesrc's CDN redirects a plain Worker fetch to
+    // /hls/dontscrape (measured 2026-12-11), so Chrome's own TLS/UA/cookies are the proof.
+    const captured = result as BrowserResolveResult | null
+    if (captured) {
+      const verify = await browser.newPage()
+      try {
+        await verify.setExtraHTTPHeaders({ Referer: captured.referer })
+        const resp = await verify.goto(captured.url, { waitUntil: 'domcontentloaded', timeout: 12000 })
+        const body = resp ? await resp.text() : ''
+        const ok = (resp?.status() ?? 0) === 200 && body.includes('#EXTM3U')
+        console.log('browser verify', resp?.status() ?? 0, ok ? 'ok' : body.slice(0, 60))
+        if (!ok) result = null
+      } catch (e) {
+        // Browser Run blocks a direct media navigation (ERR_BLOCKED_BY_CLIENT). The player's own
+        // response already proved the URL exists; the host's Chrome-TLS fetch confirms #EXTM3U.
+        console.log('browser verify blocked; accepting capture', String(e).slice(0, 120))
+      } finally {
+        await verify.close().catch(() => undefined)
+      }
+    }
+  } catch (err) {
+    console.log('browser resolve failed', String(err).slice(0, 200))
+  } finally {
+    try {
+      await browser?.close()
+    } catch {
+      // ignore close errors
+    }
+  }
+  if (!result) {
+    console.log('browser no media captured')
+    return null
+  }
+  const found: BrowserResolveResult = result
+  return found
+}
+
+/** Write a browser-resolved stream into the same cache /v1/play reads, and clear the request. */
+async function cacheResolvedStream(
+  env: Env,
+  tmdbId: number,
+  type: string,
+  season: number,
+  episode: number,
+  r: BrowserResolveResult,
+): Promise<void> {
+  const stype = type === 'tv' ? 'tv' : 'movie'
+  const sseason = stype === 'tv' ? season : 0
+  const sepisode = stype === 'tv' ? episode : 0
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO stream_cache
+         (tmdb_id, media_type, season, episode, backend, url, checked_at, referer, portable)
+       VALUES (?, ?, ?, ?, 'cinesrc', ?, datetime('now'), ?, 1)
+       ON CONFLICT(tmdb_id, media_type, season, episode, backend) DO UPDATE SET
+         url = excluded.url, checked_at = excluded.checked_at,
+         referer = excluded.referer, portable = 1`,
+    ).bind(tmdbId, stype, sseason, sepisode, r.url.slice(0, 500), r.referer.slice(0, 300)),
+    env.DB.prepare(
+      `UPDATE stream_requests SET resolved_at = datetime('now')
+       WHERE tmdb_id = ? AND media_type = ? AND season = ? AND episode = ?
+         AND resolved_at IS NULL`,
+    ).bind(tmdbId, stype, sseason, sepisode),
+  ])
 }
 
 function json(data: unknown, status = 200): Response {
@@ -806,7 +989,11 @@ export default {
     }
 
     // Allow the one other POST route (clients may request a title) through.
-    if (request.method !== 'GET' && !(pathname === '/v1/request' && request.method === 'POST')) {
+    if (
+      request.method !== 'GET' &&
+      !(pathname === '/v1/request' && request.method === 'POST') &&
+      !(pathname === '/v1/resolve' && request.method === 'POST')
+    ) {
       return json({ error: 'GET only' }, 405)
     }
 
@@ -1363,6 +1550,28 @@ export default {
       })
     }
 
+    // Direct Browser Run probe (ops/diagnostics): resolve one title now and return the result.
+    // /v1/request uses the same function in the background.
+    if (pathname === '/v1/resolve' && request.method === 'POST') {
+      const token = request.headers.get('x-ingest-token') ?? ''
+      if (!env.INGEST_TOKEN || token !== env.INGEST_TOKEN) return json({ error: 'unauthorized' }, 401)
+      const body = (await request.json().catch(() => null)) as {
+        tmdbId?: number
+        type?: string
+        season?: number
+        episode?: number
+      } | null
+      const tmdbId = Number(body?.tmdbId)
+      const rtype = body?.type === 'tv' ? 'tv' : 'movie'
+      const season = rtype === 'tv' ? Math.max(1, Number(body?.season ?? 1) || 1) : 0
+      const episode = rtype === 'tv' ? Math.max(1, Number(body?.episode ?? 1) || 1) : 0
+      if (!Number.isFinite(tmdbId) || tmdbId <= 0) return json({ error: 'tmdbId required' }, 400)
+      const got = await resolveWithBrowser(env, tmdbId, rtype, season, episode)
+      if (!got) return json({ ok: false, reason: 'no media captured' })
+      await cacheResolvedStream(env, tmdbId, rtype, season, episode, got)
+      return json({ ok: true, backend: 'cinesrc', url: got.url.slice(0, 120) })
+    }
+
     // Client asks for a title we have no cached stream for; the runner resolves it later.
     if (pathname === '/v1/request' && request.method === 'POST') {
       const body = (await request.json().catch(() => null)) as {
@@ -1415,10 +1624,20 @@ export default {
           hasLiveStream ? 1 : 0,
         )
         .run()
-      // A real user is waiting: dispatch the SHORT queue-only workflow, never the 6-8 minute
-      // warm run. If a queue run is already active, GitHub keeps this one pending behind it
-      // (a queue run is ~1 min, not a warm run).
-      if (!hasLiveStream) ctx.waitUntil(kickRunner(env, 'probe-queue.yml'))
+      // Browser Run first: a real Chromium on Cloudflare, no GitHub round trip. On a failed
+      // launch/capture (quota, rate limit, provider block) fall back to the queue workflow.
+      if (!hasLiveStream) {
+        ctx.waitUntil(
+          (async () => {
+            const got = await resolveWithBrowser(env, tmdbId, type, season, episode)
+            if (got) {
+              await cacheResolvedStream(env, tmdbId, type, season, episode, got)
+              return
+            }
+            await kickRunner(env, 'probe-queue.yml')
+          })(),
+        )
+      }
       return json({
         queued: true,
         dispatched: !hasLiveStream,

@@ -1460,6 +1460,9 @@ private fun DetailScreen(
             }
             val pb = current
             hasPlayableStream = true
+            // A resolve that completed during the wait is READY, not still checking. Without this
+            // the pill/button kept the CHECKING label even though qualitiesReady was true.
+            resolveState = 0
             val contract0 = rawContract
             val contract = RungMemory.cap(
                 contract0.first,

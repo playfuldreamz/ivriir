@@ -4,6 +4,7 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "lib": ["ESNext"],
+    "skipLibCheck": true,
     "types": ["@cloudflare/workers-types"],
     "resolveJsonModule": true,
     "strict": true,

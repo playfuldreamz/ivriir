@@ -8,6 +8,12 @@ binding = "DB"
 database_name = "ivriir"
 database_id = "4daa207a-9779-459f-a13e-6e4f9ee788a0"
 
+# Cloudflare Browser Run (headless Chrome). Workers Free: 10 browser minutes/day, 3 concurrent,
+# one new browser every 20 s. Used only for on-demand uncached titles; the cron warm stays on
+# the GitHub runner.
+[browser]
+binding = "BROWSER"
+
 [triggers]
 # Every 30 min. A run takes ~6.5 min, and the stream cache has a 12 h TTL, so 15-minute
 # refreshes just queued runs behind each other (the workflow's `probe` concurrency group
