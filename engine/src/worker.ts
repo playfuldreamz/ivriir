@@ -289,13 +289,16 @@ function combineStates(site: string, backend: string | undefined): string {
 /**
  * GitHub's own scheduler proved unreliable for this repo (a 15-minute cron produced zero
  * scheduled runs in 14 h), which left the stream-request queue frozen. Our Cloudflare cron
- * does fire every 15 min, so it dispatches the runner explicitly instead.
+ * does fire every 30 min, so it dispatches the warm runner explicitly instead.
+ *
+ * [workflow] lets a waiting user take the short queue-only workflow instead of waiting behind
+ * the ~6-8 minute warm run (they share nothing except the GitHub API).
  */
-async function kickRunner(env: Env): Promise<string> {
+async function kickRunner(env: Env, workflow = 'probe.yml'): Promise<string> {
   if (!env.GITHUB_TOKEN) return 'no-token'
   try {
     const res = await fetch(
-      'https://api.github.com/repos/playfuldreamz/ivriir/actions/workflows/probe.yml/dispatches',
+      `https://api.github.com/repos/playfuldreamz/ivriir/actions/workflows/${workflow}/dispatches`,
       {
         method: 'POST',
         headers: {
@@ -1412,8 +1415,10 @@ export default {
           hasLiveStream ? 1 : 0,
         )
         .run()
-      // A real user is waiting: dispatch the resolver now instead of waiting for the cron.
-      if (!hasLiveStream) ctx.waitUntil(kickRunner(env))
+      // A real user is waiting: dispatch the SHORT queue-only workflow, never the 6-8 minute
+      // warm run. If a queue run is already active, GitHub keeps this one pending behind it
+      // (a queue run is ~1 min, not a warm run).
+      if (!hasLiveStream) ctx.waitUntil(kickRunner(env, 'probe-queue.yml'))
       return json({
         queued: true,
         dispatched: !hasLiveStream,

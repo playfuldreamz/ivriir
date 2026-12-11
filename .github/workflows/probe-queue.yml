@@ -1,0 +1,45 @@
+name: probe-queue
+
+# On-demand queue drain, split from the full probe.
+#
+# WHY: probe.yml also runs backend canaries, home-row warming and ladder backfill, so it takes
+# ~6-8 minutes. Sharing one concurrency group made a user request wait behind that whole run
+# (measured 2026-12-11: The Green Mile took ~7 minutes while run 539 was warming). A request is
+# a real person waiting, so it gets its own short workflow: drain /v1/queue, ingest, exit.
+# The cron keeps probe.yml for catalogue coverage.
+#
+# Dispatch target: engine/src/worker.ts -> kickRunner(env, 'probe-queue.yml') from POST /v1/request.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: probe-queue
+  cancel-in-progress: false
+
+jobs:
+  queue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install runner deps
+        run: pip install --quiet curl_cffi
+
+      - name: Browser resolver deps (cinesrc/vidlink need headless Chrome)
+        run: npm install --prefix tools/probe --silent --no-fund --no-audit puppeteer-core
+
+      - name: Drain the request queue
+        env:
+          IVRIIR_INGEST_URL: ${{ secrets.IVRIIR_INGEST_URL }}
+          IVRIIR_INGEST_TOKEN: ${{ secrets.IVRIIR_INGEST_TOKEN }}
+        run: python tools/probe/probe.py --queue-only

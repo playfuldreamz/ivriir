@@ -752,6 +752,13 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--ingest-url", default=os.environ.get("IVRIIR_INGEST_URL"))
     parser.add_argument("--token", default=os.environ.get("IVRIIR_INGEST_TOKEN"))
     parser.add_argument("--dry-run", action="store_true")
+    # On-demand mode: drain the request queue and exit. The 30-minute cron keeps the full run
+    # (canaries, backend health, home-row warm); a user request must never wait behind that.
+    parser.add_argument(
+        "--queue-only",
+        action="store_true",
+        help="drain /v1/queue and ingest, then exit (on-demand workflow)",
+    )
     # Total wall clock allowed for the probe phases. The CI job has a hard 10-minute timeout and
     # a cancelled run ingests nothing, so each optional phase is skipped once this is spent.
     # Setup/tests/ingest need ~2.5 min of the job, hence 420 s here.
@@ -761,6 +768,10 @@ def main(argv: list[str]) -> int:
         default=int(os.environ.get("IVRIIR_RUN_BUDGET", "420")),
     )
     args = parser.parse_args(argv)
+
+    if args.queue_only and not (args.ingest_url and args.token):
+        print("queue-only needs --ingest-url and --token (or IVRIIR_INGEST_URL/TOKEN)")
+        return 2
 
     streams: list[StreamUrl] = []
     capabilities: list[Capability] = []
@@ -784,7 +795,9 @@ def main(argv: list[str]) -> int:
         pending = fetch_queue(args.ingest_url, args.token, limit=10)
         if pending:
             print(f"--- queue ({len(pending)}) ---")
-            queued_streams = run_queue(pending, budget_seconds=240)
+            # Queue-only runs must return inside the app's 180 s poll: 120 s covers the first
+            # few titles at the 40 s cap; the cron catches anything left.
+            queued_streams = run_queue(pending, budget_seconds=120 if args.queue_only else 240)
             streams.extend(queued_streams)
             if queued_streams and not args.dry_run:
                 post_ingest(
@@ -792,6 +805,10 @@ def main(argv: list[str]) -> int:
                     args.token,
                     {"runner": "github-actions", "streams": stream_payload(queued_streams)},
                 )
+
+    if args.queue_only:
+        print("--- queue-only done ---")
+        return 0
 
     # Frontend L0/L2 probes and backend health are how the registry stays honest; both are
     # skipped (not failed) when the budget is already spent.
