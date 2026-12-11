@@ -1329,6 +1329,22 @@ private fun DetailScreen(
     // Set by start() right before navigation: DisposableEffect must NOT cancel a mint that is
     // about to be consumed by the player.
     var startingPlayback by remember(item.tmdbId) { mutableStateOf(false) }
+    // PLAY is only an ACTION once the qualities are resolved: the contract rung is known and, when
+    // this title needs the vidfast 4K mint, that mint has finished (ready or proven unavailable).
+    // Before that the button is inert - a stray or slightly-held ENTER from the previous screen used
+    // to start playback on a Detail page the user had only just opened.
+    val qualitiesReady = contractRung > 0 &&
+        (!needsVidfast || mintState == 2 || mintState == 3) &&
+        !loading && error == null
+    var playArmed by remember { mutableStateOf(false) }
+    LaunchedEffect(qualitiesReady) {
+        if (qualitiesReady) {
+            kotlinx.coroutines.delay(400)  // swallow a key-up/repeat from the screen that opened Detail
+            playArmed = true
+        } else {
+            playArmed = false
+        }
+    }
     var startOver by remember(item.tmdbId) { mutableStateOf(false) }
     // Progress is read from history regardless of entry route (Search, Home, long-press Details),
     // so the bar and RESUME/START OVER are identical everywhere.
@@ -1461,8 +1477,8 @@ private fun DetailScreen(
     // Do NOT grab focus before the contract resolves: a stray or slightly-held ENTER from the
     // previous screen then starts playback within the first frames (measured: Search -> player with
     // no Detail/TMDB badge). Focusing after the ladder is known keeps the visible PLAY authoritative.
-    LaunchedEffect(contractRung, tvInfo) {
-        if (contractRung > 0 || item.type == "tv") {
+    LaunchedEffect(qualitiesReady, tvInfo) {
+        if (qualitiesReady || (item.type == "tv" && tvInfo != null)) {
             runCatching { playFocus.requestFocus() }
         }
     }
@@ -1883,12 +1899,20 @@ private fun DetailScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     SgPrimaryButton(
                         label = when {
-                            loading -> "WORKING..."
+                            !qualitiesReady -> "\u2026 LOADING QUALITY"
                             isTv -> "\u25b6 PLAY S$playSeason E$episode"
                             else -> "\u25b6 PLAY"
                         },
-                        onClick = { start() },
+                        onClick = {
+                            android.util.Log.i(
+                                "IvriirDiag",
+                                "play tap ready=$qualitiesReady armed=$playArmed " +
+                                    "contract=${contractRung}p mint=$mintState",
+                            )
+                            if (qualitiesReady && playArmed) start()
+                        },
                         focusRequester = playFocus,
+                        enabled = qualitiesReady && playArmed,
                     )
                     Spacer(Modifier.width(16.dp))
                     SgLabel(if (isTv) "DOWN = EPISODES   \u00b7   BACK = HOME" else "BACK = HOME", size = 10)
@@ -3600,21 +3624,23 @@ internal fun SgPrimaryButton(
     onClick: () -> Unit,
     focusRequester: FocusRequester? = null,
     onFocused: (Boolean) -> Unit = {},
+    /** False renders the disabled state AND makes the button inert: no click can start playback. */
+    enabled: Boolean = true,
 ) {
     var focused by remember { mutableStateOf(false) }
     Box(
         Modifier.height(ST.control)
             .onFocusChanged { focused = it.isFocused; onFocused(it.isFocused) }
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
-            .clickable(onClick = onClick)
-            .background(SG.signal)
+            .clickable(enabled = enabled, onClick = onClick)
+            .background(if (enabled) SG.signal else SG.line)
             .border(2.dp, if (focused) SG.ink else Color.Transparent)
             .padding(horizontal = 16.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             label,
-            color = SG.signalInk,
+            color = if (enabled) SG.signalInk else SG.muted,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = 1.2.sp,
