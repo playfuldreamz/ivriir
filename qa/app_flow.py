@@ -452,17 +452,17 @@ def _focus_and_open(r: Runner, rows, pos, idx: int, title: str) -> bool:
         if cur == idx:
             break
         if cur is None:
-            r.key(20, wait=0.5)
+            r.key(20, wait=0.9)
             continue
         cr, cc = pos[cur]
         if tr < cr:
-            r.key(19, wait=0.35)
+            r.key(19, wait=0.8)
         elif tr > cr:
-            r.key(20, wait=0.35)
+            r.key(20, wait=0.8)
         elif tc < cc:
-            r.key(21, wait=0.35)
+            r.key(21, wait=0.8)
         else:
-            r.key(22, wait=0.35)
+            r.key(22, wait=0.8)
     if card_index_at(r.dump(), rows) != idx:
         return False
     r.shot("02_result_focused")
@@ -528,6 +528,11 @@ def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int, year
     if not on_results(r.texts()):
         raise AssertionError(f"not on Search after IME recovery; screen={r.texts()[:6]}")
 
+    # The leanback field can keep focus after the IME closes. One DOWN hands focus to the grid
+    # (measured 2026-12-11: the app's root handler moved it, but only after ~1 s). Without this,
+    # card_index_at can read the field as a card and the grid walk starts in the wrong place.
+    r.key(20, wait=1.0)
+
     # Row identity = (title, year) from the rendered grid; movement is grid-aware (row/column).
     # Two different films can share a title AND a year (measured: two 'The Odyssey' 2026 entries), so
     # a single (title, year) match is ambiguous. Open each same-title card in year-first order and
@@ -574,8 +579,24 @@ def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int, year
     raise AssertionError(f"opened wrong Detail for {title!r}: {got[:5]}")
 
 
+def wait_for_play(r: Runner, timeout_s: float = 45) -> None:
+    """Wait for the Detail's ▶ PLAY label, then let the app's 400 ms arming guard lapse.
+
+    A 1080-ladder title pre-mints vidfast 4K on Detail (12-26 s), so the button reads
+    `… LOADING QUALITY` and is inert until the mint settles. Pressing early sends the ENTER to
+    the rail and opens Home instead (measured 2026-12-11: 424 -> Home -> The Odyssey).
+    """
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if any(t.strip().startswith("\u25b6") for t in r.texts()):
+            break
+        time.sleep(0.5)
+    time.sleep(0.8)
+
+
 def start_playback(r: Runner, wait_s: int = 15) -> int:
     """Press PLAY and wait for the first player line. Returns time-to-first-frame-ish ms."""
+    wait_for_play(r, max(wait_s, 45))
     t0 = time.time()
     r.key(23)
     for _ in range(wait_s * 2):
@@ -587,6 +608,7 @@ def start_playback(r: Runner, wait_s: int = 15) -> int:
 
 def play_and_soak(r: Runner, soak_seconds: int, started: bool = False) -> dict:
     if not started:
+        wait_for_play(r, 45)
         r.key(23)  # PLAY on Detail
     else:
         # The switch tests ran first; their rebuffer/swap lines are expected and must not count as
@@ -948,6 +970,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--soak-seconds", type=int, default=300)
     ap.add_argument("--prefer-4k", action="store_true")
     ap.add_argument("--title", default=None, help="restrict the pool to this substring")
+    ap.add_argument("--query", default=None,
+                    help="override the text typed into Search (punctuation-safe, e.g. schindler)")
     ap.add_argument("--detail-wait", type=int, default=0,
                     help="seconds to linger on Detail before PLAY (pill readiness capture)")
     ap.add_argument("--uncached", action="store_true",
@@ -993,6 +1017,8 @@ def main(argv: list[str]) -> int:
         r.log.append(f"uncached case: {title!r} tmdb={tmdb} (engine has no candidates)")
     else:
         title, query, tmdb, row, max_rung, year = pick_title(args.prefer_4k, args.title)
+    if args.query:
+        query = args.query
     report: dict = {"title": title, "serial": args.serial,
                     "started": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "args": {k: v for k, v in vars(args).items()}}

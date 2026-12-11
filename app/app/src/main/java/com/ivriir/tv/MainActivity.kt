@@ -2347,7 +2347,7 @@ private fun SearchScreen(
     var fieldWasFocused by remember { mutableStateOf(false) }
     var suppressResultFocus by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { runCatching { fieldFocus.requestFocus() } }
-    LaunchedEffect(fieldFocused) {
+    LaunchedEffect(fieldFocused, results) {
         if (fieldFocused) {
             fieldWasFocused = true
             suppressResultFocus = false
