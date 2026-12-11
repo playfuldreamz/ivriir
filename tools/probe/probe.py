@@ -514,9 +514,12 @@ BACKEND_CANARIES = [
 ]
 
 # Hard wall clock for one backend on one title. Browser backends legitimately take ~10-12 s
-# (cinesrc measured 10.6 s for 2 canaries), so the cap is well above the normal case and only
-# catches a genuine hang. Measured pathological case: vidlink 34.9 s on Interstellar.
-BACKEND_TIMEOUT_S = 20.0
+# (cinesrc measured 10.6 s for 2 canaries), and the browser script's own cap is 30 s, so a 20 s
+# outer cap KILLED valid browser resolves before the page could finish - the likely reason the
+# queue answered "no stream" from CI for a title the host resolves in 5 s (measured 2026-12-11,
+# tmdb 238). 40 s sits above the browser timeout plus media verification; the queue's own
+# 240 s budget still bounds a run.
+BACKEND_TIMEOUT_S = 40.0
 
 
 def run_backends(
