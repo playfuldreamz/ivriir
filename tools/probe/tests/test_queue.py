@@ -1,0 +1,96 @@
+"""The request queue must resolve with every portable backend, not one legacy path.
+
+Regression: `run_queue` used to call `resolve_streams_vidrift(BACKENDS[0])`, so a degraded
+vidrift answered "no stream" for every queued title even when cinesrc/vidlink had it.
+Measured 2026-12-11: vidrift 0/5 canaries, cinesrc 2/2, vidlink 1/2.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import probe  # noqa: E402
+
+
+class StubBackend:
+    def __init__(self, backend_id: str, urls=(), portable: bool = True):
+        self.id = backend_id
+        self.urls = list(urls)
+        self.portable = portable
+        self.calls = 0
+
+    def resolve(self, req, session):
+        self.calls += 1
+        return [
+            probe.StreamUrl(
+                req.tmdb_id,
+                req.media_type,
+                self.id,
+                url,
+                season=req.season if req.media_type == "tv" else None,
+                episode=req.episode if req.media_type == "tv" else None,
+                portable=self.portable,
+            )
+            for url in self.urls
+        ]
+
+
+def test_queue_falls_through_a_degraded_first_backend():
+    broken = StubBackend("vidrift")  # 0/5 canaries on 2026-12-11
+    cinesrc = StubBackend("cinesrc", ["https://nebula.example/master.m3u8"])
+
+    got = probe.run_queue(
+        [{"tmdbId": 1437511, "type": "movie"}],
+        budget_seconds=10,
+        impls=[broken, cinesrc],
+    )
+
+    assert broken.calls == 1, "the first backend must still be tried"
+    assert cinesrc.calls == 1, "a failed first backend must not end the lookup"
+    assert [s.backend for s in got] == ["cinesrc"]
+
+
+def test_queue_never_caches_an_ip_bound_answer():
+    vixsrc = StubBackend("vixsrc", ["https://vixsrc.example/play.m3u8"], portable=False)
+    cinesrc = StubBackend("cinesrc", ["https://nebula.example/master.m3u8"])
+
+    got = probe.run_queue(
+        [{"tmdbId": 603, "type": "movie"}],
+        budget_seconds=10,
+        impls=[vixsrc, cinesrc],
+    )
+
+    assert vixsrc.calls == 1
+    assert [s.backend for s in got] == ["cinesrc"]
+    assert all(s.portable for s in got)
+
+
+def test_queue_keeps_the_requested_episode():
+    cinesrc = StubBackend("cinesrc", ["https://nebula.example/master.m3u8"])
+
+    got = probe.run_queue(
+        [{"tmdbId": 1399, "type": "tv", "season": 2, "episode": 3}],
+        budget_seconds=10,
+        impls=[cinesrc],
+    )
+
+    assert len(got) == 1
+    assert (got[0].season, got[0].episode) == (2, 3), "a queue row is one episode"
+
+
+def test_queue_budget_stops_before_touching_more_titles(monkeypatch):
+    ticks = iter(range(0, 10_000, 300))
+    monkeypatch.setattr(probe.time, "monotonic", lambda: next(ticks))
+    cinesrc = StubBackend("cinesrc", ["https://nebula.example/master.m3u8"])
+
+    got = probe.run_queue(
+        [{"tmdbId": 1, "type": "movie"}, {"tmdbId": 2, "type": "movie"}],
+        budget_seconds=240,
+        impls=[cinesrc],
+    )
+
+    assert got == []
+    assert cinesrc.calls == 0, "a spent budget must not start another title"

@@ -105,8 +105,18 @@ def fetch_queue(ingest_url: str, token: str, limit: int = 20) -> list[dict]:
         return []
 
 
-def run_queue(queue: list[dict], backend: dict, budget_seconds: int = 240) -> list[StreamUrl]:
+def run_queue(
+    queue: list[dict],
+    budget_seconds: int = 240,
+    impls: list | None = None,
+) -> list[StreamUrl]:
     """Resolve every requested title/episode the cache was missing.
+
+    Uses the SAME portable backend registry as the warm pass. The queue used to call
+    `resolve_streams_vidrift(BACKENDS[0])`, so when vidrift degraded every request came back
+    "no stream" even though cinesrc/vidlink could serve it. Measured 2026-12-11: vidrift 0/5
+    canaries, cinesrc 2/2, vidlink 1/2, and `queue movie/1437511` answered "no stream" - the
+    only backend it tried was the broken one.
 
     Bounded by wall-clock: a queue of 20 titles through the slow (browser) backends can take
     longer than the 10-minute CI timeout, and a cancelled run delivers nothing. Items left
@@ -115,26 +125,31 @@ def run_queue(queue: list[dict], backend: dict, budget_seconds: int = 240) -> li
     streams: list[StreamUrl] = []
     if not queue:
         return streams
-    sess = _session("ivriir-engine")
     started = time.monotonic()
     for index, item in enumerate(queue):
         if time.monotonic() - started > budget_seconds:
             print(f"  queue: {budget_seconds}s budget spent after {index} titles, "
                   f"leaving {len(queue) - index} for the next run")
             break
-        # The queue row is a single episode for TV, so the canary must carry it or we would
+        # The queue row is a single episode for TV, so the request must carry it or we would
         # resolve (and cache) the wrong episode.
-        canary = {
-            "type": item.get("type", "movie"),
-            "id": int(item["tmdbId"]),
-            "season": int(item.get("season") or 1),
-            "episode": int(item.get("episode") or 1),
-        }
-        got = resolve_streams_vidrift(backend, canary, sess)
+        req = ResolveRequest(
+            tmdb_id=int(item["tmdbId"]),
+            media_type=item.get("type", "movie"),
+            season=int(item.get("season") or 1),
+            episode=int(item.get("episode") or 1),
+        )
+        # resolve_with_all skips non-portable backends (vixsrc) instead of stopping on them,
+        # and caps each lookup so one slow backend cannot starve the rest of the queue.
+        got = resolve_with_all(
+            req,
+            impls if impls is not None else BACKEND_IMPLS,
+            per_backend_timeout_s=BACKEND_TIMEOUT_S,
+        )
         streams.extend(got)
-        label = f"S{canary['season']}E{canary['episode']}" if canary["type"] == "tv" else ""
-        print(f"  queue {canary['type']}/{canary['id']} {label}: "
-              f"{'resolved' if got else 'no stream'}")
+        label = f"S{req.season}E{req.episode}" if req.media_type == "tv" else ""
+        via = f"resolved via {got[0].backend}" if got else "no stream"
+        print(f"  queue {req.media_type}/{req.tmdb_id} {label}: {via}")
     return streams
 
 
@@ -381,15 +396,6 @@ def _session(parent: str) -> requests.Session:
 
 
 @dataclass
-class StreamUrl:
-    """A resolved HLS URL the client can play natively with Media3."""
-    tmdbId: int
-    type: str
-    backend: str
-    url: str
-
-
-@dataclass
 class BackendResult:
     backend: str
     level: str
@@ -450,16 +456,6 @@ def _collect_streams(payload: dict) -> list[str]:
     seen: set[str] = set()
     return [u for u in ordered if _is_media_url(u) and not (u in seen or seen.add(u))]
 
-
-def resolve_streams_vidrift(backend: dict, canary: dict, sess: requests.Session) -> list[StreamUrl]:
-    """Resolve via the tested backend interface (kept name for call sites)."""
-    req = ResolveRequest(
-        tmdb_id=int(canary["id"]),
-        media_type=canary.get("type", "movie"),
-        season=int(canary.get("season", 1) or 1),
-        episode=int(canary.get("episode", 1) or 1),
-    )
-    return resolve_with_all(req, BACKEND_IMPLS)
 
 def probe_backend_vidrift(backend: dict, canary: dict, sess: requests.Session) -> BackendResult:
     """Probe the backend itself (not any particular frontend)."""
@@ -785,7 +781,7 @@ def main(argv: list[str]) -> int:
         pending = fetch_queue(args.ingest_url, args.token, limit=10)
         if pending:
             print(f"--- queue ({len(pending)}) ---")
-            queued_streams = run_queue(pending, BACKENDS[0], budget_seconds=240)
+            queued_streams = run_queue(pending, budget_seconds=240)
             streams.extend(queued_streams)
             if queued_streams and not args.dry_run:
                 post_ingest(
