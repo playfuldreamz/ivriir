@@ -554,7 +554,10 @@ def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int, year
             raise AssertionError(f"{title!r} not in rendered results: {rows[:12]}")
         pos = grid_positions(rows)
         for idx in ordered:
-            key = (rows[idx][0], rows[idx][1])
+            # Two different films can share title AND year (two 'The Odyssey' 2026 entries), so the
+            # dedupe key must include the card's position; a (title, year) key skipped the second
+            # 2026 card and the run opened only the wrong one (measured AFTMM 2026-12-11).
+            key = (rows[idx][0], rows[idx][1], rows[idx][2], rows[idx][3])
             if key in opened:
                 continue
             opened.add(key)
@@ -753,37 +756,19 @@ def switch_quality(r: Runner, target: str, wait_s: int = 30) -> dict:
                     return tt.group(1)
         return ""
 
-    # The rail is HORIZONTAL: RIGHT(22)/LEFT(21) move between rows (UP/DOWN only leave it), and the
-    # label list shifts as the "playing X" marker follows the rendition. Navigate horizontally from
-    # the CURRENT row, then verify from the index the app itself reports on OK. Never press BACK
-    # unless the rail is actually open: a stray BACK exits the player and drops to the launcher.
-    delta = (tgt or 0) - (cur_idx or 0)
-    key = 22 if delta > 0 else 21
-    for _ in range(abs(delta)):
-        r.key(key, wait=0.4)
+    # The quality menu is a VERTICAL LazyColumn: DOWN(20) increases menuIndex, UP(19) decreases it;
+    # LEFT/RIGHT are swallowed while a menu is open (measured on AFTMM 2026-12-11: two RIGHTs and
+    # OK re-picked the current 1080p row, and the retry's blind BACK then exited to the launcher).
+    # menuIndex opens on the selected row (openQualityMenu), so the delta from cur_idx is exact.
+    def step_to(t: int) -> None:
+        delta = t - (cur_idx or 0)
+        key = 20 if delta > 0 else 19
+        for _ in range(abs(delta)):
+            r.key(key, wait=0.4)
+
+    step_to(tgt)
     r.shot("rail-on-rung")
     r.key(23, wait=1.0)
-    picked = None
-    for _try in range(2):
-        log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
-        picks = re.findall(r"quality pick index=(\d+) label=([^\n]*?) height=", log)
-        if picks:
-            picked = (int(picks[-1][0]), picks[-1][1])
-        if picked and picked[1].startswith(target):
-            break
-        # Wrong row: only reopen when the rail is genuinely closed (the OSD shows the rail while open).
-        if not any("QUALITY" in x.upper() for x in r.texts()):
-            r.key(20, wait=0.6)
-            for _ in range(5):
-                r.key(22, wait=0.3)
-            r.key(23, wait=1.0)
-        step = 22 if (tgt or 0) > (picked[0] if picked else cur_idx) else 21
-        for _ in range(abs((tgt or 0) - (picked[0] if picked else cur_idx))):
-            r.key(step, wait=0.35)
-        r.key(23, wait=0.9)
-    moves["moves"] = picked
-    r.shot("rail-on-rung")
-    r.key(23)
     picked = None
     for _try in range(3):
         log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
@@ -792,21 +777,20 @@ def switch_quality(r: Runner, target: str, wait_s: int = 30) -> dict:
             picked = (int(picks[-1][0]), picks[-1][1])
         if picked and picked[1].startswith(target):
             break
-        # reopen the rail and correct from where the app actually landed
-        r.key(4, wait=0.8)
-        r.key(20)
+        # The pick closed the menu. Reopen it (OSD -> QUALITY pill -> OK) and step again from the
+        # index the app reported. Never press BACK here: with no menu open it exits the player.
+        r.key(20, wait=0.6)
         for _ in range(5):
-            r.key(22, wait=0.35)
+            r.key(22, wait=0.3)
         r.key(23, wait=1.2)
         base = picked[0] if picked else cur_idx
         delta = tgt - base
-        key = 22 if delta > 0 else 21
+        key = 20 if delta > 0 else 19
         for _ in range(abs(delta)):
             r.key(key, wait=0.4)
         r.key(23, wait=1.0)
     moves["moves"] = picked
     r.shot("rail-on-rung")
-    r.key(23)
     indicator_logged = False
     for _ in range(10):
         new_log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
@@ -1008,10 +992,26 @@ def main(argv: list[str]) -> int:
         if args.title:
             sub = [x for x in pool if args.title.lower() in x[0].lower()]
             if not sub:
-                raise AssertionError(
-                    f"--uncached --title {args.title!r} matched no uncached title; "
-                    f"available={[x[0] for x in pool][:10]}"
-                )
+                # `/v1/rows` is trending/new releases; a pinned classic can be absent from it even
+                # though the engine has no candidates. Build the entry from Search so P6 can pin a
+                # Cloudflare-resolvable classic instead of sampling whatever is newest (measured
+                # 2026-12-11: the rows sample was all 2026 fallback-player titles).
+                items = engine_search(args.title)
+                hit = next((it for it in items[:8]
+                            if norm(str(it.get("title") or "")) == norm(args.title)), None)
+                if hit:
+                    tmdb = int(hit.get("tmdbId") or 0)
+                    play = engine_get(f"/v1/play?id={tmdb}&type=movie")
+                    idx = next((i for i, it in enumerate(items) if it is hit), None)
+                    if tmdb and idx is not None and not play.get("candidates"):
+                        yr = str(hit.get("year") or "")
+                        sub = [(hit["title"], hit["title"], tmdb, idx, 0,
+                                int(yr[:4]) if yr[:4].isdigit() else None)]
+                if not sub:
+                    raise AssertionError(
+                        f"--uncached --title {args.title!r} matched no uncached title; "
+                        f"available={[x[0] for x in pool][:10]}"
+                    )
             pool = sub
         title, query, tmdb, row, max_rung, year = random.choice(pool)
         r.log.append(f"uncached case: {title!r} tmdb={tmdb} (engine has no candidates)")

@@ -387,6 +387,13 @@ private data class PlayRequest(
     val contractKbps: Int = 0,
     /** A 4K upgrade is expected (pre-mint in flight or wanted): the per-source clamp defers. */
     val proactive4k: Boolean = false,
+    /**
+     * Allow the PLAYER to mint/switch to 4K after playback starts. False when Detail already ran
+     * the 4K pre-mint and proved it unavailable: the user asked for "4K or 1080p", not 1080p that
+     * silently becomes 4K a minute later (measured AFTMM 2026-12-11: cinesrc 1080 -> vidfast 2160
+     * mid-playback). Continue Watching keeps the default true because it never visits Detail.
+     */
+    val allowProactive4k: Boolean = true,
     /** The engine's stored ladder; the menu/clamp read it instead of fetching a master. */
     val ladderVariants: List<EngineApi.Variant> = emptyList(),
     /** Highest rung the DEVICE can decode; the ceiling lets ABR climb to it naturally. */
@@ -1459,6 +1466,18 @@ private fun DetailScreen(
                 return@LaunchedEffect
             }
             val pb = current
+            // Decide the 4K pre-mint BEFORE advertising PLAY: hasPlayableStream=true is what
+            // enables the button, and the prefetch below can take seconds. Leaving needsVidfast
+            // unset until after it let PLAY go live while the 4K mint was still pending, so the
+            // player opened 1080p and swapped to 4K mid-playback (measured AFTMM 2026-12-11:
+            // play tap ready=true mint=0, then cinesrc 1080 -> vidfast 2160).
+            val top = pb.variants.maxOfOrNull { it.rung } ?: 0
+            // The device cap matters as much as the source: a 4K source on a 1080p decoder is
+            // not "4K available". Without this the Detail advertised ✓ 4K on the emulator, then
+            // the player logged FAILED 2160p and fell back to 1080p (measured 2026-12-11).
+            val deviceTop = climbRungFor(pb)
+            needsVidfast = (PlayerPrefs.quality(ctx) ?: 0) >= 2160 && top in 1 until 2160 &&
+                deviceTop >= 2160
             hasPlayableStream = true
             // A resolve that completed during the wait is READY, not still checking. Without this
             // the pill/button kept the CHECKING label even though qualitiesReady was true.
@@ -1521,8 +1540,7 @@ private fun DetailScreen(
             }
             // `top in 1 until 2160`, not `top < 2160`: an UNPROBED title reports 0, and
             // `0 < 2160` would pre-mint a vidfast WebView for a title we know nothing about.
-            val top = pb.variants.maxOfOrNull { it.rung } ?: 0
-            needsVidfast = (PlayerPrefs.quality(ctx) ?: 0) >= 2160 && top in 1 until 2160
+            // (needsVidfast is set above, before PLAY is advertised.)
             contractRung = contract.first
             contractKbps = contract.second
             android.util.Log.i(
@@ -1770,6 +1788,11 @@ private fun DetailScreen(
                             qaQualityAfterMs = qaQualityAfterMs,
                             contractRung = if (pre4k != null && pre4k.top >= 2160) 2160 else contract.first,
                             proactive4k = wants4kNow || pre4k != null,
+                            // Detail already attempted the mint when needsVidfast is true. If it
+                            // succeeded, PLAY opens vidfast 4K directly; if it failed, play the
+                            // best available source and stay there. Either way the player must not
+                            // start a second mint or a 1080 -> 4K switch after PLAY.
+                            allowProactive4k = !needsVidfast,
                             contractKbps = contract.second,
                             ladderVariants = pb.variants,
                             climbRung = climb,
@@ -2795,6 +2818,13 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // 4K is "wanted" when the user explicitly picked 2160p, or the engine says this stream has a
     // 2160p rendition. Recomputed once the rendition list is known (see the clamp block below).
     var wants4k by remember { mutableStateOf((PlayerPrefs.quality(context) ?: 0) >= 2160) }
+    // A 4K source is only worth minting/switching on a device that can DECODE 2160. The emulator
+    // advertises the source but its software decoder rejects it, and the OSD read
+    // "FAILED 2160p (4K)" (measured 2026-12-11). Detail already gates on this; the player must
+    // gate too because a Continue Watching request never visits Detail.
+    val deviceSupports4k = remember {
+        DeviceCapabilities.supportsUhd24("video/avc") || DeviceCapabilities.supportsUhd24("video/hevc")
+    }
     // The source's real ceiling, reported once the renditions parse. 0 = not known yet. Both the
     // "start a 4K mint" decision and the "never downgrade a healthy native 4K" guard need it.
     var streamCeiling by remember { mutableStateOf(0) }
@@ -2806,7 +2836,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // path picks it up without the user touching anything.
     LaunchedEffect(request.tmdbId, request.season, request.episode, streamCeiling) {
         val pref = PlayerPrefs.quality(context) ?: 0
-        if (pref >= 2160 && streamCeiling in 1 until 1440 &&
+        if (request.allowProactive4k && deviceSupports4k && pref >= 2160 && streamCeiling in 1 until 1440 &&
             VidfastMintCache.peek(request.tmdbId, request.type, request.season, request.episode) == null
         ) {
             android.util.Log.i(
@@ -3267,7 +3297,9 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     //  - onError (below) when the cached source actually fails;
                     //  - PROACTIVELY here, because a 1080p stream plays "fine" and never errors,
                     //    which used to mean a 2160p preference silently played 1080p forever.
-                    if (max in 1..1439 && (PlayerPrefs.quality(context) ?: 0) >= 2160) {
+                    if (request.allowProactive4k && deviceSupports4k && max in 1..1439 &&
+                        (PlayerPrefs.quality(context) ?: 0) >= 2160
+                    ) {
                         wants4k = true
                         if (vidfastTry == 0) {
                             vidfastTry = 1
@@ -3286,7 +3318,10 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 // instead of climbing 480p -> 720p -> 1080p over ~50 s.
                 pinHeight = if (request.qaPinHeight > 0) request.qaPinHeight
                             else if (vidfastPin > 0) vidfastPin
-                            else if (allAttempts.getOrNull(attempt)?.url?.let { u -> u.contains("goldenkite.top") || u.contains("rapidbrook.top") } == true) 2160
+                            else if (allAttempts.getOrNull(attempt)?.url?.let { u -> u.contains("goldenkite.top") || u.contains("rapidbrook.top") } == true)
+                                // Never pin above what this device can decode: the emulator's
+                                // software decoder rejects 2160 and the OSD read FAILED 2160p.
+                                request.climbRung.takeIf { it in 1 until 2160 } ?: 2160
                             else 0,
                 warmJob = warmJob,
                 switchUi = switchUi,
@@ -5142,6 +5177,11 @@ private fun NativePlayer(
         // Engine rungs first: they are known before playback, so the menu does not need
         // the master round trip that used to gate it.
         ladderVariants.forEach { v -> if (v.rung > 0) present.add(v.rung) }
+        // The CURRENT rung must be listed too: a pre-minted vidfast 4K opens at 2160 before the
+        // tracks/master report it, so the menu used to show Auto/1080/720 with no 2160 row while
+        // the picture was already 4K (measured on AFTMM, Shawshank 2026-12-11).
+        currentQuality?.let { if (it > 0) present.add(it) }
+        activeHeight?.let { if (it > 0) present.add(it) }
         for (group in exoPlayer.currentTracks.groups) {
             if (group.type != C.TRACK_TYPE_VIDEO) continue
             for (i in 0 until group.length) {
@@ -5885,7 +5925,11 @@ private fun NativePlayer(
                         focused = controlsActive && controlIndex == 4,
                     ) { openAudioMenu() }
                     OnVideoPill(
-                        "QUALITY  ${currentQuality?.let(::heightLabel) ?: "AUTO"}",
+                        // The pill names what is DECODING, not the saved preference: on a 1080p
+                        // device the saved 2160 preference read "QUALITY 2160p (4K)" over a 1080p
+                        // picture (measured emulator 2026-12-11). The footer still shows the
+                        // preference separately.
+                        "QUALITY  ${(activeHeight ?: currentQuality)?.let(::heightLabel) ?: "AUTO"}",
                         focused = controlsActive && controlIndex == 5,
                     ) { openQualityMenu() }
                 }
