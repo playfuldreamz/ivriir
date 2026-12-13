@@ -461,6 +461,12 @@ private fun App(
     var railCollapsed by rememberSaveable { mutableStateOf(false) }
     var railActive by remember { mutableStateOf("home") }
     var homeTarget by remember { mutableStateOf<String?>(null) }
+    // A screen transition must swallow the key that caused it (or its tail): on AFTMM the ENTER
+    // that opened a series Detail arrived again on the always-mounted rail and activated Home
+    // 260 ms later (measured 2026-12-13, "From" tmdb=124364). Rail activations are ignored for a
+    // short window after any transition; deliberate rail use after that is untouched.
+    var railGuardUntil by remember { mutableStateOf(0L) }
+    LaunchedEffect(screen) { railGuardUntil = System.currentTimeMillis() + 1000 }
     val railEntryFocus = remember { FocusRequester() }
     // QA deep link to a screen (visual QA only; see onCreate).
     LaunchedEffect(qaScreen) {
@@ -604,11 +610,15 @@ private fun App(
         Box(Modifier.weight(1f).fillMaxHeight()) {
             when (val s = screen) {
                 Screen.Home -> HomeScreen(
-                    onOpen = { screen = Screen.Detail(it) },
+                    onOpen = {
+                        railGuardUntil = System.currentTimeMillis() + 1000
+                        screen = Screen.Detail(it)
+                    },
                     onSearch = { railActive = "search"; screen = Screen.Search },
                     onResume = { entry ->
                         // Jump straight back into the episode: the picker is preselected and the
                         // player seeks to the saved position, so "continue" is one button press.
+                        railGuardUntil = System.currentTimeMillis() + 1000
                         screen = Screen.Detail(
                             item = EngineApi.RowItem(
                                 tmdbId = entry.tmdbId,
@@ -633,7 +643,13 @@ private fun App(
                 Screen.Search -> SearchScreen(
                     state = search,
                     onPlay = { request -> screen = Screen.Player(request) },
-                    onOpenDetail = { screen = Screen.Detail(it) },
+                    onOpenDetail = {
+                        // The ENTER that opens Detail can arrive again on the rail ~250 ms later.
+                        // Set the guard synchronously here; a LaunchedEffect(screen) runs after
+                        // composition and lost the race (measured AFTMM 2026-12-13, "From").
+                        railGuardUntil = System.currentTimeMillis() + 1000
+                        screen = Screen.Detail(it)
+                    },
                     onBack = { railActive = "home"; screen = Screen.Home },
                     railFocus = railEntryFocus,
                 )
@@ -700,11 +716,20 @@ private fun App(
                 },
                 onToggle = { railCollapsed = !railCollapsed },
                 onNavigate = { item ->
-                    railActive = item.id
-                    when (item.id) {
-                        "home" -> { homeTarget = "top"; screen = Screen.Home }
-                        "search" -> { homeTarget = null; screen = Screen.Search }
-                        else -> { homeTarget = item.target; screen = Screen.Home }
+                    val now = System.currentTimeMillis()
+                    if (now < railGuardUntil) {
+                        android.util.Log.i(
+                            "IvriirDiag",
+                            "rail nav ignored id=${item.id} page=$railPage wait=${railGuardUntil - now}ms",
+                        )
+                    } else {
+                        android.util.Log.i("IvriirDiag", "rail nav id=${item.id} page=$railPage")
+                        railActive = item.id
+                        when (item.id) {
+                            "home" -> { homeTarget = "top"; screen = Screen.Home }
+                            "search" -> { homeTarget = null; screen = Screen.Search }
+                            else -> { homeTarget = item.target; screen = Screen.Home }
+                        }
                     }
                 },
                 entryFocus = railEntryFocus,
@@ -1305,6 +1330,11 @@ private fun DetailScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var queued by remember { mutableStateOf<String?>(null) }
     val playFocus = remember { FocusRequester() }
+    // Safe focus target while PLAY is disabled (contract resolving / 4K mint pending). Without
+    // it, a failed playFocus.requestFocus() left focus on the always-mounted rail, and the ENTER
+    // that opened Detail (or its repeat) activated rail Home: Search -> Detail -> Home
+    // (measured on AFTMM 2026-12-13, "From" tmdb=124364).
+    val detailFocus = remember { FocusRequester() }
     val isTv = item.type == "tv"
 
     // Episode picker. The season list is TMDB metadata, so it exists even when no provider has
@@ -1472,12 +1502,16 @@ private fun DetailScreen(
             // player opened 1080p and swapped to 4K mid-playback (measured AFTMM 2026-12-11:
             // play tap ready=true mint=0, then cinesrc 1080 -> vidfast 2160).
             val top = pb.variants.maxOfOrNull { it.rung } ?: 0
-            // The device cap matters as much as the source: a 4K source on a 1080p decoder is
-            // not "4K available". Without this the Detail advertised ✓ 4K on the emulator, then
-            // the player logged FAILED 2160p and fell back to 1080p (measured 2026-12-11).
-            val deviceTop = climbRungFor(pb)
-            needsVidfast = (PlayerPrefs.quality(ctx) ?: 0) >= 2160 && top in 1 until 2160 &&
-                deviceTop >= 2160
+            // `top < 2160`, not `top in 1 until 2160`: a freshly resolved title can be playable
+            // with an UNPROBED ladder (top=0), and excluding it let the player open 1080p and
+            // switch to 4K mid-playback (measured 2026-12-13, "From": rung=0, OSD SWITCHING 2160p).
+            // Only mint when a stream actually exists; a title with no source never reaches here.
+            // Use the decoder capability directly: climbRungFor(pb) returns 0 for an unprobed
+            // ladder, so it cannot answer "can this device decode 4K?" (measured 2026-12-13).
+            val device4k = DeviceCapabilities.supportsUhd24("video/avc") ||
+                DeviceCapabilities.supportsUhd24("video/hevc")
+            needsVidfast = (PlayerPrefs.quality(ctx) ?: 0) >= 2160 && top < 2160 &&
+                device4k && (top > 0 || pb.hlsUrl != null || pb.candidates.isNotEmpty())
             hasPlayableStream = true
             // A resolve that completed during the wait is READY, not still checking. Without this
             // the pill/button kept the CHECKING label even though qualitiesReady was true.
@@ -1559,14 +1593,15 @@ private fun DetailScreen(
     // Do NOT grab focus before the contract resolves: a stray or slightly-held ENTER from the
     // previous screen then starts playback within the first frames (measured: Search -> player with
     // no Detail/TMDB badge). Focusing after the ladder is known keeps the visible PLAY authoritative.
-    LaunchedEffect(qualitiesReady, canRetry, playArmed, tvInfo) {
+    LaunchedEffect(qualitiesReady, canRetry, playArmed) {
         // playArmed is the key that matters for PLAY: it flips 400 ms after qualitiesReady, when
         // the button becomes enabled/focusable. Requesting focus on the qualitiesReady edge ran
         // while the button was still disabled, so requestFocus() no-opped and the next ENTER hit
         // the rail (measured 2026-12-11 on the uncached path: CHECK AGAIN -> PLAYABLE -> Home).
-        if ((qualitiesReady && playArmed) || canRetry || (item.type == "tv" && tvInfo != null)) {
-            runCatching { playFocus.requestFocus() }
-        }
+        // A series used to force the request as soon as tvInfo arrived, which re-created the same
+        // bug even while the button read CHECKING SOURCES (measured 2026-12-13, "From").
+        val ready = (qualitiesReady && playArmed) || canRetry
+        runCatching { if (ready) playFocus.requestFocus() else detailFocus.requestFocus() }
     }
 
     // Scoped WebView pre-warm: ONLY when the user's saved quality is 4K. The first WebView in a
@@ -1725,9 +1760,11 @@ private fun DetailScreen(
                     }
                     val ladderTop4k = pb.variants.maxOfOrNull { it.rung } ?: 0
                     val wants4kNow = (PlayerPrefs.quality(ctx) ?: 0) >= 2160
-                    val pre4k = if (wants4kNow && ladderTop4k in 1 until 2160) {
+                    val pre4k = if (wants4kNow && ladderTop4k < 2160) {
                         // ZERO-WAIT PLAY. If the Detail pre-mint already finished, open 4K as
-                        // attempt=0. If it is still running, open the contract rung NOW and let the
+                        // attempt=0. `0` is an unprobed ladder, not "no 4K": a freshly resolved
+                        // title still has a ready pre-mint (measured 2026-12-13, "From").
+                        // If it is still running, open the contract rung NOW and let the
                         // in-flight mint hand itself to SwapCoordinator when it lands (see
                         // mintVidfast, which consumes VidfastMintCache instead of minting again).
                         val ready = VidfastMintCache.peek(item.tmdbId, item.type, seasonNumber, episodeNumber)
@@ -1822,7 +1859,16 @@ private fun DetailScreen(
     // column beside it, season/episode steppers under the description, PLAY as the one
     // signal-coloured action, and the season shelf beneath with real episode names.
     Column(
-        Modifier.fillMaxSize().background(SG.bg).verticalScroll(rememberScrollState()),
+        Modifier.fillMaxSize().background(SG.bg).verticalScroll(rememberScrollState())
+            .focusRequester(detailFocus)
+            .focusable()
+            .onPreviewKeyEvent { event ->
+                // Swallow ENTER only while PLAY is disabled: the key that opened Detail must not
+                // leak to the rail (Home) before the contract/4K mint settles.
+                val ready = (qualitiesReady && playArmed) || canRetry
+                !ready && event.type == KeyEventType.KeyDown &&
+                    (event.key == Key.DirectionCenter || event.key == Key.Enter)
+            },
     ) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 20.dp),
@@ -4136,7 +4182,12 @@ private object VidfastMintCache {
             }.getOrNull()
             val st = a?.stream
             if (st != null) {
-                val top = VidfastDirect.topHeight(st.url, st.headers)
+                val rawTop = VidfastDirect.topHeight(st.url, st.headers)
+                // A cinema-aspect 4K master is 3840x1916, not 2160 tall; a 1080-class source can
+                // never exceed 1080, so >=1800 is the 2160 rung. Without this the mint reported
+                // 1916p, the pill stayed "4K —" and PLAY ignored the ready pre-mint (measured
+                // AFTMM 2026-12-13, "From").
+                val top = if (rawTop >= 1800) 2160 else rawTop
                 val e = Entry(
                     tmdbId = tmdbId, type = type, season = season, episode = episode,
                     url = st.url, referer = st.referer, headers = st.headers, top = top,
