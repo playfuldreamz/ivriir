@@ -81,8 +81,8 @@ def lookup(tmdb, typ, season, episode):
     }
 
 
-def vixsrc(tmdb, typ, season, episode):
-    """Mirror of VixsrcDirect.resolve: warm, api, embed, playlist probe."""
+def vixsrc_stream(tmdb, typ, season, episode):
+    """Mirror of VixsrcDirect.resolve, returning the playable URL too."""
     t0 = time.perf_counter()
     page = (
         f"https://vixsrc.to/tv/{tmdb}/{season}/{episode}"
@@ -98,24 +98,24 @@ def vixsrc(tmdb, typ, season, episode):
 
     st, body, _ = http(api, headers={"User-Agent": UA, "Referer": page}, timeout=15)
     if st != 200:
-        return False, round((time.perf_counter() - t0) * 1000), f"api:{st}"
+        return None, None, round((time.perf_counter() - t0) * 1000), f"api:{st}"
     try:
         src = json.loads(body).get("src")
     except Exception:  # noqa: BLE001
         src = None
     if not src:
-        return False, round((time.perf_counter() - t0) * 1000), "no-src"
+        return None, None, round((time.perf_counter() - t0) * 1000), "no-src"
 
     embed = src if src.startswith("http") else "https://vixsrc.to" + src
     st, html, _ = http(embed, headers={"User-Agent": UA, "Referer": page}, timeout=15)
     if st != 200:
-        return False, round((time.perf_counter() - t0) * 1000), f"embed:{st}"
+        return None, None, round((time.perf_counter() - t0) * 1000), f"embed:{st}"
     text = html.decode("utf-8", "replace")
     token = re.search(r"'token':\s*'([0-9a-fA-F]+)'", text)
     expires = re.search(r"'expires':\s*'(\d+)'", text)
     root = re.search(r"url:\s*'(https://[^']+/playlist/\d+)'", text)
     if not (token and expires and root):
-        return False, round((time.perf_counter() - t0) * 1000), "no-playlist-token"
+        return None, None, round((time.perf_counter() - t0) * 1000), "no-playlist-token"
 
     url = (
         f"{root.group(1)}?token={token.group(1)}"
@@ -123,9 +123,15 @@ def vixsrc(tmdb, typ, season, episode):
     )
     st, pl, _ = http(url, headers={"User-Agent": UA, "Referer": embed}, timeout=15)
     ok = st == 200 and pl.decode("utf-8", "replace").lstrip().startswith("#EXTM3U")
-    return ok, round((time.perf_counter() - t0) * 1000), (
-        f"playlist:{st}" if ok else f"playlist:{st}-not-m3u8"
-    )
+    ms = round((time.perf_counter() - t0) * 1000)
+    if not ok:
+        return None, None, ms, f"playlist:{st}-not-m3u8"
+    return url, embed, ms, f"playlist:{st}"
+
+
+def vixsrc(tmdb, typ, season, episode):
+    url, _referer, ms, note = vixsrc_stream(tmdb, typ, season, episode)
+    return url is not None, ms, note
 
 
 def runner(tmdb, typ, title, season, episode):
