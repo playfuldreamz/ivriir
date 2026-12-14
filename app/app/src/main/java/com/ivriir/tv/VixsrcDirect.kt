@@ -30,7 +30,7 @@ object VixsrcDirect {
         .build()
 
     /** A playlist that this device may play, plus the Referer its CDN requires. */
-    data class Stream(val url: String, val referer: String)
+    data class Stream(val url: String, val referer: String, /** Highest RESOLUTION the master lists, 0 if unknown. */ val top: Int = 0)
 
     private fun get(url: String, referer: String): String? = try {
         val req = Request.Builder()
@@ -75,6 +75,13 @@ object VixsrcDirect {
         // attempt and show the user an error before the fallback player even starts.
         val probe = get(url, embed) ?: return null
         if (!probe.trimStart().startsWith("#EXTM3U")) return null
-        return Stream(url, embed)
+        // The master is already in hand, so learning the real ceiling is free. Detail uses it to
+        // show 720P/1080P/4K honestly instead of guessing from an empty engine ladder (measured
+        // 2026-12-14: vixsrc masters carry 1280x720 + 854x480 only for "Only Murders").
+        val top = Regex("RESOLUTION=\\d+x(\\d+)")
+            .findAll(probe)
+            .mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull() }
+            .maxOrNull() ?: 0
+        return Stream(url, embed, top)
     }
 }

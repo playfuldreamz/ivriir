@@ -411,6 +411,12 @@ private data class PlayRequest(
      * mid-playback). Continue Watching keeps the default true because it never visits Detail.
      */
     val allowProactive4k: Boolean = true,
+    /** Height Detail wants the player to reach from the shared vidfast mint (0 = none).
+     *  1080 for a 720-only source, 2160 for a 4K ask; the mint's real top may settle lower. */
+    val proactiveTarget: Int = 0,
+    /** The ceiling the Detail mint actually proved (0 = unknown). Stops the player from asking
+     *  for 4K again after Detail already learned the source tops out at 1080/720. */
+    val mintTopKnown: Int = 0,
     /** The engine's stored ladder; the menu/clamp read it instead of fetching a master. */
     val ladderVariants: List<EngineApi.Variant> = emptyList(),
     /** Highest rung the DEVICE can decode; the ceiling lets ABR climb to it naturally. */
@@ -1407,25 +1413,23 @@ private fun DetailScreen(
     // Live seconds for the resolving pill, so a 40 s runner reads as progress, not a freeze.
     var resolveElapsed by remember(item.tmdbId) { mutableStateOf(0) }
     var resolveRetry by remember(item.tmdbId) { mutableStateOf(0) }
-    // True only when 4K is wanted AND this title's primary ladder cannot supply it, i.e. the
-    // case that needs a vidfast WebView mint. Now that cinesrc carries 2160 on AFTMM (measured
-    // 124 samples, 0 rebuffers), pre-minting on every 4K title would burn a 12-17 s WebView on
-    // a 1.75 GB/32-bit box for nothing.
-    var needsVidfast by remember(item.tmdbId) { mutableStateOf(false) }
-    // Per-rung readiness: contract rung is known from the ladder; the vidfast 4K rung is only
-    // advertised once the mint PROVES top>=2160 (never a fake 4K, never a stuck spinner).
+    // Target height for the vidfast mint: 0 none, 1080 when the known source tops out below it,
+    // 2160 when 4K is wanted. ONE mint reports the real ceiling (720/1080/2160), which the pills
+    // and the player both read. Detail no longer guesses 4K from an empty engine ladder.
+    var mintTarget by remember(item.tmdbId) { mutableStateOf(0) }
+    // The primary source's real ceiling (contract rung or the vixsrc master), 0 if unknown.
+    var sourceTop by remember(item.tmdbId) { mutableStateOf(0) }
+    // Per-rung readiness: contract rung is known from the ladder; the vidfast rung is only
+    // advertised once the mint PROVES it (never a fake 1080/4K, never a stuck spinner).
     var mintState by remember(item.tmdbId) { mutableStateOf(0) }
     var mintTop by remember(item.tmdbId) { mutableStateOf(0) }
     // Set by start() right before navigation: DisposableEffect must NOT cancel a mint that is
     // about to be consumed by the player.
     var startingPlayback by remember(item.tmdbId) { mutableStateOf(false) }
-    // PLAY is only an ACTION once the qualities are resolved: the contract rung is known and, when
-    // this title needs the vidfast 4K mint, that mint has finished (ready or proven unavailable).
-    // Before that the button is inert - a stray or slightly-held ENTER from the previous screen used
-    // to start playback on a Detail page the user had only just opened.
-    val qualitiesReady = hasPlayableStream &&
-        (!needsVidfast || mintState == 2 || mintState == 3) &&
-        !loading && error == null
+    // PLAY is live as soon as a playable source exists. A mint still running is consumed by the
+    // player and applied as a swap, so the user does not wait for it on Detail (measured
+    // 2026-12-14: 1080 mint ~7 s while vixsrc plays 720p).
+    val qualitiesReady = hasPlayableStream && !loading && error == null
     // An uncached title gets CHECK AGAIN once the bounded wait has elapsed, so the action is
     // never a dead button and a second press re-queues the resolve.
     val canRetry = !qualitiesReady && resolveState == 2
@@ -1527,7 +1531,18 @@ private fun DetailScreen(
                 )
                 if (deviceStream != null) {
                     // A native stream the engine cannot know about. PLAY is live now; start() mints
-                    // the same URL again (~0.3 s) so the token is fresh at playback time.
+                    // the same URL again (~0.8 s) so the token is fresh at playback time.
+                    val pref = PlayerPrefs.quality(ctx) ?: 0
+                    val device4k = DeviceCapabilities.supportsUhd24("video/avc") ||
+                        DeviceCapabilities.supportsUhd24("video/hevc")
+                    // The vixsrc master was parsed on resolve, so this is the real ceiling (e.g.
+                    // 720p for "Only Murders"); mint vidfast only when it can improve on it.
+                    sourceTop = deviceStream.top
+                    mintTarget = when {
+                        pref >= 2160 && device4k && qualityRung(sourceTop) < 2160 -> 2160
+                        pref != 720 && qualityRung(sourceTop) < 1080 -> 1080
+                        else -> 0
+                    }
                     hasPlayableStream = true
                     resolveState = 0
                     return@LaunchedEffect
@@ -1565,22 +1580,22 @@ private fun DetailScreen(
                 return@LaunchedEffect
             }
             val pb = current
-            // Decide the 4K pre-mint BEFORE advertising PLAY: hasPlayableStream=true is what
-            // enables the button, and the prefetch below can take seconds. Leaving needsVidfast
-            // unset until after it let PLAY go live while the 4K mint was still pending, so the
-            // player opened 1080p and swapped to 4K mid-playback (measured AFTMM 2026-12-11:
-            // play tap ready=true mint=0, then cinesrc 1080 -> vidfast 2160).
+            // The primary source's real ceiling: the stored ladder or the contract. Everything
+            // downstream (pills, mint target, player) reads this instead of guessing.
             val top = pb.variants.maxOfOrNull { it.rung } ?: 0
-            // `top < 2160`, not `top in 1 until 2160`: a freshly resolved title can be playable
-            // with an UNPROBED ladder (top=0), and excluding it let the player open 1080p and
-            // switch to 4K mid-playback (measured 2026-12-13, "From": rung=0, OSD SWITCHING 2160p).
-            // Only mint when a stream actually exists; a title with no source never reaches here.
-            // Use the decoder capability directly: climbRungFor(pb) returns 0 for an unprobed
-            // ladder, so it cannot answer "can this device decode 4K?" (measured 2026-12-13).
+            val knownTop = maxOf(top, rawContract.first)
+            sourceTop = knownTop
+            val pref = PlayerPrefs.quality(ctx) ?: 0
             val device4k = DeviceCapabilities.supportsUhd24("video/avc") ||
                 DeviceCapabilities.supportsUhd24("video/hevc")
-            needsVidfast = (PlayerPrefs.quality(ctx) ?: 0) >= 2160 && top < 2160 &&
-                device4k && (top > 0 || pb.hlsUrl != null || pb.candidates.isNotEmpty())
+            // ONE mint target: 4K when the user asked for it, else 1080 when the source is below
+            // it. The mint reports the true ceiling (720/1080/2160), so a 4K ask on a 1080-only
+            // title settles at 1080 instead of the player starting a second 4K attempt later.
+            mintTarget = when {
+                pref >= 2160 && device4k && qualityRung(knownTop) < 2160 -> 2160
+                pref != 720 && qualityRung(knownTop) < 1080 -> 1080
+                else -> 0
+            }
             hasPlayableStream = true
             // A resolve that completed during the wait is READY, not still checking. Without this
             // the pill/button kept the CHECKING label even though qualitiesReady was true.
@@ -1641,9 +1656,8 @@ private fun DetailScreen(
                         }
                 }
             }
-            // `top in 1 until 2160`, not `top < 2160`: an UNPROBED title reports 0, and
-            // `0 < 2160` would pre-mint a vidfast WebView for a title we know nothing about.
-            // (needsVidfast is set above, before PLAY is advertised.)
+            // The mint target is chosen above from this top: an unprobed 0 counts as "below 1080"
+            // and mints once, which is how a vixsrc-only 720p title reaches 1080.
             contractRung = contract.first
             contractKbps = contract.second
             android.util.Log.i(
@@ -1687,45 +1701,46 @@ private fun DetailScreen(
         // scrolled the poster out of view the moment the uncached state appeared (measured
         // 2026-12-14). ENTER on the page itself retries (onKeyEvent below), and the D-pad can
         // still reach the button.
-        if (qualitiesReady && playArmed) runCatching { playFocus.requestFocus() }
-        else if (!canRetry) runCatching { detailFocus.requestFocus() }
+        val ready = qualitiesReady && playArmed
+        if (ready) {
+            // The button flips enabled in the same frame the effect runs; one retry after layout
+            // covers a no-op requestFocus (measured 2026-12-14: deeplink path left no focus).
+            runCatching { playFocus.requestFocus() }
+            kotlinx.coroutines.delay(120)
+            runCatching { playFocus.requestFocus() }
+        } else if (!canRetry) {
+            runCatching { detailFocus.requestFocus() }
+        }
     }
 
-    // Scoped WebView pre-warm: ONLY when the user's saved quality is 4K. The first WebView in a
-    // process costs ~20 s on this box (provider load), which is what made a cold 4K mint take
-    // 22-27 s instead of ~12 s. Warming here rather than at app launch keeps the renderer alive
-    // across the gap that matters (Detail -> PLAY); Android reaps an idle empty webview_service,
-    // so a launch-time warm-up could be gone by the time anyone presses PLAY.
-    // An Auto/1080p user never reaches this branch and never initialises a WebView at all.
-    LaunchedEffect(needsVidfast) {
+    // ONE mint, started as soon as the source shows a better rung may exist (mintTarget > 0:
+    // 1080 when the source tops out at 720, 2160 when 4K is wanted). The WebView pre-warm stays
+    // tied to this screen; the first WebView in a process costs ~20 s, which is why this is not
+    // done at app launch. PLAY does not wait for it: start() opens the current source and the
+    // player consumes this same mint and swaps when it lands.
+    LaunchedEffect(mintTarget, item.tmdbId, seasonIdx, episode) {
+        if (mintTarget == 0) return@LaunchedEffect
         val activity = ctx.findActivity()
-        val hasPrefs = ctx.getSharedPreferences("ivriir_player", android.content.Context.MODE_PRIVATE)
-            .getInt("quality_height", 0)
+        if (activity == null) {
+            android.util.Log.w("IvriirDiag", "prewarm-gate: no Activity, cannot mint")
+            return@LaunchedEffect
+        }
+        WebViewPrewarm.warm(activity)
+        val seasonNo = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
+        val episodeNo = if (isTv) episode else 1
+        VidfastMintCache.start(activity, item.tmdbId, item.type, seasonNo, episodeNo)
+        while (true) {
+            val (s, top) = VidfastMintCache.status(item.tmdbId, item.type, seasonNo, episodeNo)
+            mintState = s
+            mintTop = top
+            if (s == 2 || s == 3) break
+            kotlinx.coroutines.delay(400)
+        }
         android.util.Log.i(
             "IvriirDiag",
-            "prewarm-gate: quality=${hasPrefs} wants4k=${WebViewPrewarm.wants4k(ctx)}",
+            "detail mint tmdb=${item.tmdbId} season=$seasonNo ep=$episodeNo " +
+                "target=${mintTarget}p state=$mintState top=${mintTop}p",
         )
-        if (WebViewPrewarm.wants4k(ctx) && needsVidfast) {
-            when (val a = activity) {
-                null -> android.util.Log.w("IvriirDiag", "prewarm-gate: no Activity, cannot warm")
-                else -> {
-                    WebViewPrewarm.warm(a)
-                    // Start (or reuse) the mint here; PLAY awaits this same deferred, so the
-                    // user is never shown 1080p while a 4K stream is on its way.
-                    val seasonNo = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
-                    val episodeNo = if (isTv) episode else 1
-                    VidfastMintCache.start(a, item.tmdbId, item.type, seasonNo, episodeNo)
-                    // Poll until the outcome is known so the pill flips to ✓ 4K or 4K —.
-                    while (true) {
-                        val (s, top) = VidfastMintCache.status(item.tmdbId, item.type, seasonNo, episodeNo)
-                        mintState = s
-                        mintTop = top
-                        if (s == 2 || s == 3) break
-                        kotlinx.coroutines.delay(400)
-                    }
-                }
-            }
-        }
     }
 
     DisposableEffect(item.tmdbId) {
@@ -1849,33 +1864,33 @@ private fun DetailScreen(
                             EngineApi.rankCandidates(pb.candidates)
                         }
                     }
-                    val ladderTop4k = pb.variants.maxOfOrNull { it.rung } ?: 0
                     val wants4kNow = (PlayerPrefs.quality(ctx) ?: 0) >= 2160
-                    val pre4k = if (wants4kNow && ladderTop4k < 2160) {
-                        // ZERO-WAIT PLAY. If the Detail pre-mint already finished, open 4K as
-                        // attempt=0. `0` is an unprobed ladder, not "no 4K": a freshly resolved
-                        // title still has a ready pre-mint (measured 2026-12-13, "From").
-                        // If it is still running, open the contract rung NOW and let the
-                        // in-flight mint hand itself to SwapCoordinator when it lands (see
-                        // mintVidfast, which consumes VidfastMintCache instead of minting again).
-                        val ready = VidfastMintCache.peek(item.tmdbId, item.type, seasonNumber, episodeNumber)
-                        android.util.Log.i(
-                            "IvriirDiag",
-                            "premint peek tmdb=${item.tmdbId} ready=${ready?.top ?: 0}p -> " +
-                                if (ready != null) "open 4K now" else "open contract, upgrade when mint lands",
-                        )
-                        ready?.let { VidfastMintCache.take(item.tmdbId, item.type, seasonNumber, episodeNumber) }
+                    // Consume a finished mint of EITHER tier (1080 or 2160). A 2160 ask that only
+                    // reached 1080 still opens the better source. A mint still running stays in the
+                    // cache: the player awaits it and swaps with a prefetched handoff (no blackout
+                    // beyond the existing swap), so PLAY never waits for the WebView here.
+                    val preMint = if (mintTarget > 0) {
+                        VidfastMintCache.peek(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                            ?.takeIf { qualityRung(it.top) >= 1080 }
+                            ?.also {
+                                VidfastMintCache.take(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                                android.util.Log.i(
+                                    "IvriirDiag",
+                                    "premint hit tmdb=${item.tmdbId} top=${it.top}p -> opening vidfast first",
+                                )
+                            }
                     } else {
                         null
                     }
-                    if (pre4k != null) {
+                    if (preMint == null && mintTarget > 0) {
                         android.util.Log.i(
                             "IvriirDiag",
-                            "premint hit tmdb=${item.tmdbId} top=${pre4k.top}p -> opening vidfast first",
+                            "premint peek tmdb=${item.tmdbId} target=${mintTarget}p not ready " +
+                                "-> open contract, swap when it lands",
                         )
                     }
                     val candidates = buildList {
-                        pre4k?.let {
+                        preMint?.let {
                             add(
                                 EngineApi.Candidate(
                                     "vidfast-direct", it.url, it.referer,
@@ -1911,16 +1926,24 @@ private fun DetailScreen(
                             hlsMimeType = mime,
                             candidates = candidates,
                             subtitles = pb.subtitles,
-                            provider = if (pre4k != null) "vidfast (pre-minted)" else provider,
+                            provider = if (preMint != null) "vidfast (pre-minted)" else provider,
                             startPositionMs = startAt,
                             qaQualityAfterMs = qaQualityAfterMs,
-                            contractRung = if (pre4k != null && pre4k.top >= 2160) 2160 else contract.first,
-                            proactive4k = wants4kNow || pre4k != null,
-                            // Detail already attempted the mint when needsVidfast is true. If it
-                            // succeeded, PLAY opens vidfast 4K directly; if it failed, play the
-                            // best available source and stay there. Either way the player must not
-                            // start a second mint or a 1080 -> 4K switch after PLAY.
-                            allowProactive4k = !needsVidfast,
+                            contractRung = if (preMint != null) maxOf(contract.first, preMint.top) else contract.first,
+                            proactive4k = wants4kNow,
+                            // What Detail wants the player to reach from the SAME mint. A finished
+                            // mint passes its real top; a running one passes the target, and the
+                            // player awaits the cache before switching.
+                            proactiveTarget = when {
+                                qualityRung(mintTop) >= 1080 -> qualityRung(mintTop)
+                                qualityRung(mintTarget) >= 1080 -> qualityRung(mintTarget)
+                                else -> 0
+                            },
+                            mintTopKnown = qualityRung(mintTop),
+                            // If Detail ran a mint, the player must not start a second one. Without
+                            // this, a vixsrc-only 720p title skipped Detail's old gate and the
+                            // player spun up a 4K mint that could only end at "tops out at 1080".
+                            allowProactive4k = mintTarget == 0 && mintTop == 0,
                             contractKbps = contract.second,
                             ladderVariants = pb.variants,
                             climbRung = climb,
@@ -2003,41 +2026,31 @@ private fun DetailScreen(
                     horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
                     verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
                 ) {
-                    ReadinessPill(
-                        text = when {
-                            resolveState == 1 ->
-                                "RESOLVING SOURCE" + if (resolveElapsed > 0) "  \u00b7  ${resolveElapsed}s" else ""
-                            resolveState == 2 -> "NO CACHED SOURCE"
-                            contractRung > 0 && contractKbps > 0 ->
-                                "✓ ${heightLabel(contractRung).uppercase()} · $contractKbps KBPS"
-                            contractRung > 0 -> "✓ ${heightLabel(contractRung).uppercase()}"
-                            // A cached stream with no stored ladder is still playable; the player
-                            // opens on Auto and ABR climbs once the master is parsed.
-                            hasPlayableStream -> "✓ PLAYABLE"
-                            else -> "CHECKING SOURCE"
-                        },
-                        color = if (contractRung >= 1080 || hasPlayableStream) SG.signal else SG.amber,
-                        busy = resolveState == 1 || (!hasPlayableStream && resolveState == 0),
-                    )
-                    // The 4K pill only appears when 4K is actually reachable: either the ladder has
-                    // it, or the vidfast mint is running/proven. A failed or sub-2160p mint becomes
-                    // a muted "4K —", never a fake check and never a spinner that never stops.
-                    when {
-                        contractRung >= 2160 -> ReadinessPill(
-                            text = "✓ 4K", color = SG.signal,
+                    if (!hasPlayableStream) {
+                        ReadinessPill(
+                            text = when {
+                                resolveState == 2 -> "NO CACHED SOURCE"
+                                resolveState == 1 ->
+                                    "RESOLVING SOURCE" + if (resolveElapsed > 0) "  \u00b7  ${resolveElapsed}s" else ""
+                                else -> "CHECKING SOURCE"
+                            },
+                            color = SG.amber,
+                            busy = resolveState != 2,
                         )
-                        needsVidfast && mintState == 1 -> ReadinessPill(
-                            text = "⟳ 4K", color = SG.amber,
-                        )
-                        needsVidfast && mintState == 2 && mintTop >= 2160 -> ReadinessPill(
-                            text = "✓ 4K", color = SG.signal,
-                        )
-                        needsVidfast -> ReadinessPill(
-                            text = "4K —", color = SG.muted,
-                        )
-                        else -> ReadinessPill(
-                            text = "4K —", color = SG.muted,
-                        )
+                    } else {
+                        // One pill per quality, each driven by evidence, not a guess: the engine's
+                        // contract rung, the parsed vixsrc master, and the vidfast mint's real top.
+                        // A 720-only source with a 1080 mint reads `720P ✓ · 1080P ⟳ · 4K —`, then
+                        // `1080P ✓` the moment the mint lands (measured 2026-12-14).
+                        val bestKnown = qualityRung(maxOf(contractRung, sourceTop, mintTop))
+                        if (bestKnown == 0) {
+                            // Playable, but neither ladder nor master told us a height yet.
+                            ReadinessPill(text = "✓ PLAYABLE", color = SG.signal)
+                        } else {
+                            QualityPill("720P", bestKnown >= 720, mintTarget >= 720 && mintState < 2)
+                            QualityPill("1080P", bestKnown >= 1080, mintTarget >= 1080 && mintState < 2)
+                            QualityPill("4K", bestKnown >= 2160, mintTarget >= 2160 && mintState < 2)
+                        }
                     }
                 }
                 if (historyEntry != null && historyEntry.positionMs > 0) {
@@ -2971,7 +2984,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         // resolveAttempt that produced it has already destroyed its WebView before the standby
         // player needs that memory (AFTMM: 1.79 GB, 32-bit, instances=5).
         val pre = VidfastMintCache.await(tmdb, t, se, ep, 30_000L)
-        if (pre != null && pre.top >= 2160) {
+        if (pre != null && qualityRung(pre.top) >= 1080) {
             android.util.Log.i("IvriirDiag", "premint consumed by swap top=${pre.top}p")
             VidfastDirect.Attempt(
                 stream = VidfastDirect.Stream(pre.url, pre.referer, pre.headers, 0L),
@@ -3116,18 +3129,38 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         }
     }
 
-    fun startVidfastSwitch(height: Int, trigger: String = "rescue") {
-        // The proactive 4K upgrade must never override a pin the user made after pressing PLAY.
-        if (trigger == "proactive4k" && (PlayerPrefs.quality(context) ?: 0) < 2160) {
-            android.util.Log.i("IvriirDiag", "proactive4k skipped: user pinned below 2160")
-            return
+    fun startVidfastSwitch(requestedHeight: Int, trigger: String = "rescue") {
+        // Clamp to what the mint proved: asking 2160 on a 1080-top title guarantees a blackout
+        // and a "tops out" abort. The PlayRequest may predate the mint (PLAY pressed while it was
+        // still spinning), so fall back to the process-wide cache entry when the request has no
+        // value. This is also what stops the quality-drop watchdog from asking for 4K again after
+        // Detail already learned the source tops out at 1080 (measured 2026-12-14).
+        var height = requestedHeight
+        val cacheTop = VidfastMintCache.peek(request.tmdbId, request.type, request.season, request.episode)
+            ?.top ?: 0
+        val knownTop = when {
+            request.mintTopKnown > 0 -> request.mintTopKnown
+            cacheTop > 0 -> qualityRung(cacheTop)
+            else -> 0
         }
-        // Defense in depth: if the source already tops at 2160 the swap would only cost a blackout
-        // (~2.6 s measured) and change nothing. A mint that ran anyway is dropped here.
-        if (trigger == "proactive4k" && streamCeiling >= 2160) {
+        if (knownTop in 480 until requestedHeight) {
             android.util.Log.i(
                 "IvriirDiag",
-                "proactive4k skipped: source already 2160p (ceiling=${streamCeiling}p)",
+                "switch clamp requested=${requestedHeight}p -> ${knownTop}p",
+            )
+            height = knownTop
+        }
+        // The proactive upgrade must never override a pin the user made after pressing PLAY.
+        if (height >= 2160 && (PlayerPrefs.quality(context) ?: 0) < 2160) {
+            android.util.Log.i("IvriirDiag", "proactive skipped: user pinned below 2160")
+            return
+        }
+        // Defense in depth: swapping to a rung the current source already holds only costs the
+        // blackout (~2.6 s measured) and changes nothing.
+        if (streamCeiling >= height || qualityRung(streamCeiling) >= height) {
+            android.util.Log.i(
+                "IvriirDiag",
+                "switch skipped: source already ${streamCeiling}p (target=${height}p)",
             )
             return
         }
@@ -3162,7 +3195,6 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     status = "source found (${got.elapsedMs / 1000}s) - buffering..."
                     val pfStart = android.os.SystemClock.elapsedRealtime()
                     var prefetchFrom = 0
-                    val variantUrl = EngineApi.renditionUrl(s.url, s.referer, height) ?: s.url
                     // What the mint actually delivered. A 'vidfast 4K' switch that opens at
                     // 720p is either a 720-top mirror or a pin that did not hold; this tells
                     // them apart without guessing.
@@ -3176,9 +3208,21 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                         "IvriirDiag",
                         "swap-mint asked=${height}p top=${probe.maxHeight}p kind=${probe.kind} http=${probe.http}",
                     )
+                    // Settle at the best rung the mint actually has instead of aborting: a 4K ask
+                    // on a 1080-top title should still upgrade 720 -> 1080. A 1080 ask on a 720
+                    // mirror has nothing to gain and falls through to the abort below.
+                    if (probe.kind == "master" && qualityRung(probe.maxHeight) in 1080 until height) {
+                        android.util.Log.i(
+                            "IvriirDiag",
+                            "swap-mint retarget asked=${height}p -> ${probe.maxHeight}p",
+                        )
+                        height = probe.maxHeight
+                        vidfastPin = height
+                        switchUi.value = SwitchUi(heightLabel(height), SwitchPhase.PREPARING)
+                    }
                     // Fail BEFORE spinning up a standby decoder when the mint demonstrably cannot
-                    // reach the requested rung. On a 1.75 GB box the decoder instances are precious.
-                    if (probe.kind == "master" && probe.maxHeight in 1 until height) {
+                    // reach a useful rung. On a 1.75 GB box the decoder instances are precious.
+                    if (probe.kind == "master" && qualityRung(probe.maxHeight) in 1 until height) {
                         switchUi.value = SwitchUi(
                             heightLabel(height),
                             SwitchPhase.FAILED,
@@ -3193,6 +3237,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                         swapTiming = null
                         return@launch
                     }
+                    val variantUrl = EngineApi.renditionUrl(s.url, s.referer, height) ?: s.url
                     val pf = withContext(Dispatchers.IO) {
                         // fetchPlaylist resolves a master if it is handed one, so this is safe even
                         // when renditionUrl returns null.
@@ -3244,9 +3289,12 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
 
                     // Try the zero-blackout standby first. It runs two decoders briefly, so it is
                     // gated on the probe; at 4K this box is marginal and may refuse.
-                    val want = PlayerPrefs.quality(context) ?: height
-                    val w = if (want >= 2160) 3840 else 1920
-                    val h = if (want >= 2160) 2160 else 1080
+                    // Size the gate from the SWITCH TARGET, not the saved preference: with a 4K
+                    // preference and a 1080 mint, asking for two 3840x2160 decoders wrongly
+                    // disabled standby and forced the 6 s full-restart fallback (measured
+                    // 2026-12-14: 1080 mint on "Only Murders", blackout 6168 ms).
+                    val h = if (height >= 2160) 2160 else 1080
+                    val w = if (h >= 2160) 3840 else 1920
                     val instances = DeviceCapabilities.maxVideoInstances("video/avc", w, h)
                     // Two decoder instances at the TARGET size is the only requirement. The emulator
                     // has no 4K support but does run two 1080p instances, so requiring 4K-support
@@ -3497,20 +3545,24 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 onSurface = { primarySurface = it },
                 onStreamMax = { max ->
             if (max > 0) streamCeiling = max
-                    // 4K is worth the vidfast mint when the user asked for it and the cached
-                    // source cannot deliver it. Two ways to act on that:
-                    //  - onError (below) when the cached source actually fails;
-                    //  - PROACTIVELY here, because a 1080p stream plays "fine" and never errors,
-                    //    which used to mean a 2160p preference silently played 1080p forever.
-                    if (request.allowProactive4k && deviceSupports4k && max in 1..1439 &&
+                    // One plan, decided on Detail: switch to the mint target (1080 or 2160) when
+                    // this source tops out below it. `allowProactive4k` remains only for the
+                    // Continue Watching route, which never visits Detail.
+                    val detailTarget = request.proactiveTarget
+                    val fallback4k = if (request.allowProactive4k && deviceSupports4k &&
                         (PlayerPrefs.quality(context) ?: 0) >= 2160
-                    ) {
-                        wants4k = true
+                    ) 2160 else 0
+                    val target = when {
+                        detailTarget >= 1080 && qualityRung(max) in 1 until detailTarget -> detailTarget
+                        fallback4k == 2160 && qualityRung(max) in 1..1439 -> 2160
+                        else -> 0
+                    }
+                    if (target >= 1080) {
+                        if (target >= 2160) wants4k = true
                         if (vidfastTry == 0) {
                             vidfastTry = 1
-                            // Shared path: it owns the status, timing, prefetch and swap. This used
-                            // to be an inline copy that skipped all of them.
-                            startVidfastSwitch(2160, "proactive4k")
+                            // Shared path: it owns the status, timing, prefetch and swap.
+                            startVidfastSwitch(target, "proactive")
                         }
                     }
                 },
@@ -3893,12 +3945,30 @@ private fun ReadinessPill(
     }
 }
 
+/** One quality in the Detail readiness row: available, minting, or absent. */
+@Composable
+private fun QualityPill(label: String, available: Boolean, minting: Boolean) {
+    val spinning = minting && !available
+    ReadinessPill(
+        text = when {
+            available -> "\u2713 $label"
+            spinning -> label
+            else -> "$label \u2014"
+        },
+        color = when {
+            available -> SG.signal
+            spinning -> SG.amber
+            else -> SG.muted
+        },
+        busy = spinning,
+    )
+}
+
 /**
  * First-principles spinner: a 280° arc turning once a second. The motion library's loader entries
  * are React packages (21st.dev loader-spinner), so none of them compile here; this is the only
  * animation on Detail and it stops as soon as the source state settles.
- */
-@Composable
+ */@Composable
 private fun SgSpinner(size: Int = 14, color: androidx.compose.ui.graphics.Color = SG.signal) {
     val transition = rememberInfiniteTransition(label = "spinner")
     val angle by transition.animateFloat(
@@ -4297,6 +4367,21 @@ private fun heightLabel(h: Int): String = when (h) {
     480 -> "480p"
     360 -> "360p"
     else -> "${h}p"
+}
+
+/**
+ * Standard rung for a measured height. Masters are not always exactly 1080: vidfast serves
+ * 1920x1040 for "Only Murders", which is 1080-class and must not read as 720p or as a failed
+ * 1080 mint. Everything that compares a height to a target goes through this.
+ */
+private fun qualityRung(h: Int): Int = when {
+    h >= 2160 -> 2160
+    h >= 1440 -> 1440
+    h >= 1000 -> 1080
+    h >= 720 -> 720
+    h >= 480 -> 480
+    h >= 360 -> 360
+    else -> h
 }
 
 /** Walk a ContextWrapper chain to the hosting Activity (Compose gives a themed wrapper). */
