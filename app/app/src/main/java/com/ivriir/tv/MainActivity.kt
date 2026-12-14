@@ -752,7 +752,6 @@ private fun App(
         if (screen !is Screen.Player) {
             SgRail(
                 collapsed = railCollapsed,
-                page = railPage,
                 activeId = when (screen) {
                     Screen.Search -> "search"
                     Screen.Home -> railActive
@@ -3918,17 +3917,16 @@ private val RAIL_ITEMS = listOf(
     RailItem("home", "Home", "\u2302"),
     RailItem("search", "Search", "\u2315"),
     RailItem("continue", "Continue", "\u25b6", "continue"),
-    RailItem("trending", "Trending", "\u25b8", "Trending this week"),
+    RailItem("trending", "Trending", "\u2197", "Trending this week"),
     RailItem("popular", "Popular", "\u25a4", "Popular movies"),
-    RailItem("toprated", "Top rated", "\u25c9", "Top rated"),
+    RailItem("toprated", "Top rated", "\u2605", "Top rated"),
     RailItem("series", "Series", "\u25a6", "Popular series"),
 )
 
-/** Page B — Labelled Rail: 188dp expanded, 62dp collapsed, right side, 0 radius. */
+/** Page B — Labelled Rail: 150dp expanded, 50dp collapsed, right side, 0 radius. */
 @Composable
 private fun SgRail(
     collapsed: Boolean,
-    page: String,
     activeId: String?,
     onToggle: () -> Unit,
     onNavigate: (RailItem) -> Unit,
@@ -3948,17 +3946,10 @@ private fun SgRail(
                 Modifier.fillMaxWidth().height(42.dp)
                     .padding(horizontal = if (collapsed) 5.dp else 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = if (collapsed) Arrangement.Center else Arrangement.Start,
+                horizontalArrangement = if (collapsed) Arrangement.Center else Arrangement.End,
             ) {
-                if (collapsed) {
-                    SgLabel("I", color = SG.ink, size = 12, weight = FontWeight.Bold)
-                    Spacer(Modifier.width(3.dp))
-                } else {
-                    SgLabel("IVRIIR", color = SG.ink, size = ST.section, weight = FontWeight.Bold)
-                    Spacer(Modifier.width(7.dp))
-                    SgLabel(page, size = ST.micro)
-                    Spacer(Modifier.weight(1f))
-                }
+                // The brand/page label is gone: it repeated the top navbar and made the collapsed
+                // rail read as a stray "I". Only the collapse control remains.
                 SgRailToggle(collapsed = collapsed, onClick = onToggle)
             }
             Box(Modifier.fillMaxWidth().height(1.dp).background(SG.line))
@@ -3998,7 +3989,8 @@ private fun SgRailToggle(collapsed: Boolean, onClick: () -> Unit) {
         SgLabel(
             if (collapsed) "\u00ab" else "\u00bb",
             color = if (focused) SG.signalInk else SG.muted,
-            size = ST.section,
+            // 12 sp read as a speck next to the 22 sp rail glyphs.
+            size = 16,
         )
     }
 }
@@ -4033,7 +4025,9 @@ private fun SgRailItem(
             SgLabel(
                 item.glyph,
                 color = if (active || focused) SG.signal else SG.muted,
-                size = 13,
+                // 13 sp was invisible at the 50 dp collapsed width; 22 sp reads as an icon and
+                // the expanded rail gets a slightly larger 16 sp glyph next to its label.
+                size = if (collapsed) 22 else 16,
             )
             if (!collapsed) {
                 Spacer(Modifier.width(8.dp))
