@@ -58,6 +58,7 @@ import androidx.media3.common.Tracks
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.semantics.semantics
@@ -1392,8 +1393,11 @@ private fun DetailScreen(
     // the ladder backfill parses its master. Readiness is "a source exists", never "a rung is
     // known", or such a title could never be played at all.
     var hasPlayableStream by remember(item.tmdbId) { mutableStateOf(false) }
-    // 0 = measuring/ready, 1 = asked the runner and polling, 2 = checked, nothing cached.
+    // 0 = measuring/ready, 1 = initial lookup + queueing, 2 = nothing cached (poll continues).
     var resolveState by remember(item.tmdbId) { mutableStateOf(0) }
+    // True while the background poll after a CHECK AGAIN / first visit is still running, so the
+    // badge can say "NO CACHED SOURCE" AND "RESOLVING" at once instead of pretending to load.
+    var resolvePolling by remember(item.tmdbId) { mutableStateOf(false) }
     var resolveRetry by remember(item.tmdbId) { mutableStateOf(0) }
     // True only when 4K is wanted AND this title's primary ladder cannot supply it, i.e. the
     // case that needs a vidfast WebView mint. Now that cinesrc carries 2160 on AFTMM (measured
@@ -1495,9 +1499,31 @@ private fun DetailScreen(
                 EngineApi.playback(item.tmdbId, item.type, seasonNumber, episodeNumber)
             }
             var rawContract = contractFor(current)
-            // No master and no candidate = the engine has never cached this title. Ask now, on
-            // Detail, instead of waiting for PLAY: the runner resolves cinesrc in ~5-60 s.
+            // No master and no candidate = the engine has never cached this title.
             if (rawContract.first <= 0 && current.hlsUrl == null && current.candidates.isEmpty()) {
+                // Before asking the runner, ask vixsrc from THIS device: its tokens are IP-bound,
+                // so the engine can never cache a URL this box may use. Measured 2026-12-14:
+                // 171-298 ms for the API hop and ~170 ms for a title it does not carry, so the
+                // whole attempt is 0.2-2 s instead of a GitHub round trip. Without this, Detail
+                // showed NO CACHED SOURCE for a title that could play instantly (Interstellar,
+                // tmdb 157336: vixsrc 200 in 171 ms while the engine had nothing), and the PLAY
+                // button never called start() on that path.
+                val vixT0 = android.os.SystemClock.elapsedRealtime()
+                val deviceStream = withContext(Dispatchers.IO) {
+                    VixsrcDirect.resolve(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                }
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "detail vixsrc tmdb=${item.tmdbId} season=$seasonNumber ep=$episodeNumber " +
+                        "hit=${deviceStream != null} ms=${android.os.SystemClock.elapsedRealtime() - vixT0}",
+                )
+                if (deviceStream != null) {
+                    // A native stream the engine cannot know about. PLAY is live now; start() mints
+                    // the same URL again (~0.3 s) so the token is fresh at playback time.
+                    hasPlayableStream = true
+                    resolveState = 0
+                    return@LaunchedEffect
+                }
                 resolveState = 1
                 withContext(Dispatchers.IO) {
                     EngineApi.requestTitle(item.tmdbId, item.type, item.title, seasonNumber, episodeNumber)
@@ -1507,17 +1533,23 @@ private fun DetailScreen(
                     "resolve queued tmdb=${item.tmdbId} season=$seasonNumber ep=$episodeNumber",
                 )
                 var waitedS = 0
-                // 36 polls x 5 s = three minutes: enough for the dispatched runner to drain the
-                // queue and ingest (measured cinesrc resolution ~5 s; GitHub startup dominates).
+                // The truth is available the moment the request is queued: nothing is cached.
+                // Say so immediately instead of holding the page on CHECKING SOURCES for three
+                // minutes (measured 2026-12-14: "Watch What Happens Live" sat there for the full
+                // 180 s and then had nothing). The poll keeps running and the badge flips to
+                // PLAYABLE if the runner lands while the user is still here.
+                resolveState = 2
+                resolvePolling = true
                 while (waitedS < 180) {
-                    kotlinx.coroutines.delay(5000)
-                    waitedS += 5
+                    kotlinx.coroutines.delay(3000)
+                    waitedS += 3
                     current = withContext(Dispatchers.IO) {
                         EngineApi.playback(item.tmdbId, item.type, seasonNumber, episodeNumber)
                     }
                     rawContract = contractFor(current)
                     if (rawContract.first > 0 || current.hlsUrl != null || current.candidates.isNotEmpty()) break
                 }
+                resolvePolling = false
                 android.util.Log.i(
                     "IvriirDiag",
                     "resolve done tmdb=${item.tmdbId} waited=${waitedS}s " +
@@ -1634,8 +1666,12 @@ private fun DetailScreen(
         // the rail (measured 2026-12-11 on the uncached path: CHECK AGAIN -> PLAYABLE -> Home).
         // A series used to force the request as soon as tvInfo arrived, which re-created the same
         // bug even while the button read CHECKING SOURCES (measured 2026-12-13, "From").
-        val ready = (qualitiesReady && playArmed) || canRetry
-        runCatching { if (ready) playFocus.requestFocus() else detailFocus.requestFocus() }
+        // Do NOT pull focus onto CHECK AGAIN: the button sits below the fold, and focusing it
+        // scrolled the poster out of view the moment the uncached state appeared (measured
+        // 2026-12-14). ENTER on the page itself retries (onKeyEvent below), and the D-pad can
+        // still reach the button.
+        if (qualitiesReady && playArmed) runCatching { playFocus.requestFocus() }
+        else if (!canRetry) runCatching { detailFocus.requestFocus() }
     }
 
     // Scoped WebView pre-warm: ONLY when the user's saved quality is 4K. The first WebView in a
@@ -1713,19 +1749,23 @@ private fun DetailScreen(
                     EngineApi.playback(item.tmdbId, item.type, seasonNumber, episodeNumber)
                 }
                 var best = pb.options.firstOrNull { it.playable } ?: pb.options.firstOrNull()
-                if (best == null) {
+                // Resolve the device-only source BEFORE the "no option" bail: a title the engine
+                // has never cached still has an option row, but the old order returned
+                // "no playable source" for any response with an empty options list, which is
+                // exactly what an uncached title returns when the registry has no row for it.
+                var native = pb.hlsUrl ?: best?.hlsUrl
+                // The cloud runner cannot mint a vixsrc token that works here (its tokens are
+                // IP-bound), so ask vixsrc from this device first: ~0.3 s instead of a WebView.
+                var direct: VixsrcDirect.Stream? = null
+                if (native == null) {
+                    direct = withContext(Dispatchers.IO) {
+                        VixsrcDirect.resolve(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                    }
+                    native = direct?.url
+                }
+                if (native == null && best == null) {
                     error = "no playable source"
                 } else {
-                    var native = pb.hlsUrl ?: best.hlsUrl
-                    // The cloud runner cannot mint a vixsrc token that works here (its tokens are
-                    // IP-bound), so ask vixsrc from this device first: ~2 s instead of a WebView.
-                    var direct: VixsrcDirect.Stream? = null
-                    if (native == null) {
-                        direct = withContext(Dispatchers.IO) {
-                            VixsrcDirect.resolve(item.tmdbId, item.type, seasonNumber, episodeNumber)
-                        }
-                        native = direct?.url
-                    }
                     if (native == null) {
                         // First time this title/episode is played: ask the engine to resolve it and
                         // wait briefly, so it plays natively instead of falling back. The runner
@@ -1836,7 +1876,7 @@ private fun DetailScreen(
                     // For a series the fallback must be the embed (it carries the episode in its
                     // query string); the provider's bare watch page would show S1E1 instead.
                     val fallbackWatch = if (isTv) null else pb.watchUrl
-                    val provider = if (direct != null) "vixsrc (device)" else best.provider
+                    val provider = if (direct != null) "vixsrc (device)" else (best?.provider ?: "source")
                     onPlay(
                         PlayRequest(
                             tmdbId = item.tmdbId,
@@ -1847,7 +1887,7 @@ private fun DetailScreen(
                             episode = episodeNumber,
                             poster = item.poster,
                             backdrop = item.backdrop,
-                            embedUrl = best.embedUrl,
+                            embedUrl = best?.embedUrl ?: "",
                             watchUrl = fallbackWatch,
                             hlsUrl = native,
                             hlsReferer = referer,
@@ -1902,6 +1942,16 @@ private fun DetailScreen(
                 val ready = (qualitiesReady && playArmed) || canRetry
                 !ready && event.type == KeyEventType.KeyDown &&
                     (event.key == Key.DirectionCenter || event.key == Key.Enter)
+            }
+            // Bubbled, not previewed: a focused stepper or button consumes its own ENTER first.
+            // With the page focus, ENTER retries the uncached title without the focus jump.
+            .onKeyEvent { event ->
+                if (canRetry && event.type == KeyEventType.KeyDown &&
+                    (event.key == Key.DirectionCenter || event.key == Key.Enter)
+                ) {
+                    resolveRetry += 1
+                    true
+                } else false
             },
     ) {
         Row(
@@ -1950,6 +2000,11 @@ private fun DetailScreen(
                         },
                         color = if (contractRung >= 1080 || hasPlayableStream) SG.signal else SG.amber,
                     )
+                    // "No cached source" is the truth, but the runner may still land one. Say both:
+                    // the poll continues and the badge flips to PLAYABLE without a re-press.
+                    if (resolveState == 2 && resolvePolling) {
+                        ReadinessPill(text = "⟳ RESOLVING", color = SG.amber)
+                    }
                     // The 4K pill only appears when 4K is actually reachable: either the ladder has
                     // it, or the vidfast mint is running/proven. A failed or sub-2160p mint becomes
                     // a muted "4K —", never a fake check and never a spinner that never stops.
