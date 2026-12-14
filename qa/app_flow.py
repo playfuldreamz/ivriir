@@ -413,8 +413,16 @@ def pick_title(prefer_4k: bool = False, only: str | None = None) -> tuple[str, s
                 pool = pool4
     elif prefer_4k:
         pool4 = [x for x in pool if x[4] >= 2160]
-        if pool4:
-            pool = pool4
+        if not pool4:
+            # Never silently fall back to a 1080-only title: the run would then ask a 1080
+            # source for 2160 and fail (measured 2026-12-14, Proxies). The engine cache can
+            # legitimately have no 2160 row (with2160Titles=0); pin a device-4K title with
+            # --title instead.
+            raise AssertionError(
+                "--prefer-4k: no engine-cached 2160 title in the pool right now; "
+                "pin a device-4K title with --title (e.g. --title \"Bad Day\" --prefer-4k)"
+            )
+        pool = pool4
     candidates = [x for x in pool if x[0] != last] or pool
     choice = random.choice(candidates)
     json.dump({"title": choice[0]}, open(STATE, "w"))
@@ -1086,11 +1094,24 @@ def main(argv: list[str]) -> int:
             if not sw.get("landed"):
                 log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
                 refused = any(k in log for k in ("switch-failed", "outcome=aborted", "vidfast_max_"))
+                # A source that already proved it tops below 2160 no longer offers a doomed 4K row
+                # (product decision 2026-12-14: no FAILED 2160 banner on a 1080 source). The rail
+                # correctly having no 2160 row IS the clean no-4K outcome, provided no 4K row was
+                # offered at all and the picture stayed healthy (checked below).
+                no_4k_row = (
+                    not refused
+                    and sw.get("error") == "row not found"
+                    and not any(str(l).startswith("2160p") for l in (sw.get("labels") or []))
+                )
+                if no_4k_row:
+                    refused = True
                 report["switch_outcome"] = (
-                    "no-4k-available: refused cleanly, stayed on source" if refused
+                    "no-4k-available: rail offers no 4K row (source tops below 2160)" if no_4k_row
+                    else "no-4k-available: refused cleanly, stayed on source" if refused
                     else "switch did not land and no refusal was logged"
                 )
                 report["switch_refused"] = refused
+                report["rail_has_4k"] = not no_4k_row
             else:
                 report["switch_outcome"] = "switched"
             report["switch"] = sw
