@@ -183,7 +183,14 @@ class MainActivity : ComponentActivity() {
         // open the rail on this build, and the 1080 -> 2160 blackout needs measuring.
         val qaQualityAfterMs = intent?.getIntExtra("qualityAfterMs", 0) ?: 0
         // --ei debugOsd 1: keep the player OSD up and show live diagnostics (QA harness).
-        if ((intent?.getIntExtra("debugOsd", 0) ?: 0) > 0) PlayerPrefs.setDebugOsd(this, true)
+        // A normal launch (no extra) must CLEAR it: a QA run must never leave the controls pinned
+        // for the next person who just wants to watch (measured: the OSD stayed up after every
+        // harness run because the pref persisted).
+        if ((intent?.getIntExtra("debugOsd", 0) ?: 0) > 0) {
+            PlayerPrefs.setDebugOsd(this, true)
+        } else {
+            PlayerPrefs.setDebugOsd(this, false)
+        }
         // --ei forceFallback 1: force the PixelCopy single-player swap so that path is exercised on
         // demand instead of only when a device happens to reject a second decoder.
         qaForceFallback = (intent?.getIntExtra("forceFallback", 0) ?: 0) > 0
@@ -6127,6 +6134,20 @@ private fun NativePlayer(
                     SgLabel("SKIP INTRO", color = SG.signal, size = ST.meta)
                     if (!showControls) SgLabel("OK", color = SG.muted, size = ST.micro)
                 }
+            }
+        }
+        // QA mode is explicit on screen: a run that pins the OSD must be distinguishable from
+        // normal viewing. Normal launches clear the flag (onCreate), so this badge only appears
+        // when the harness (or a deliberate debug launch) asked for it.
+        if (debugOsd) {
+            Box(
+                Modifier.align(Alignment.TopStart)
+                    .padding(28.dp)
+                    .background(Color(0xE60A0E0C))
+                    .border(1.dp, SG.amber)
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+            ) {
+                SgLabel("QA \u00b7 OSD PINNED", color = SG.amber, size = ST.micro)
             }
         }
     }
