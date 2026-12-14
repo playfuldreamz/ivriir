@@ -528,10 +528,13 @@ def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int, year
     if not on_results(r.texts()):
         raise AssertionError(f"not on Search after IME recovery; screen={r.texts()[:6]}")
 
-    # The leanback field can keep focus after the IME closes. One DOWN hands focus to the grid
-    # (measured 2026-12-11: the app's root handler moved it, but only after ~1 s). Without this,
-    # card_index_at can read the field as a card and the grid walk starts in the wrong place.
-    r.key(20, wait=1.0)
+    # BACK already hands focus to the first result on the TV. An unconditional DOWN skipped to
+    # row 2 and opened the wrong same-name card (measured AFTMM 2026-12-13: "From" and the 2026
+    # Odyssey). Only press DOWN when the field still holds focus.
+    _xml = r.dump()
+    _rows = result_rows(_xml)
+    if card_index_at(_xml, _rows) is None:
+        r.key(20, wait=1.0)
 
     # Row identity = (title, year) from the rendered grid; movement is grid-aware (row/column).
     # Two different films can share a title AND a year (measured: two 'The Odyssey' 2026 entries), so
@@ -594,7 +597,10 @@ def wait_for_play(r: Runner, timeout_s: float = 45) -> None:
         if any(t.strip().startswith("\u25b6") for t in r.texts()):
             break
         time.sleep(0.5)
-    time.sleep(0.8)
+    # The label can appear before the focus request lands on the TV (the button is enabled a frame
+    # later). Pressing at 0.8 s left focus on the Detail root and ENTER did nothing (measured
+    # AFTMM 2026-12-13). Give the focus effect time; the manual path dwelled longer.
+    time.sleep(1.8)
 
 
 def start_playback(r: Runner, wait_s: int = 15) -> int:
@@ -635,6 +641,16 @@ def play_and_soak(r: Runner, soak_seconds: int, started: bool = False) -> dict:
     pid = r.pid()
     if not pid:
         raise AssertionError("player process disappeared right after PLAY")
+    # A 4K vidfast source is black for several seconds after the player object exists (it is
+    # still buffering); a shot then fails the steady-frame evidence check. Wait for state=3 with
+    # a real position, then let the first frame settle (measured AFTMM 2026-12-13).
+    for _ in range(20):
+        log = r.adb("shell", "logcat", "-d", "-s", "IvriirDiag")
+        m = re.findall(r"player attempt=.*?state=3.*?pos=(\d+)", log)
+        if m and int(m[-1]) > 0:
+            break
+        time.sleep(1)
+    time.sleep(4)
     r.shot("playing")
     started = time.time()
     seen: dict[str, int] = {}
@@ -1029,9 +1045,13 @@ def main(argv: list[str]) -> int:
         opened = search_and_open(r, query, title, tmdb, row, year)
         if args.detail_wait:
             # Lingering on Detail is what a real reader does; capture the readiness pill AFTER the
-            # mint has had time to flip from the spinning state to the proven one.
+            # mint has had time to flip from the spinning state to the proven one. Skip the shot
+            # when nothing changed: two byte-identical steps fail the evidence check (measured
+            # AFTMM 2026-12-13, a Detail already showing ✓ 4K).
+            before = r.texts()
             time.sleep(args.detail_wait)
-            r.shot("03b_detail_ready")
+            if r.texts() != before:
+                r.shot("03b_detail_ready")
         if args.no_switch:
             # Automatic-upgrade observation: real flow, press PLAY, then leave the remote alone.
             report["ttff_ms"] = start_playback(r, 100 if args.uncached else 15)
