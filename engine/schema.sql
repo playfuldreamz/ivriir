@@ -12,6 +12,11 @@ CREATE TABLE IF NOT EXISTS probe_history (
 );
 CREATE INDEX IF NOT EXISTS idx_probe_history_provider
   ON probe_history(provider_id, id DESC);
+-- recomputeStates() filters checked_at over the trailing 24 h for every provider.
+-- Without this the query scans the whole table on every call (measured 2026-12-14:
+-- 34,639 rows / ~38k rows read per call x 62 calls/day = 2.35M rows_read/day).
+CREATE INDEX IF NOT EXISTS idx_probe_history_checked
+  ON probe_history(checked_at, provider_id, ok);
 
 CREATE TABLE IF NOT EXISTS provider_state (
   provider_id TEXT PRIMARY KEY,
@@ -35,6 +40,8 @@ CREATE TABLE IF NOT EXISTS backend_history (
 );
 CREATE INDEX IF NOT EXISTS idx_backend_history_backend
   ON backend_history(backend_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_backend_history_checked
+  ON backend_history(checked_at, backend_id, ok);
 
 CREATE TABLE IF NOT EXISTS backend_state (
   backend_id TEXT PRIMARY KEY,
