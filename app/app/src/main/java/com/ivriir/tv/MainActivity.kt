@@ -6401,26 +6401,48 @@ private fun NativePlayer(
                     ) { openQualityMenu() }
                 }
 
-                // Footer: live status on the left, the remote legend on the right.
+                // Footer: live status on the left, the remote legend on the right. ONE line in every
+                // state: the status is weighted and single-line with ellipsis (it used to wrap when
+                // the switch phase text grew), and the switch state is a fixed-width spinner + a
+                // short word instead of animated dots that changed the text length every 350 ms
+                // (measured 2026-12-14: the footer flipped between one and two lines while switching).
+                val switchNow = switchUi.value
+                val switching = switchNow?.phase == SwitchPhase.SWITCHING ||
+                    switchNow?.phase == SwitchPhase.PREPARING
+                val buffering = !isPlaying && exoPlayer.playWhenReady
+                val busy = switching || applyTarget != null || buffering
+                val lead = when {
+                    switching -> {
+                        val tgt = switchNow?.target ?: ""
+                        val short = when {
+                            tgt.startsWith("2160p") -> "4K"
+                            tgt.isNotEmpty() -> tgt.substringBefore(" ").uppercase()
+                            else -> ""
+                        }
+                        "SWITCHING" + if (short.isNotEmpty()) " $short" else ""
+                    }
+                    applyTarget != null -> {
+                        val h = applyTarget ?: 0
+                        "SWITCHING " + when (h) {
+                            2160 -> "4K"
+                            else -> heightLabel(h).uppercase()
+                        }
+                    }
+                    buffering -> "LOADING"
+                    isPlaying -> "PLAYING"
+                    else -> "PAUSED"
+                }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(7.dp).background(SG.signal, CircleShape))
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                        if (busy) {
+                            SgSpinner(size = 9, color = SG.signal)
+                        } else {
+                            Box(Modifier.size(7.dp).background(SG.signal, CircleShape))
+                        }
                         Spacer(Modifier.width(7.dp))
                         SgLabel(
                             buildString {
-                                append(if (isPlaying) "PLAYING" else if (exoPlayer.playWhenReady) "LOADING" else "PAUSED")
-                                val phaseText: String? = switchUi.value?.let { s ->
-                                    val dots = ".".repeat((System.currentTimeMillis() / 350 % 3 + 1).toInt())
-                                    "  \u00b7  ${s.phase.name} ${s.target}$dots"
-                                }
-                                if (phaseText != null) {
-                                    append(phaseText)
-                                } else {
-                                    applyTarget?.let { want ->
-                                        val dots = ".".repeat((System.currentTimeMillis() / 350 % 3 + 1).toInt())
-                                        append("  \u00b7  SWITCHING TO ${heightLabel(want).uppercase()}$dots")
-                                    }
-                                }
+                                append(lead)
                                 append("  \u00b7  ")
                                 append(activeHeight?.let(::heightLabel) ?: currentQuality?.let(::heightLabel) ?: "AUTO")
                                 append("  \u00b7  ")
@@ -6431,13 +6453,16 @@ private fun NativePlayer(
                             },
                             color = Color(0xFFE7EFE9),
                             size = ST.micro,
+                            modifier = Modifier.weight(1f, fill = false),
+                            maxLines = 1,
                         )
                     }
-                    Spacer(Modifier.weight(1f))
+                    Spacer(Modifier.width(16.dp))
                     SgLabel(
-                        "UP = VIDEO   \u00b7   BACK = EXIT   \u00b7   1080P/4K CAN RE-BUFFER ON WIFI",
+                        "UP = VIDEO   \u00b7   BACK = EXIT",
                         color = Color(0xFF93A89B),
                         size = ST.micro,
+                        maxLines = 1,
                     )
                 }
             }
@@ -6470,7 +6495,11 @@ private fun NativePlayer(
                     .border(1.dp, SG.amber)
                     .padding(horizontal = 14.dp, vertical = 7.dp),
             ) {
-                SgLabel("QA \u00b7 OSD PINNED", color = SG.amber, size = ST.micro)
+                Column {
+                    SgLabel("QA \u00b7 OSD PINNED", color = SG.amber, size = ST.micro)
+                    // Static advice moved off the footer so the live status never competes with it.
+                    SgLabel("1080P/4K CAN RE-BUFFER ON WIFI", color = SG.muted, size = ST.micro)
+                }
             }
         }
     }
