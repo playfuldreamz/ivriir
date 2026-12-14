@@ -4614,9 +4614,6 @@ private fun NativePlayer(
     var menu by remember { mutableStateOf<PlayerMenu?>(null) }
     var controlsActive by remember { mutableStateOf(false) }
     var controlIndex by remember { mutableStateOf(0) }   // 0 = Subtitles, 1 = Quality
-    LaunchedEffect(introActive) {
-        if (!introActive && controlIndex > 5) controlIndex = 5
-    }
     // The credits-time UP NEXT card owns the screen: hide the OSD so its transport row cannot
     // bleed through the card text (measured emulator 2026-12-13).
     LaunchedEffect(playNext) {
@@ -5731,12 +5728,7 @@ private fun NativePlayer(
                                     2 -> seekBy(10_000)
                                     3 -> openSubtitleMenu()
                                     4 -> openAudioMenu()
-                                    5 -> openQualityMenu()
-                                    else -> intro?.let {
-                                        android.util.Log.i("IvriirDiag", "skip-intro to=${it.endMs + 300}ms")
-                                        exoPlayer.seekTo(it.endMs + 300)
-                                        bump()
-                                    }
+                                    else -> openQualityMenu()
                                 }
                                 else -> togglePlayPause()
                             }
@@ -5745,14 +5737,14 @@ private fun NativePlayer(
                         Key.DirectionLeft -> {
                             when {
                                 open != null -> true
-                                controlsActive -> { controlIndex = (controlIndex - 1).coerceIn(0, if (introActive) 6 else 5); true }
+                                controlsActive -> { controlIndex = (controlIndex - 1).coerceIn(0, 5); true }
                                 else -> { seekBy(-10_000); true }
                             }
                         }
                         Key.DirectionRight -> {
                             when {
                                 open != null -> true
-                                controlsActive -> { controlIndex = (controlIndex + 1).coerceIn(0, if (introActive) 6 else 5); true }
+                                controlsActive -> { controlIndex = (controlIndex + 1).coerceIn(0, 5); true }
                                 else -> { seekBy(10_000); true }
                             }
                         }
@@ -6077,18 +6069,6 @@ private fun NativePlayer(
                         "QUALITY  ${(activeHeight ?: currentQuality)?.let(::heightLabel) ?: "AUTO"}",
                         focused = controlsActive && controlIndex == 5,
                     ) { openQualityMenu() }
-                    if (introActive) {
-                        OnVideoPill(
-                            "SKIP INTRO",
-                            focused = controlsActive && controlIndex == 6,
-                        ) {
-                            intro?.let {
-                                android.util.Log.i("IvriirDiag", "skip-intro to=${it.endMs + 300}ms")
-                                exoPlayer.seekTo(it.endMs + 300)
-                                bump()
-                            }
-                        }
-                    }
                 }
 
                 // Footer: live status on the left, the remote legend on the right.
@@ -6129,6 +6109,23 @@ private fun NativePlayer(
                         color = Color(0xFF93A89B),
                         size = ST.micro,
                     )
+                }
+            }
+        }
+        // Screen-level Skip Intro: visible whenever the measured intro is live, independently
+        // of the OSD. It sits above the OSD when the controls are open and at the lower-right
+        // when they are hidden. OK on the video skips while the OSD is hidden.
+        if (introActive) {
+            Box(
+                Modifier.align(Alignment.BottomEnd)
+                    .padding(end = 28.dp, bottom = if (showControls) 176.dp else 28.dp)
+                    .background(Color(0xE60A0E0C))
+                    .border(1.dp, SG.signal)
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+            ) {
+                Column {
+                    SgLabel("SKIP INTRO", color = SG.signal, size = ST.meta)
+                    if (!showControls) SgLabel("OK", color = SG.muted, size = ST.micro)
                 }
             }
         }
