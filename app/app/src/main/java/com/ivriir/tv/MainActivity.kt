@@ -468,6 +468,7 @@ private fun App(
     var railCollapsed by rememberSaveable { mutableStateOf(false) }
     var railActive by remember { mutableStateOf("home") }
     var homeTarget by remember { mutableStateOf<String?>(null) }
+    var homeUpdateRequest by remember { mutableStateOf(0) }
     // A screen transition must swallow the key that caused it (or its tail): on AFTMM the ENTER
     // that opened a series Detail arrived again on the always-mounted rail and activated Home
     // 260 ms later (measured 2026-12-13, "From" tmdb=124364). Rail activations are ignored for a
@@ -613,7 +614,42 @@ private fun App(
         is Screen.Detail -> "DETAIL"
         is Screen.Player -> ""
     }
-    Row(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize()) {
+        // One top navbar for every page except the Player. It spans the full width (above the
+        // rail) so the actions sit at the right edge instead of leaving the rail's width as dead
+        // space after SEARCH. The title count is gone; Search keeps its result count.
+        if (screen !is Screen.Player) {
+            SgStatusStrip(
+                status = when (screen) {
+                    Screen.Search -> when {
+                        search.loading -> "SEARCHING"
+                        search.results.isNotEmpty() -> "${search.results.size} RESULTS"
+                        search.loaded -> "NO RESULTS"
+                        else -> ""
+                    }
+                    else -> ""
+                },
+                onUpdate = {
+                    homeUpdateRequest += 1
+                    if (screen !is Screen.Home) {
+                        railActive = "home"
+                        screen = Screen.Home
+                    }
+                },
+                onSearch = {
+                    if (screen is Screen.Search) {
+                        railActive = "home"
+                        screen = Screen.Home
+                    } else {
+                        railActive = "search"
+                        screen = Screen.Search
+                    }
+                },
+                searchLabel = if (screen is Screen.Search) "HOME" else "SEARCH",
+                railFocus = railEntryFocus,
+            )
+        }
+    Row(Modifier.weight(1f).fillMaxWidth()) {
         Box(Modifier.weight(1f).fillMaxHeight()) {
             when (val s = screen) {
                 Screen.Home -> HomeScreen(
@@ -646,6 +682,7 @@ private fun App(
                     scrollTarget = homeTarget,
                     onScrollDone = { homeTarget = null },
                     railFocus = railEntryFocus,
+                    updateRequest = homeUpdateRequest,
                 )
                 Screen.Search -> SearchScreen(
                     state = search,
@@ -743,6 +780,7 @@ private fun App(
             )
         }
     }
+    }
 }
 
 // ---------------------------------------------------------------- home
@@ -757,6 +795,8 @@ private fun HomeScreen(
     onScrollDone: () -> Unit = {},
     /** RIGHT from the hero/status SEARCH enters the rail here. */
     railFocus: FocusRequester? = null,
+    /** Increment from the shared top bar's UPDATE action; 0 on first composition. */
+    updateRequest: Int = 0,
 ) {
     val context = LocalContext.current
     var rows by remember { mutableStateOf<List<EngineApi.Row>>(emptyList()) }
@@ -815,6 +855,9 @@ private fun HomeScreen(
     }
     // One silent check per Home entry: short and non-blocking, silent offline.
     LaunchedEffect(Unit) { checkForUpdate(verbose = false) }
+    LaunchedEffect(updateRequest) {
+        if (updateRequest > 0) checkForUpdate(verbose = true)
+    }
 
     fun startDownload(info: UpdateClient.Check.Available) {
         updateScope.launch {
@@ -889,22 +932,7 @@ private fun HomeScreen(
     }
 
     Column(Modifier.fillMaxSize().background(SG.bg).padding(top = 18.dp, bottom = 20.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SgStatusStrip(
-                status = when {
-                    loading -> "LOADING"
-                    rows.isNotEmpty() -> "${rows.sumOf { it.items.size }} TITLES"
-                    else -> "IDLE"
-                },
-                onUpdate = { checkForUpdate(verbose = true) },
-                onSearch = onSearch,
-                railFocus = railFocus,
-            )
-        }
-        // Update prompt sits under the header, over the rows.
+        // Update prompt sits under the shared top navbar, over the rows.
         prompt?.let { info ->
             BackHandler { prompt = null }
             UpdatePrompt(
@@ -2448,28 +2476,6 @@ private fun SearchScreen(
             }
         },
     ) {
-        // Top bar: mark + crumb, live count, HOME. Same grammar as Home's status strip.
-        Row(
-            Modifier.fillMaxWidth().height(ST.strip).background(SG.panel)
-                .border(BorderStroke(1.dp, SG.line)).padding(horizontal = 18.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SgLabel("IVRIIR", color = SG.ink, size = 13, weight = FontWeight.Bold)
-            Spacer(Modifier.width(18.dp))
-            SgLabel("SEARCH", color = SG.muted, size = 10)
-            Spacer(Modifier.weight(1f))
-            SgLabel(
-                when {
-                    loading -> "SEARCHING"
-                    results.isNotEmpty() -> "${results.size} RESULTS"
-                    else -> "NO RESULTS"
-                },
-                size = 10,
-            )
-            Spacer(Modifier.width(14.dp))
-            SgButton("HOME", onClick = onBack, rightFocus = railFocus, downFocus = fieldFocus)
-        }
-
         Column(
             Modifier.fillMaxSize().padding(horizontal = 18.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
