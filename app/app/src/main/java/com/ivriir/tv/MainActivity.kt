@@ -1725,9 +1725,13 @@ private fun DetailScreen(
             android.util.Log.w("IvriirDiag", "prewarm-gate: no Activity, cannot mint")
             return@LaunchedEffect
         }
-        WebViewPrewarm.warm(activity)
         val seasonNo = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
         val episodeNo = if (isTv) episode else 1
+        // A cached entry means this episode was minted in this session: skip the WebView warm-up
+        // and let the poll below report state 2 immediately.
+        if (VidfastMintCache.peek(item.tmdbId, item.type, seasonNo, episodeNo) == null) {
+            WebViewPrewarm.warm(activity)
+        }
         VidfastMintCache.start(activity, item.tmdbId, item.type, seasonNo, episodeNo)
         while (true) {
             val (s, top) = VidfastMintCache.status(item.tmdbId, item.type, seasonNo, episodeNo)
@@ -4418,13 +4422,16 @@ private fun android.content.Context.findActivity(): android.app.Activity? {
  */
 
 /**
- * A vidfast stream minted while the user is still on the Detail page, and awaited by PLAY.
+ * A vidfast stream minted while the user is still on the Detail page, and reused for the session.
  *
- * vidfast is IP-bound and needs a WebView (~12-17 s), so minting only after PLAY can only produce a
- * mid-playback switch (1080p for the first 10-20 s). Detail starts the mint; PLAY awaits the SAME
- * deferred with a bounded spinner and then opens the 4K stream directly.
+ * vidfast is IP-bound and needs a WebView (~6-20 s), so minting only after PLAY can only produce a
+ * mid-playback switch. Detail starts the mint; PLAY adopts the SAME entry. The entry is kept for
+ * [TTL_MS] after it is minted, so a re-open or replay of the same episode inside that window skips
+ * the mint entirely (measured 2026-12-14: first mint 19.5-20.7 s, warm mint 10.9 s, cached 0 s).
  */
 private object VidfastMintCache {
+    private const val TTL_MS = 20 * 60_000L
+
     data class Entry(
         val tmdbId: Int,
         val type: String,
@@ -4443,8 +4450,14 @@ private object VidfastMintCache {
         kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO,
     )
 
-    @Volatile
-    private var entry: Entry? = null
+    // A small LRU of minted episodes. One slot made an A -> B -> A sequence re-mint A, which is
+    // exactly the case a session cache exists for. Six covers a short binge without holding many
+    // IP-bound URLs.
+    private val lock = Any()
+    private val entries = object : LinkedHashMap<Key, Entry>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Entry>?): Boolean =
+            size > 6
+    }
 
     @Volatile
     private var jobKey: Key? = null
@@ -4468,13 +4481,14 @@ private object VidfastMintCache {
         return 0 to 0
     }
 
-    /** Back-out to Home/Search: stop holding a WebView and a mint for a page the user left. */
+    /** Back-out to Home/Search: stop holding the WebView and any in-flight mint. A completed entry
+     *  is kept: it is a valid IP-bound URL for this session and costs nothing, so a re-open inside
+     *  [TTL_MS] skips the mint. */
     fun cancel() {
         job?.cancel()
         job = null
         jobKey = null
-        entry = null
-        lastOutcome = 3
+        lastOutcome = if (synchronized(lock) { entries.isNotEmpty() }) 2 else 3
         WebViewPrewarm.release()
         android.util.Log.i("IvriirDiag", "premint cancel (left Detail without playing)")
     }
@@ -4510,7 +4524,7 @@ private object VidfastMintCache {
                     url = st.url, referer = st.referer, headers = st.headers, top = top,
                     at = System.currentTimeMillis(),
                 )
-                entry = e
+                synchronized(lock) { entries[key] = e }
                 lastOutcome = 2
                 android.util.Log.i(
                     "IvriirDiag",
@@ -4546,18 +4560,24 @@ private object VidfastMintCache {
     }
 
     fun peek(tmdbId: Int, type: String, season: Int, episode: Int): Entry? {
-        val e = entry ?: return null
-        if (e.tmdbId != tmdbId || e.type != type || e.season != season || e.episode != episode) return null
-        if (System.currentTimeMillis() - e.at > 8 * 60_000) return null
-        return e
+        val key = Key(tmdbId, type, season, episode)
+        synchronized(lock) {
+            val e = entries[key] ?: return null
+            if (System.currentTimeMillis() - e.at > TTL_MS) {
+                // Drop an expired URL so a stale token is never handed to the player.
+                entries.remove(key)
+                return null
+            }
+            return e
+        }
     }
 
-    /** Returns and clears, so the next episode cannot inherit this stream. */
-    fun take(tmdbId: Int, type: String, season: Int, episode: Int): Entry? {
-        val e = peek(tmdbId, type, season, episode) ?: return null
-        entry = null
-        return e
-    }
+    /**
+     * Adopt the ready stream for this title. The entry is KEPT (until [TTL_MS] or the next mint) so
+     * a re-open/replay of the same episode inside the session skips the WebView entirely.
+     */
+    fun take(tmdbId: Int, type: String, season: Int, episode: Int): Entry? =
+        peek(tmdbId, type, season, episode)
 }
 
 private data class PlayAttempt(

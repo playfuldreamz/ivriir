@@ -30,6 +30,7 @@
 | a 1920×1040 master read as “not 1080” and the mint pill flipped to `1080P —` | rung normalization: 1040 → 1080-class | heights are compared via `qualityRung`, never raw |
 | 4K was proven absent but the watchdog still asked 2160 (`FAILED target=2160p`) | switch clamp to the known top; a 2160 request on a 1080 source is skipped | no wasted blackout or fake 4K attempt |
 | a saved 2160 preference on a 1080 source initialized the quality target to 2160, and the 12 s settle check announced `FAILED 2160 (4K)` over healthy 1080p | the target starts at the source's contract (1080); 2160 requests are clamped or refused | the OSD stays `1080p` with no failure banner (The Simpsons S37E1) |
+| every re-open or episode switch re-minted (10–20 s) | the minted URL is kept for the session (6-entry LRU, 20 min TTL); `take()` no longer clears it | re-selecting S5 logged `detail mint season=5 state=2` with no `premint start` |
 | standby gate sized from the saved 4K preference → `allowStandby=false`, 6.2 s fallback | sized from the switch target (1080) → `allowStandby=true`, 2.66 s | minimal blackout for a 1080 upgrade |
 
 ## 2. Layout shift
@@ -68,6 +69,9 @@
   12 s settle check cannot fail a 2160 target that this source never had. `applyQuality` refuses a
   4K request on an already-vidfast 1080 source, and `startVidfastSwitch` clamps to the cache's
   real top.
+- `VidfastMintCache` is a 6-entry LRU with a 20-minute TTL: a completed mint is kept after PLAY and
+  across Detail visits, so re-opening the same episode skips the WebView entirely. Expired entries
+  are dropped so a stale token is never handed to the player.
 - `startVidfastSwitch` clamps any request above the known top, and retargets a 4K ask to a
   1080-class mint instead of aborting when the mint proves 1040/1080.
 - The standby decoder gate now sizes from the switch target, not the saved preference.
