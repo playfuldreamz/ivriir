@@ -172,6 +172,21 @@ def runner(tmdb, typ, title, season, episode):
 
 
 def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tmdb", type=int, help="measure one title instead of the default seven")
+    parser.add_argument("--type", choices=["movie", "tv"], default="tv")
+    parser.add_argument("--season", type=int, default=1)
+    parser.add_argument("--episode", type=int, default=1)
+    parser.add_argument("--title", default="")
+    args = parser.parse_args()
+    titles = (
+        [(args.tmdb, args.type, args.title or f"tmdb:{args.tmdb}", args.season, args.episode)]
+        if args.tmdb
+        else TITLES
+    )
+
     out_dir = os.path.join(ROOT, "qa", "runs")
     os.makedirs(out_dir, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -179,7 +194,7 @@ def main():
 
     rows = []
     print(f"{'title':44} {'lookup':>8} {'vixsrc':>8} {'path':>12} {'to playable':>12}")
-    for tmdb, typ, title, season, episode in TITLES:
+    for tmdb, typ, title, season, episode in titles:
         lk = lookup(tmdb, typ, season, episode)
         hit, vms, note = vixsrc(tmdb, typ, season, episode)
         row = {
