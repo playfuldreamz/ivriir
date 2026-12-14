@@ -7,6 +7,12 @@ import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -69,7 +75,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.platform.LocalContext
@@ -1393,11 +1402,10 @@ private fun DetailScreen(
     // the ladder backfill parses its master. Readiness is "a source exists", never "a rung is
     // known", or such a title could never be played at all.
     var hasPlayableStream by remember(item.tmdbId) { mutableStateOf(false) }
-    // 0 = measuring/ready, 1 = initial lookup + queueing, 2 = nothing cached (poll continues).
+    // 0 = measuring/ready, 1 = resolving (spinner, no retry yet), 2 = nothing cached.
     var resolveState by remember(item.tmdbId) { mutableStateOf(0) }
-    // True while the background poll after a CHECK AGAIN / first visit is still running, so the
-    // badge can say "NO CACHED SOURCE" AND "RESOLVING" at once instead of pretending to load.
-    var resolvePolling by remember(item.tmdbId) { mutableStateOf(false) }
+    // Live seconds for the resolving pill, so a 40 s runner reads as progress, not a freeze.
+    var resolveElapsed by remember(item.tmdbId) { mutableStateOf(0) }
     var resolveRetry by remember(item.tmdbId) { mutableStateOf(0) }
     // True only when 4K is wanted AND this title's primary ladder cannot supply it, i.e. the
     // case that needs a vidfast WebView mint. Now that cinesrc carries 2160 on AFTMM (measured
@@ -1533,13 +1541,9 @@ private fun DetailScreen(
                     "resolve queued tmdb=${item.tmdbId} season=$seasonNumber ep=$episodeNumber",
                 )
                 var waitedS = 0
-                // The truth is available the moment the request is queued: nothing is cached.
-                // Say so immediately instead of holding the page on CHECKING SOURCES for three
-                // minutes (measured 2026-12-14: "Watch What Happens Live" sat there for the full
-                // 180 s and then had nothing). The poll keeps running and the badge flips to
-                // PLAYABLE if the runner lands while the user is still here.
-                resolveState = 2
-                resolvePolling = true
+                // ONE loading state until the answer is known. A title that resolves lands on
+                // PLAYABLE directly; only an exhausted wait becomes CHECK AGAIN, so the page never
+                // flashes "no source" and then switches to playable (measured 2026-12-14).
                 while (waitedS < 180) {
                     kotlinx.coroutines.delay(3000)
                     waitedS += 3
@@ -1549,7 +1553,6 @@ private fun DetailScreen(
                     rawContract = contractFor(current)
                     if (rawContract.first > 0 || current.hlsUrl != null || current.candidates.isNotEmpty()) break
                 }
-                resolvePolling = false
                 android.util.Log.i(
                     "IvriirDiag",
                     "resolve done tmdb=${item.tmdbId} waited=${waitedS}s " +
@@ -1653,6 +1656,20 @@ private fun DetailScreen(
             contractKbps = 0
             resolveState = 2
             android.util.Log.w("IvriirDiag", "detail resolve failed: ${e.message}")
+        }
+    }
+
+    // Tick the resolving pill once a second. Restarts per resolve attempt and stops as soon as
+    // the state leaves 1, so nothing animates once the page is settled.
+    LaunchedEffect(resolveState) {
+        if (resolveState != 1) {
+            resolveElapsed = 0
+            return@LaunchedEffect
+        }
+        val start = android.os.SystemClock.elapsedRealtime()
+        while (true) {
+            kotlinx.coroutines.delay(250)
+            resolveElapsed = ((android.os.SystemClock.elapsedRealtime() - start) / 1000).toInt()
         }
     }
 
@@ -1988,7 +2005,8 @@ private fun DetailScreen(
                 ) {
                     ReadinessPill(
                         text = when {
-                            resolveState == 1 -> "… CHECKING SOURCES"
+                            resolveState == 1 ->
+                                "RESOLVING SOURCE" + if (resolveElapsed > 0) "  \u00b7  ${resolveElapsed}s" else ""
                             resolveState == 2 -> "NO CACHED SOURCE"
                             contractRung > 0 && contractKbps > 0 ->
                                 "✓ ${heightLabel(contractRung).uppercase()} · $contractKbps KBPS"
@@ -1996,15 +2014,11 @@ private fun DetailScreen(
                             // A cached stream with no stored ladder is still playable; the player
                             // opens on Auto and ABR climbs once the master is parsed.
                             hasPlayableStream -> "✓ PLAYABLE"
-                            else -> "… MEASURING"
+                            else -> "CHECKING SOURCE"
                         },
                         color = if (contractRung >= 1080 || hasPlayableStream) SG.signal else SG.amber,
+                        busy = resolveState == 1 || (!hasPlayableStream && resolveState == 0),
                     )
-                    // "No cached source" is the truth, but the runner may still land one. Say both:
-                    // the poll continues and the badge flips to PLAYABLE without a re-press.
-                    if (resolveState == 2 && resolvePolling) {
-                        ReadinessPill(text = "⟳ RESOLVING", color = SG.amber)
-                    }
                     // The 4K pill only appears when 4K is actually reachable: either the ladder has
                     // it, or the vidfast mint is running/proven. A failed or sub-2160p mint becomes
                     // a muted "4K —", never a fake check and never a spinner that never stops.
@@ -2086,53 +2100,23 @@ private fun DetailScreen(
                     )
                 }
                 Spacer(Modifier.height(14.dp))
-                if (isTv) {
-                    val seasons = tvInfo?.seasons ?: emptyList()
-                    val season = seasons.getOrNull(seasonIdx)
-                    when {
-                        tvInfo == null && tvError == null -> SgLabel("LOADING EPISODES...", size = ST.meta)
-                        season == null -> SgLabel(
-                            "NO EPISODE LIST" + (tvError?.let { " ($it)" } ?: ""),
-                            color = SG.amber,
-                        )
-                        else -> {
-                            val sn = season
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Stepper(
-                                    label = "SEASON",
-                                    value = "S${sn.number}",
-                                    count = seasons.size,
-                                    canPrev = seasonIdx > 0,
-                                    canNext = seasonIdx + 1 < seasons.size,
-                                    onPrev = { seasonIdx -= 1; episode = 1 },
-                                    onNext = { seasonIdx += 1; episode = 1 },
-                                )
-                                Stepper(
-                                    label = "EPISODE",
-                                    value = "E$episode",
-                                    count = sn.episodes,
-                                    canPrev = episode > 1,
-                                    canNext = episode < sn.episodes,
-                                    onPrev = { episode -= 1 },
-                                    onNext = { episode += 1 },
-                                )
-                            }
-                            Spacer(Modifier.height(6.dp))
-                            SgLabel(
-                                "${sn.episodes} EPISODES IN SEASON ${sn.number}  \u00b7  SEASON ${seasonIdx + 1}/${seasons.size}",
-                                size = ST.micro,
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(14.dp))
+                // The stepper boxes used to carry this state; keep it as a line so a failed TV
+                // metadata fetch is still visible (the shelf cannot render without seasons).
+                if (isTv && tvInfo == null) {
+                    SgLabel(
+                        if (tvError == null) "LOADING EPISODES..." else "NO EPISODE LIST (${tvError})".uppercase(),
+                        color = if (tvError == null) SG.muted else SG.amber,
+                        size = ST.meta,
+                    )
+                    Spacer(Modifier.height(10.dp))
                 }
                 val playSeason = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     SgPrimaryButton(
                         label = when {
-                            resolveState == 1 -> "\u2026 CHECKING SOURCES"
+                            resolveState == 1 -> "\u2026 RESOLVING SOURCE"
                             canRetry -> "CHECK AGAIN"
-                            !qualitiesReady -> "\u2026 LOADING QUALITY"
+                            !qualitiesReady -> "\u2026 LOADING"
                             isTv -> "\u25b6 PLAY S$playSeason E$episode"
                             else -> "\u25b6 PLAY"
                         },
@@ -2147,6 +2131,7 @@ private fun DetailScreen(
                         },
                         focusRequester = playFocus,
                         enabled = (qualitiesReady && playArmed) || canRetry,
+                        busy = resolveState == 1,
                     )
                     Spacer(Modifier.width(16.dp))
                     SgLabel(if (isTv) "DOWN = EPISODES   \u00b7   BACK = HOME" else "BACK = HOME", size = 10)
@@ -2161,12 +2146,18 @@ private fun DetailScreen(
             val season = seasons.getOrNull(seasonIdx)
             if (season != null) {
                 EpisodeShelf(
+                    seasons = seasons,
+                    seasonIndex = seasonIdx,
                     season = season.number,
                     episodes = seasonList,
                     selected = episode,
                     resume = resumeEntries,
                     loading = episodesLoading,
                     error = episodesError,
+                    onSelectSeason = { idx ->
+                        seasonIdx = idx
+                        episode = 1
+                    },
                     onPlay = { ep ->
                         episode = ep.number
                         start(ep.number)
@@ -2178,26 +2169,103 @@ private fun DetailScreen(
     }
 }
 
-/** Season shelf: the selected season's episodes with names, runtimes and local progress. */
+/** Episode shelf. The season selector lives in its header: a bordered SEASON n ▾ control that
+ *  expands a grid of seasons in place (no overlay, no focus trap), and the rows are the episode
+ *  picker. Replaces the old SEASON/EPISODE stepper boxes. */
 @Composable
 private fun EpisodeShelf(
+    seasons: List<EngineApi.Season>,
+    seasonIndex: Int,
     season: Int,
     episodes: List<EngineApi.Episode>,
     selected: Int,
     resume: List<ContinueWatching.Entry>,
     loading: Boolean,
     error: String?,
+    onSelectSeason: (Int) -> Unit,
     onPlay: (EngineApi.Episode) -> Unit,
 ) {
+    var menuOpen by remember(seasons.size) { mutableStateOf(false) }
+    var selectFocused by remember { mutableStateOf(false) }
+    val selectFocus = remember { FocusRequester() }
+    val currentSeasonFocus = remember { FocusRequester() }
+
+    // BACK closes the picker first; only a second BACK leaves Detail.
+    BackHandler(enabled = menuOpen) {
+        menuOpen = false
+        runCatching { selectFocus.requestFocus() }
+    }
+    LaunchedEffect(menuOpen) {
+        if (menuOpen) {
+            // Long enough for the grid to be composed and laid out; the requester throws if the
+            // target node has not been placed yet, which used to leave focus on the header.
+            kotlinx.coroutines.delay(150)
+            runCatching { currentSeasonFocus.requestFocus() }
+                .onFailure {
+                    android.util.Log.w("IvriirDiag", "season focus failed: ${it.message}")
+                }
+        }
+    }
+
     Column(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             SgLabel("\u25b8", color = SG.signal, size = 12)
             Spacer(Modifier.width(6.dp))
-            SgLabel("SEASON $season", color = SG.ink, size = ST.section)
+            Row(
+                Modifier.border(1.dp, if (selectFocused || menuOpen) SG.signal else SG.line)
+                    .background(if (selectFocused || menuOpen) SG.panel else Color.Transparent)
+                    .onFocusChanged { selectFocused = it.isFocused }
+                    .focusRequester(selectFocus)
+                    .clickable {
+                        menuOpen = !menuOpen
+                        android.util.Log.i("IvriirDiag", "season menu open=$menuOpen")
+                        if (!menuOpen) runCatching { selectFocus.requestFocus() }
+                    }
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SgLabel(
+                    "SEASON $season",
+                    color = if (selectFocused || menuOpen) SG.signal else SG.ink,
+                    size = ST.section,
+                )
+                Spacer(Modifier.width(8.dp))
+                SgLabel(
+                    if (menuOpen) "\u25b4" else "\u25be",
+                    color = if (selectFocused || menuOpen) SG.signal else SG.muted,
+                    size = 11,
+                )
+            }
             Spacer(Modifier.width(10.dp))
             if (episodes.isNotEmpty()) SgLabel("${episodes.size} EPISODES", size = ST.micro)
             Spacer(Modifier.weight(1f))
-            SgLabel("OK = PLAY EPISODE", size = ST.micro)
+            SgLabel(
+                if (menuOpen) "OK = SELECT   \u00b7   BACK = CLOSE" else "OK = PLAY EPISODE",
+                size = ST.micro,
+            )
+        }
+        if (menuOpen) {
+            Spacer(Modifier.height(6.dp))
+            Column(Modifier.fillMaxWidth().border(1.dp, SG.line).background(SG.panel).padding(10.dp)) {
+                seasons.indices.chunked(6).forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        row.forEach { idx ->
+                            val s = seasons[idx]
+                            SeasonCell(
+                                season = s,
+                                selected = idx == seasonIndex,
+                                focusRequester = if (idx == seasonIndex) currentSeasonFocus else null,
+                                onClick = {
+                                    menuOpen = false
+                                    onSelectSeason(idx)
+                                    runCatching { selectFocus.requestFocus() }
+                                },
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                }
+            }
         }
         Spacer(Modifier.height(6.dp))
         when {
@@ -2223,6 +2291,45 @@ private fun EpisodeShelf(
                 )
             }
         }
+    }
+}
+
+/** One season cell: S<n>, episode count, selected = signal frame, focused = signal fill. */
+@Composable
+private fun SeasonCell(
+    season: EngineApi.Season,
+    selected: Boolean,
+    focusRequester: FocusRequester?,
+    onClick: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    Row(
+        Modifier.width(116.dp).height(ST.control)
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .onFocusChanged { focused = it.isFocused }
+            .clickable(onClick = onClick)
+            .background(if (focused) SG.signal else if (selected) SG.panel else Color.Transparent)
+            .border(1.dp, if (focused || selected) SG.signal else SG.line)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.width(2.dp).height(14.dp)
+                .background(if (selected) SG.signal else Color.Transparent),
+        )
+        Spacer(Modifier.width(8.dp))
+        SgLabel(
+            "S${season.number}",
+            color = if (focused) SG.signalInk else if (selected) SG.signal else SG.ink,
+            size = ST.section,
+            weight = if (selected) FontWeight.Bold else FontWeight.Normal,
+        )
+        Spacer(Modifier.weight(1f))
+        SgLabel(
+            "${season.episodes} EP",
+            color = if (focused) SG.signalInk.copy(alpha = 0.75f) else SG.muted,
+            size = ST.micro,
+        )
     }
 }
 
@@ -2289,62 +2396,6 @@ private fun EpisodeRow(
             )
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(SG.line))
-    }
-}
-
-/** A labelled stepper box: label, ‹ value ›, "of N". Fully reachable with the D-pad. */
-@Composable
-private fun Stepper(
-    label: String,
-    value: String,
-    count: Int,
-    canPrev: Boolean,
-    canNext: Boolean,
-    onPrev: () -> Unit,
-    onNext: () -> Unit,
-) {
-    Column(
-        Modifier.width(120.dp).border(1.dp, SG.line).padding(horizontal = 8.dp, vertical = 6.dp),
-    ) {
-        SgLabel(label, size = ST.micro)
-        Spacer(Modifier.height(2.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            StepButton("\u2039", enabled = canPrev, onClick = onPrev)
-            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                Text(value, color = SG.ink, fontSize = ST.value.sp, fontFamily = FontFamily.Monospace)
-            }
-            StepButton("\u203a", enabled = canNext, onClick = onNext)
-        }
-        SgLabel("OF $count", size = ST.micro)
-    }
-}
-
-/**
- * Step arrow. Disabled arrows are plain (non-focusable) text so the D-pad cannot land on a
- * button that would do nothing.
- */
-@Composable
-private fun StepButton(glyph: String, enabled: Boolean, onClick: () -> Unit) {
-    if (!enabled) {
-        Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
-            Text(glyph, color = SG.line, fontSize = 16.sp)
-        }
-        return
-    }
-    var focused by remember { mutableStateOf(false) }
-    Box(
-        Modifier.size(ST.controlSmall)
-            .onFocusChanged { focused = it.isFocused }
-            .clickable(onClick = onClick)
-            .background(if (focused) SG.signal else Color.Transparent)
-            .border(1.dp, if (focused) SG.signal else SG.line),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            glyph,
-            color = if (focused) SG.signalInk else SG.ink,
-            fontSize = 16.sp,
-        )
     }
 }
 
@@ -3809,13 +3860,48 @@ internal object ST {
 
 /** Mono label: every status, count and metadata line in this language is monospace. */
 @Composable
-private fun ReadinessPill(text: String, color: androidx.compose.ui.graphics.Color) {
+private fun ReadinessPill(
+    text: String,
+    color: androidx.compose.ui.graphics.Color,
+    busy: Boolean = false,
+) {
     Box(
         Modifier
             .border(1.dp, color.copy(alpha = 0.45f))
             .padding(horizontal = 8.dp, vertical = 3.dp),
     ) {
-        SgLabel(text, color = color, size = ST.meta)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (busy) {
+                SgSpinner(size = 11, color = color)
+                Spacer(Modifier.width(6.dp))
+            }
+            SgLabel(text, color = color, size = ST.meta)
+        }
+    }
+}
+
+/**
+ * First-principles spinner: a 280° arc turning once a second. The motion library's loader entries
+ * are React packages (21st.dev loader-spinner), so none of them compile here; this is the only
+ * animation on Detail and it stops as soon as the source state settles.
+ */
+@Composable
+private fun SgSpinner(size: Int = 14, color: androidx.compose.ui.graphics.Color = SG.signal) {
+    val transition = rememberInfiniteTransition(label = "spinner")
+    val angle by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(durationMillis = 1000, easing = LinearEasing)),
+        label = "angle",
+    )
+    Canvas(Modifier.size(size.dp).graphicsLayer { rotationZ = angle }) {
+        drawArc(
+            color = color,
+            startAngle = 0f,
+            sweepAngle = 280f,
+            useCenter = false,
+            style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round),
+        )
     }
 }
 
@@ -3893,6 +3979,8 @@ internal fun SgPrimaryButton(
     onFocused: (Boolean) -> Unit = {},
     /** False renders the disabled state AND makes the button inert: no click can start playback. */
     enabled: Boolean = true,
+    /** Draws the spinner before the label; used by the single resolving state on Detail. */
+    busy: Boolean = false,
 ) {
     var focused by remember { mutableStateOf(false) }
     Box(
@@ -3905,13 +3993,19 @@ internal fun SgPrimaryButton(
             .padding(horizontal = 16.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            label,
-            color = if (enabled) SG.signalInk else SG.muted,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 1.2.sp,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (busy) {
+                SgSpinner(size = 12, color = if (enabled) SG.signalInk else SG.muted)
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                label,
+                color = if (enabled) SG.signalInk else SG.muted,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.2.sp,
+            )
+        }
     }
 }
 
