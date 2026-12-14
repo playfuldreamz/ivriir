@@ -26,7 +26,7 @@
 |---|---|---|
 | SEASON `‹ S1 ›` + EPISODE `‹ E1 ›` boxes (two steppers, "OF 24" each) | `SEASON 1 ▾` control in the shelf header, `OK = SELECT · BACK = CLOSE` | the episode shelf already is the episode picker; the steppers duplicated it and took the space a season picker needs |
 | 24 seasons in the old stepper meant 23 presses | 6-column grid, S1-S24 in 4 rows | one screen, no scrolling for 24 seasons |
-| `206 EP` wrapped to two lines in the 6th column | 116 dp cells: every count on one line | the 6th cell received the leftover width; 116 dp × 6 + gaps fits the content column |
+| `206 EP` wrapped to two lines in the 6th column (fixed 128 dp cells + gaps exceeded the panel, so `Row` measured the last cell with the leftover width) | weighted cells: six slots per row, each `weight(1f)` | the last column can never be squeezed at any width; partial rows are padded with weighted spacers so short season lists stay aligned |
 | `… CHECKING SOURCES` → `NO CACHED SOURCE` + `CHECK AGAIN` → `✓ PLAYABLE` | `⟳ RESOLVING SOURCE · Ns` (spinner) → `✓ PLAYABLE` | one loading state; CHECK AGAIN only after the wait actually expires |
 
 ## 2. Layout shift
@@ -54,6 +54,9 @@
 
 - Season state is owned by Detail (`seasonIdx`), the picker is local (`menuOpen`), and BACK closes
   the picker before it leaves the page (`BackHandler(enabled = menuOpen)`).
+- The grid uses weighted cells and a fixed six slots per row (missing cells become weighted
+  spacers). A fixed dp width is what let the last column collapse in the first build; width now
+  comes from the row, not from a constant.
 - Opening via ENTER requests focus on the current season cell (verified S1 and S3); opening via a
   touch tap leaves focus on the header because the tap re-focuses the touched node — touch is not a
   TV input, so this is accepted.
@@ -67,8 +70,9 @@
 - User path driven: Search → Watch What Happens Live → resolve (spinner 2s → 9s) → open the season
   picker → S2 (29 episodes) and S3 (8 episodes); Search → House of the Dragon → PLAY S1 E1 cached,
   picker S1/S2/S3, S3 selected at 823 ms.
-- Screenshots inspected and presented: `loading-4s.png`, `loading-10s.png`, `season-menu.png`,
-  `season-2.png`, `hotd-menu.png`, `hotd-s3.png`.
+- Screenshots inspected and presented: `loading-4s.png`, `loading-10s.png`,
+  `season-grid-final.png` (24 seasons, equal columns), `season-2.png`, `hotd-menu.png`,
+  `hotd-s3.png`. `season-menu.png` is the pre-fix build and is kept only as the before image.
 - Logs: `detail vixsrc tmdb=94997 season=3 ep=1 hit=true ms=823`; `season menu open=true`;
   `contract detail rung=1080 kbps=4692 season=1 ep=1`.
 - Build: `assembleRelease` green; installed on the emulator.

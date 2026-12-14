@@ -2248,10 +2248,17 @@ private fun EpisodeShelf(
             Spacer(Modifier.height(6.dp))
             Column(Modifier.fillMaxWidth().border(1.dp, SG.line).background(SG.panel).padding(10.dp)) {
                 seasons.indices.chunked(6).forEach { row ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         row.forEach { idx ->
                             val s = seasons[idx]
                             SeasonCell(
+                                // Weight, never a fixed width: six fixed cells plus gaps can
+                                // exceed the panel, and Row then squeezes the LAST cell, which
+                                // stacked its episode count (measured 2026-12-14).
+                                modifier = Modifier.weight(1f),
                                 season = s,
                                 selected = idx == seasonIndex,
                                 focusRequester = if (idx == seasonIndex) currentSeasonFocus else null,
@@ -2262,6 +2269,9 @@ private fun EpisodeShelf(
                                 },
                             )
                         }
+                        // Keep a short final row aligned with the full ones instead of stretching
+                        // its cells across the width.
+                        repeat(6 - row.size) { Spacer(Modifier.weight(1f)) }
                     }
                     Spacer(Modifier.height(6.dp))
                 }
@@ -2297,6 +2307,7 @@ private fun EpisodeShelf(
 /** One season cell: S<n>, episode count, selected = signal frame, focused = signal fill. */
 @Composable
 private fun SeasonCell(
+    modifier: Modifier = Modifier,
     season: EngineApi.Season,
     selected: Boolean,
     focusRequester: FocusRequester?,
@@ -2304,7 +2315,7 @@ private fun SeasonCell(
 ) {
     var focused by remember { mutableStateOf(false) }
     Row(
-        Modifier.width(116.dp).height(ST.control)
+        modifier.height(ST.control)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged { focused = it.isFocused }
             .clickable(onClick = onClick)
@@ -2323,12 +2334,14 @@ private fun SeasonCell(
             color = if (focused) SG.signalInk else if (selected) SG.signal else SG.ink,
             size = ST.section,
             weight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            maxLines = 1,
         )
         Spacer(Modifier.weight(1f))
         SgLabel(
             "${season.episodes} EP",
             color = if (focused) SG.signalInk.copy(alpha = 0.75f) else SG.muted,
             size = ST.micro,
+            maxLines = 1,
         )
     }
 }
@@ -3913,6 +3926,7 @@ internal fun SgLabel(
     size: Int = 11,
     weight: FontWeight = FontWeight.Normal,
     modifier: Modifier = Modifier,
+    maxLines: Int = Int.MAX_VALUE,
 ) {
     Text(
         text,
@@ -3922,6 +3936,8 @@ internal fun SgLabel(
         letterSpacing = 1.1.sp,
         fontWeight = weight,
         fontFamily = FontFamily.Monospace,
+        maxLines = maxLines,
+        overflow = TextOverflow.Ellipsis,
     )
 }
 
