@@ -3150,6 +3150,23 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
             )
             height = knownTop
         }
+        // A vidfast source IS the vidfast source. Re-minting it for 4K when its own ceiling is
+        // below 2160 can only fail and paints "FAILED 2160 (4K)" over a healthy 1080p stream
+        // (measured 2026-12-14, The Simpsons S37E1: the stall watchdog asked 2160 on a vidfast
+        // 1080p source). This is a choke point, so the watchdog, the quality menu and the rescue
+        // path all inherit it.
+        val currentUrl = allAttempts.getOrNull(attempt)?.url ?: ""
+        val onVidfast = currentUrl.contains("goldenkite.top") || currentUrl.contains("rapidbrook.top")
+        if (onVidfast && height >= 2160 &&
+            (streamCeiling in 1 until 2160 || request.mintTopKnown in 1 until 2160)
+        ) {
+            android.util.Log.i(
+                "IvriirDiag",
+                "switch skipped: already vidfast at ${streamCeiling}p, asked=${height}p",
+            )
+            status = "1080p is this source's maximum"
+            return
+        }
         // The proactive upgrade must never override a pin the user made after pressing PLAY.
         if (height >= 2160 && (PlayerPrefs.quality(context) ?: 0) < 2160) {
             android.util.Log.i("IvriirDiag", "proactive skipped: user pinned below 2160")
@@ -4885,7 +4902,16 @@ private fun NativePlayer(
         }
     }
     var menuIndex by remember { mutableStateOf(0) }
-    var currentQuality by remember(attemptKey) { mutableStateOf(savedQuality) }
+    var currentQuality by remember(attemptKey) {
+        // The TARGET for this attempt, not the raw saved preference. A 2160 preference on a source
+        // whose contract tops at 1080 used to initialize this to 2160, and the settle check then
+        // announced "FAILED 2160 (4K)" 12 s into healthy 1080p playback (measured 2026-12-14,
+        // The Simpsons S37E1, vidfast 1080p). Clamp the initial target to the known contract.
+        mutableStateOf(
+            if (savedQuality != null && contractRung in 1 until savedQuality) contractRung
+            else savedQuality,
+        )
+    }
     // The rendition actually being decoded. `currentQuality` is the pin/target; the footer shows
     // this, so "1080p requested" and "1080p playing" cannot be confused.
     var activeHeight by remember(attemptKey) { mutableStateOf<Int?>(null) }
@@ -5739,6 +5765,18 @@ private fun NativePlayer(
      * switch does not immediately stall and fall back. The OSD shows progress meanwhile.
      */
     fun applyQuality(height: Int?, warmFirst: Boolean = true) {
+        // Already on vidfast: a 4K request cannot be satisfied by re-minting the same CDN, and a
+        // failed switch paints "FAILED 2160 (4K)" over a healthy 1080p picture (measured
+        // 2026-12-14, The Simpsons S37E1 from the quality menu). Refuse before any mint.
+        if (height != null && height >= 2160 && alreadyVidfast && (activeHeight ?: 0) < 2160) {
+            android.util.Log.i(
+                "IvriirDiag",
+                "applyQuality skipped: already vidfast at ${activeHeight}p, asked=${height}p",
+            )
+            warming = "1080p is this source's maximum"
+            closeMenus()
+            return
+        }
         // Warm only when the link actually needs it.
         //
         // The warm gate exists because a COLD origin serves ~1-2 Mbps, so switching straight to a

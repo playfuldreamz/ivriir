@@ -24,6 +24,7 @@
 | 2 | Detail S1E1, engine-cached 1080 | 1920×1080 | `✓ 720P`, `✓ 1080P`, `4K —` | `qa/runs/detail-focus.png` | PASS |
 | 3 | PLAY pressed mid-mint | 1920×1080 | 720 starts, then 1920×1040 plays | `qa/runs/inflight-v2.png` | PASS |
 | 4 | Swap timing and no 4K retry | logcat | `premint consumed`, `blackout_ms=2656`, no `asked=2160` | `qa/runs/inflight-v2.png` (log excerpt in Runtime evidence) | PASS |
+| 5 | The Simpsons S37E1, saved 4K pref, forced 2160 request at 12 s | 1920×1080 | `switch clamp requested=2160p -> 1080p`, `switch skipped`, no FAILED banner | `qa/runs/simpsons-nofail2.png` | PASS |
 
 ## Runtime evidence
 
@@ -33,6 +34,7 @@
 | 2 | Detail S1E1 cached | errors: 0 | `/v1/play` contract 1080 | `contract detail rung=1080 kbps=5692` | PASS |
 | 3 | Player after swap | errors: 0 | vidfast `master.m3u8` | `player attempt=1 backend=vidfast-direct rend=1920x1040` | PASS |
 | 4 | Swap bookkeeping | n/a | prefetch 2550 ms | `swap trigger=proactive mint_ms=6045 blackout_ms=2656 outcome=committed` | PASS |
+| 5 | The Simpsons S37E1, 4K pref + forced 2160 at 12 s | native (logcat) errors: 0 | vidfast master, 1080 track | `switch clamp requested=2160p -> 1080p`; `switch skipped: source already 1080p`; no FAILED | PASS |
 
 ## What I saw
 
@@ -45,7 +47,9 @@
   the standby handoff (`instances=32 allowStandby=true`).
 - Defects found: a 1920×1040 master initially read as “not 1080”; the standby gate sized from the
   4K preference instead of the 1080 target; the watchdog asked for 2160 after 4K was proven absent.
-  All three fixed and re-verified.
+  All three fixed and re-verified. A fourth defect (saved 4K pref on The Simpsons S37E1) announced
+  `FAILED 2160 (4K)` 12 s into healthy 1080p because the quality target started at the preference;
+  the target now starts at the source contract and the 2160 request is clamped/skipped.
 
 ## Fixes made
 
@@ -58,12 +62,16 @@
 - `startVidfastSwitch` clamps requests above the known top, and retargets a 4K ask to the mint's
   1080-class top instead of aborting.
 - The standby gate sizes from the switch target, not the saved preference.
+- `currentQuality` starts at the source contract, `applyQuality` refuses 4K on an already-vidfast
+  1080 source, and the switch clamp uses the cache's real top.
 
 ## Evidence to present
 
 - `qa/runs/s2-spin.png` — pills while minting.
 - `qa/runs/detail-focus.png` — 720 + 1080 both checked on a cached title.
 - `qa/runs/inflight-v2.png` — vidfast 1920×1040 playing after the in-flight swap.
+- `qa/runs/simpsons-nofail2.png` — The Simpsons S37E1 at 1080p with no 4K failure banner after a
+  forced 2160 request.
 
 ## Remaining gaps
 

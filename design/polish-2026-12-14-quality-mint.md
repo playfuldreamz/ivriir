@@ -29,6 +29,7 @@
 | PLAY waited for the mint (or never upgraded) | PLAY opens the current 720 source and swaps when the mint lands | `premint peek → open contract, swap when it lands`; measured blackout **2656 ms** |
 | a 1920×1040 master read as “not 1080” and the mint pill flipped to `1080P —` | rung normalization: 1040 → 1080-class | heights are compared via `qualityRung`, never raw |
 | 4K was proven absent but the watchdog still asked 2160 (`FAILED target=2160p`) | switch clamp to the known top; a 2160 request on a 1080 source is skipped | no wasted blackout or fake 4K attempt |
+| a saved 2160 preference on a 1080 source initialized the quality target to 2160, and the 12 s settle check announced `FAILED 2160 (4K)` over healthy 1080p | the target starts at the source's contract (1080); 2160 requests are clamped or refused | the OSD stays `1080p` with no failure banner (The Simpsons S37E1) |
 | standby gate sized from the saved 4K preference → `allowStandby=false`, 6.2 s fallback | sized from the switch target (1080) → `allowStandby=true`, 2.66 s | minimal blackout for a 1080 upgrade |
 
 ## 2. Layout shift
@@ -63,6 +64,10 @@
   the switch clamp and the ceiling guard.
 - `PlayRequest` carries `proactiveTarget` and `mintTopKnown`; `allowProactive4k` is false whenever
   Detail ran the mint, so the player cannot start a second one.
+- `currentQuality` starts at the source's contract when the saved preference is higher, so the
+  12 s settle check cannot fail a 2160 target that this source never had. `applyQuality` refuses a
+  4K request on an already-vidfast 1080 source, and `startVidfastSwitch` clamps to the cache's
+  real top.
 - `startVidfastSwitch` clamps any request above the known top, and retargets a 4K ask to a
   1080-class mint instead of aborting when the mint proves 1040/1080.
 - The standby decoder gate now sizes from the switch target, not the saved preference.
