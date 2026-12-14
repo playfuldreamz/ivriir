@@ -5785,13 +5785,23 @@ private fun NativePlayer(
      * switch does not immediately stall and fall back. The OSD shows progress meanwhile.
      */
     fun applyQuality(height: Int?, warmFirst: Boolean = true) {
-        // Already on vidfast: a 4K request cannot be satisfied by re-minting the same CDN, and a
-        // failed switch paints "FAILED 2160 (4K)" over a healthy 1080p picture (measured
-        // 2026-12-14, The Simpsons S37E1 from the quality menu). Refuse before any mint.
-        if (height != null && height >= 2160 && alreadyVidfast && (activeHeight ?: 0) < 2160) {
+        // Already on vidfast: a 4K request is only impossible when THIS stream has no 2160
+        // rendition. A vidfast 2160 source pinned down to 1080 must be able to climb back
+        // (measured 2026-12-14, Bad Day on the TV: down to 1080 landed, up to 2160 did nothing
+        // because this guard assumed vidfast == 1080). Check the stream's own tracks instead.
+        val has2160Track = alreadyVidfast && exoPlayer.currentTracks.groups.any { group ->
+            group.type == C.TRACK_TYPE_VIDEO && (0 until group.length).any { i ->
+                val f = group.getTrackFormat(i)
+                val rung = PlaybackPolicy.standardRung(f.width, f.height) ?: f.height
+                qualityRung(rung) >= 2160
+            }
+        }
+        if (height != null && height >= 2160 && alreadyVidfast &&
+            (activeHeight ?: 0) < 2160 && !has2160Track
+        ) {
             android.util.Log.i(
                 "IvriirDiag",
-                "applyQuality skipped: already vidfast at ${activeHeight}p, asked=${height}p",
+                "applyQuality skipped: already vidfast at ${activeHeight}p, no 2160 track, asked=${height}p",
             )
             warming = "1080p is this source's maximum"
             closeMenus()
