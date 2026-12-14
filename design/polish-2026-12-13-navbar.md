@@ -18,10 +18,11 @@
 
 ## 1. Break UI — worst-case data
 
-- The old status strip lived inside the Home content column, so the rail width read as dead space
-  after `SEARCH`; the `80 TITLES` count was noise. Search and Detail had different strips.
-- Now one `SgStatusStrip` is hoisted above the content+rail row and spans the **full width** on
-  every page except the Player. Home has no title count; Search keeps its useful result count.
+- The old status strip lived inside the Home content column, so it ended at the content edge. After
+  hoisting it, the actions still stopped around 60% because `Box(weight(1f, fill = false))`
+  reserved half the free width and only drew the short status inside it. The bar now uses a plain
+  status label plus **one** `Spacer(weight(1f))`, so the actions reach the 18 dp right padding.
+- Home has no title count; Search keeps its useful result count.
 - Worst cases: Search with 23 results, Search empty, Detail for a series, Player. All shown.
 
 | Before | After | Why |
@@ -45,8 +46,9 @@
 
 ## 5. Design engineering details
 
-- The bar's actions are right-aligned (`UPDATE` then `SEARCH`/`HOME`) with the same 18 dp padding;
-  the previous post-Search dead space was the rail's width, not a control gap.
+- The bar's actions are right-aligned (`UPDATE` then `SEARCH`/`HOME`) with the same 18 dp padding.
+  The previous post-Search dead space was the weighted Box reserving half the free width; **one**
+  `Spacer(weight(1f))` now owns that space and the actions sit at the right edge.
 - `SEARCH` becomes `HOME` on the Search page (it returns Home); on Home/Detail it opens Search.
 - `UPDATE` on a non-Home page returns Home and triggers the Home update check there, so the
   existing update prompt/download flow is reused rather than duplicated.

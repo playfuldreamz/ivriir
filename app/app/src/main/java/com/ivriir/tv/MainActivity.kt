@@ -3813,8 +3813,13 @@ private fun SgStatusStrip(
             Spacer(Modifier.width(7.dp))
             SgLabel("ENGINE LIVE", color = SG.signal)
         }
-        Spacer(Modifier.width(18.dp))
-        Box(Modifier.weight(1f, fill = false)) { SgLabel(status) }
+        if (status.isNotEmpty()) {
+            Spacer(Modifier.width(18.dp))
+            SgLabel(status)
+        }
+        // ONE spacer owns all the free space. A weighted Box with fill=false used to reserve
+        // half the width and leave it empty, so the actions stopped around 60% of the bar and
+        // the user saw a dead gap after SEARCH (measured 2026-12-13).
         Spacer(Modifier.weight(1f))
         if (onUpdate != null) {
             SgButton("UPDATE", onClick = onUpdate, go = false)
