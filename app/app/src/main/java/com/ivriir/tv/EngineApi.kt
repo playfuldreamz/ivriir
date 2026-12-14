@@ -298,8 +298,7 @@ object EngineApi {
         )
 
     /** Full-text search across the engine's provider set. */
-    fun search(query: String): List<Item> {
-        val json = getJson("/v1/search?q=" + java.net.URLEncoder.encode(query, "UTF-8"))
+    fun search(query: String): List<Item> {        val json = getJson("/v1/search?q=" + java.net.URLEncoder.encode(query, "UTF-8"))
         val arr = json.optJSONArray("items") ?: return emptyList()
         val out = ArrayList<Item>(arr.length())
         for (i in 0 until arr.length()) {
@@ -317,6 +316,36 @@ object EngineApi {
             )
         }
         return out
+    }
+
+    data class Segment(val startMs: Long, val endMs: Long)
+
+    /** Intro/recap/outro timestamps from the engine (IntroDB-backed); null when unavailable. */
+    data class Intro(
+        val intro: Segment?,
+        val recap: Segment?,
+        val outro: Segment?,
+        val noIntro: Boolean,
+        val noOutro: Boolean,
+    )
+
+    fun intro(tmdbId: Int, type: String, season: Int, episode: Int): Intro? {
+        val json = getJson("/v1/intro?tmdb=$tmdbId&type=$type&season=$season&episode=$episode")
+        if (json.has("error")) return null
+        fun segment(name: String): Segment? {
+            val o = json.optJSONObject(name) ?: return null
+            val start = o.optLong("startMs", -1)
+            val end = o.optLong("endMs", -1)
+            if (start < 0 || end <= start) return null
+            return Segment(start, end)
+        }
+        return Intro(
+            intro = segment("intro"),
+            recap = segment("recap"),
+            outro = segment("outro"),
+            noIntro = json.optBoolean("noIntro"),
+            noOutro = json.optBoolean("noOutro"),
+        )
     }
 
     data class Candidate(

@@ -117,3 +117,16 @@ CREATE TABLE IF NOT EXISTS origin_sample (
   checked_at TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (backend, host)
 );
+
+-- Intro/recap/outro timestamps from IntroDB, cached per title/episode. The client fetches this on
+-- Player open; IntroDB reads are anonymous but we do not want to hit them per episode replay.
+-- payload is normalized JSON: { imdbId, intro, recap, outro, noIntro, noRecap, noOutro, source }.
+CREATE TABLE IF NOT EXISTS intro_cache (
+  tmdb_id INTEGER NOT NULL,
+  media_type TEXT NOT NULL,
+  season INTEGER NOT NULL DEFAULT 0,
+  episode INTEGER NOT NULL DEFAULT 0,
+  payload TEXT NOT NULL,
+  checked_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (tmdb_id, media_type, season, episode)
+);

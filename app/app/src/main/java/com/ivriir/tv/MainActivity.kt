@@ -3258,8 +3258,35 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // Up next. When an episode finishes we show a countdown and roll on to the next one, which is
     // what makes a series watchable without touching the remote. BACK cancels the countdown; OK
     // starts it immediately; a movie (or a finale) simply returns home.
+    // Intro/recap/outro timestamps (IntroDB via the engine). Only for series; missing data means
+    // no Skip Intro and no credits-time card, never an invented window.
+    var introSeg by remember(request.tmdbId, request.season, request.episode) {
+        mutableStateOf<EngineApi.Segment?>(null)
+    }
+    var outroSeg by remember(request.tmdbId, request.season, request.episode) {
+        mutableStateOf<EngineApi.Segment?>(null)
+    }
+    LaunchedEffect(request.tmdbId, request.type, request.season, request.episode) {
+        if (request.type == "tv") {
+            val data = withContext(Dispatchers.IO) {
+                EngineApi.intro(request.tmdbId, request.type, request.season, request.episode)
+            }
+            introSeg = data?.intro
+            outroSeg = data?.outro
+            android.util.Log.i(
+                "IvriirDiag",
+                "intro tmdb=${request.tmdbId} s${request.season}e${request.episode} " +
+                    "intro=${data?.intro?.startMs ?: -1}-${data?.intro?.endMs ?: -1} " +
+                    "outro=${data?.outro?.startMs ?: -1}-${data?.outro?.endMs ?: -1} " +
+                    "src=${if (data == null) "none" else "engine"}",
+            )
+        }
+    }
     val next = request.next
     var ended by remember { mutableStateOf(false) }
+    var creditsReached by remember(request.tmdbId, request.season, request.episode) {
+        mutableStateOf(false)
+    }
     var countdown by remember { mutableStateOf(UP_NEXT_SECONDS) }
 
     LaunchedEffect(ended) {
@@ -3277,8 +3304,9 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         onNext(next)
     }
     // Cancel the countdown and stay on this (finished) episode.
-    BackHandler(enabled = ended && next != null) {
+    BackHandler(enabled = (ended || creditsReached) && next != null) {
         ended = false
+        creditsReached = false
         countdown = UP_NEXT_SECONDS
     }
 
@@ -3615,9 +3643,15 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     ended = true
                     status = "finished"
                 },
+                intro = introSeg,
+                outro = outroSeg,
+                onCreditsStart = { creditsReached = true },
+                playNext = if ((creditsReached || ended) && next != null) {
+                    { onNext(next) }
+                } else null,
                 attemptKey = attempt,
             )
-            if (ended && next != null) {
+            if ((ended || creditsReached) && next != null) {
                 // Countdown card over the video: it must be readable without the OSD.
                 Box(
                     modifier = Modifier
@@ -3635,7 +3669,11 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                "playing in ${countdown}s  -  OK = play now  -  BACK = stay here",
+                                if (ended) {
+                                    "playing in ${countdown}s  -  OK = play now  -  BACK = stay here"
+                                } else {
+                                    "credits are rolling  -  OK = next episode  -  BACK = keep watching"
+                                },
                                 color = Color(0xFFB9B9CC),
                                 fontSize = 15.sp,
                             )
@@ -4318,6 +4356,14 @@ private fun NativePlayer(
     onProgress: (Long, Long, Long) -> Unit,
     onError: (String) -> Unit,
     onEnded: () -> Unit,
+    /** Intro segment: the skip control is live while the playhead is inside it. */
+    intro: EngineApi.Segment? = null,
+    /** Outro segment: credits start, where the next-episode card appears. */
+    outro: EngineApi.Segment? = null,
+    /** Called once when the end credits start (outro marker). */
+    onCreditsStart: () -> Unit = {},
+    /** The visible next-episode action, or null when there is nothing to advance to. */
+    playNext: (() -> Unit)? = null,
     attemptKey: Int,
 ) {
     val context = LocalContext.current
@@ -4539,6 +4585,21 @@ private fun NativePlayer(
     var lastStatusLogAt by remember { mutableStateOf(0L) }
     var position by remember { mutableStateOf(0L) }
     var duration by remember { mutableStateOf(0L) }
+    // Intro/next controls. The skip control is live only inside the measured intro; the credits
+    // callback fires once when the playhead reaches the measured outro start (credits begin), not
+    // when the file ends.
+    val introActive = intro != null && position >= intro.startMs && position < intro.endMs
+    var creditsFired by remember { mutableStateOf(false) }
+    LaunchedEffect(position, outro) {
+        if (!creditsFired && outro != null && position >= outro.startMs) {
+            creditsFired = true
+            android.util.Log.i(
+                "IvriirDiag",
+                "credits start pos=${position}ms outro=${outro.startMs}-${outro.endMs}ms",
+            )
+            onCreditsStart()
+        }
+    }
     // How far ahead the buffer has downloaded: the difference between "paused" and "about to
     // stall", and the fastest way for a user to see the link keeping up.
     var buffered by remember { mutableStateOf(0L) }
@@ -4553,6 +4614,17 @@ private fun NativePlayer(
     var menu by remember { mutableStateOf<PlayerMenu?>(null) }
     var controlsActive by remember { mutableStateOf(false) }
     var controlIndex by remember { mutableStateOf(0) }   // 0 = Subtitles, 1 = Quality
+    LaunchedEffect(introActive) {
+        if (!introActive && controlIndex > 5) controlIndex = 5
+    }
+    // The credits-time UP NEXT card owns the screen: hide the OSD so its transport row cannot
+    // bleed through the card text (measured emulator 2026-12-13).
+    LaunchedEffect(playNext) {
+        if (playNext != null) {
+            showControls = false
+            controlsActive = false
+        }
+    }
     var menuIndex by remember { mutableStateOf(0) }
     var currentQuality by remember(attemptKey) { mutableStateOf(savedQuality) }
     // The rendition actually being decoded. `currentQuality` is the pin/target; the footer shows
@@ -5611,6 +5683,21 @@ private fun NativePlayer(
                     when (event.key) {
                         Key.DirectionCenter, Key.Enter -> {
                             when {
+                                // The OK key doubles as the skip action while the measured intro
+                                // is playing and the OSD is closed; it does not toggle pause then.
+                                introActive && open == null && !controlsActive -> {
+                                    intro?.let {
+                                        android.util.Log.i("IvriirDiag", "skip-intro to=${it.endMs + 300}ms")
+                                        exoPlayer.seekTo(it.endMs + 300)
+                                        bump()
+                                    }
+                                    true
+                                }
+                                playNext != null && open == null && !controlsActive -> {
+                                    android.util.Log.i("IvriirDiag", "next-episode from=credits")
+                                    playNext.invoke()
+                                    true
+                                }
                                 open == PlayerMenu.Quality ->
                                     qualityChoices.getOrNull(menuIndex)?.let { choice ->
                                         // What the user actually picked. Without this, a rail OK that
@@ -5644,7 +5731,12 @@ private fun NativePlayer(
                                     2 -> seekBy(10_000)
                                     3 -> openSubtitleMenu()
                                     4 -> openAudioMenu()
-                                    else -> openQualityMenu()
+                                    5 -> openQualityMenu()
+                                    else -> intro?.let {
+                                        android.util.Log.i("IvriirDiag", "skip-intro to=${it.endMs + 300}ms")
+                                        exoPlayer.seekTo(it.endMs + 300)
+                                        bump()
+                                    }
                                 }
                                 else -> togglePlayPause()
                             }
@@ -5653,19 +5745,21 @@ private fun NativePlayer(
                         Key.DirectionLeft -> {
                             when {
                                 open != null -> true
-                                controlsActive -> { controlIndex = (controlIndex - 1).coerceIn(0, 5); true }
+                                controlsActive -> { controlIndex = (controlIndex - 1).coerceIn(0, if (introActive) 6 else 5); true }
                                 else -> { seekBy(-10_000); true }
                             }
                         }
                         Key.DirectionRight -> {
                             when {
                                 open != null -> true
-                                controlsActive -> { controlIndex = (controlIndex + 1).coerceIn(0, 5); true }
+                                controlsActive -> { controlIndex = (controlIndex + 1).coerceIn(0, if (introActive) 6 else 5); true }
                                 else -> { seekBy(10_000); true }
                             }
                         }
                         Key.DirectionDown -> {
                             when {
+                                // The credits card owns the screen; do not reopen the OSD over it.
+                                playNext != null -> true
                                 open == PlayerMenu.Quality -> {
                                     menuIndex = (menuIndex + 1).coerceAtMost(qualityChoices.lastIndex.coerceAtLeast(0))
                                     true
@@ -5983,6 +6077,18 @@ private fun NativePlayer(
                         "QUALITY  ${(activeHeight ?: currentQuality)?.let(::heightLabel) ?: "AUTO"}",
                         focused = controlsActive && controlIndex == 5,
                     ) { openQualityMenu() }
+                    if (introActive) {
+                        OnVideoPill(
+                            "SKIP INTRO",
+                            focused = controlsActive && controlIndex == 6,
+                        ) {
+                            intro?.let {
+                                android.util.Log.i("IvriirDiag", "skip-intro to=${it.endMs + 300}ms")
+                                exoPlayer.seekTo(it.endMs + 300)
+                                bump()
+                            }
+                        }
+                    }
                 }
 
                 // Footer: live status on the left, the remote legend on the right.

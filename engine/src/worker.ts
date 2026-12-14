@@ -507,6 +507,94 @@ function json(data: unknown, status = 200): Response {
   })
 }
 
+// ---------------------------------------------------------------- intro segments
+
+interface IntroSegment {
+  startMs: number
+  endMs: number
+  confidence: number | null
+}
+
+interface IntroPayload {
+  imdbId: string | null
+  intro: IntroSegment | null
+  recap: IntroSegment | null
+  outro: IntroSegment | null
+  noIntro: boolean
+  noRecap: boolean
+  noOutro: boolean
+  source: 'introdb' | 'none'
+}
+
+// A day is enough: IntroDB timestamps change rarely, and a miss should retry reasonably soon.
+const INTRO_TTL_MS = 24 * 60 * 60_000
+
+/**
+ * IntroDB (community intro/recap/outro timestamps). Reads are anonymous and take an IMDb id;
+ * TMDB is the only id this app has, so map once via TMDB external_ids and cache the normalized
+ * result in D1. Every failure path returns a truthful empty payload, never an invented window.
+ */
+async function fetchIntro(
+  env: Env,
+  tmdb: number,
+  type: string,
+  season: number,
+  episode: number,
+): Promise<IntroPayload> {
+  const none: IntroPayload = {
+    imdbId: null,
+    intro: null,
+    recap: null,
+    outro: null,
+    noIntro: false,
+    noRecap: false,
+    noOutro: false,
+    source: 'none',
+  }
+  if (!env.TMDB_API_KEY) return none
+  try {
+    const extRes = await fetch(
+      `https://api.themoviedb.org/3/${type}/${tmdb}/external_ids?api_key=${env.TMDB_API_KEY}`,
+      { signal: AbortSignal.timeout(8000) },
+    )
+    if (!extRes.ok) return none
+    const ext = (await extRes.json()) as { imdb_id?: string | null }
+    const imdb = (ext.imdb_id ?? '').trim()
+    if (!imdb) return none
+
+    const url = new URL('https://api.introdb.app/segments')
+    url.searchParams.set('imdb_id', imdb)
+    if (type === 'tv') {
+      url.searchParams.set('season', String(season))
+      url.searchParams.set('episode', String(episode))
+    }
+    const res = await fetch(url.toString(), { signal: AbortSignal.timeout(8000) })
+    if (!res.ok) return { ...none, imdbId: imdb }
+    const body = (await res.json()) as Record<string, unknown>
+    const segment = (value: unknown): IntroSegment | null => {
+      if (!value || typeof value !== 'object') return null
+      const s = value as Record<string, unknown>
+      const startMs = Number(s.start_ms)
+      const endMs = Number(s.end_ms)
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return null
+      const confidence = Number(s.confidence)
+      return { startMs, endMs, confidence: Number.isFinite(confidence) ? confidence : null }
+    }
+    return {
+      imdbId: imdb,
+      intro: segment(body.intro),
+      recap: segment(body.recap),
+      outro: segment(body.outro),
+      noIntro: body.no_intro === true,
+      noRecap: body.no_recap === true,
+      noOutro: body.no_outro === true,
+      source: 'introdb',
+    }
+  } catch {
+    return none
+  }
+}
+
 /** The catalogue rows the TV home screen shows; coverage is measured against these. */
 const ROW_SPECS = [
   { id: 'trending', title: 'Trending this week', path: '/trending/all/week' },
@@ -1357,6 +1445,45 @@ export default {
       } catch (err) {
         return json({ error: String(err).slice(0, 120) }, 502)
       }
+    }
+
+    // Intro/recap/outro timestamps for the player's Skip Intro and credits-time Next Episode
+    // controls. TMDB id in (the app's id), IntroDB behind the scenes; cached in D1.
+    if (pathname === '/v1/intro') {
+      const params = new URL(request.url).searchParams
+      const tmdb = Number(params.get('tmdb'))
+      const type = params.get('type') === 'tv' ? 'tv' : 'movie'
+      const season = type === 'tv' ? Number(params.get('season') ?? '1') || 1 : 0
+      const episode = type === 'tv' ? Number(params.get('episode') ?? '1') || 1 : 0
+      if (!Number.isFinite(tmdb) || tmdb <= 0) return json({ error: 'tmdb required' }, 400)
+
+      const row = await env.DB.prepare(
+        `SELECT payload, checked_at FROM intro_cache
+          WHERE tmdb_id = ? AND media_type = ? AND season = ? AND episode = ?`,
+      )
+        .bind(tmdb, type, season, episode)
+        .first<{ payload: string; checked_at: string }>()
+      if (row) {
+        const checked = Date.parse(row.checked_at.replace(' ', 'T') + 'Z')
+        if (Number.isFinite(checked) && Date.now() - checked < INTRO_TTL_MS) {
+          try {
+            return json(JSON.parse(row.payload))
+          } catch {
+            // corrupt cache row: fall through and refetch
+          }
+        }
+      }
+
+      const payload = await fetchIntro(env, tmdb, type, season, episode)
+      await env.DB.prepare(
+        `INSERT INTO intro_cache (tmdb_id, media_type, season, episode, payload, checked_at)
+         VALUES (?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(tmdb_id, media_type, season, episode)
+         DO UPDATE SET payload = excluded.payload, checked_at = excluded.checked_at`,
+      )
+        .bind(tmdb, type, season, episode, JSON.stringify(payload))
+        .run()
+      return json(payload)
     }
 
     // Play target: which backend/embed to hand the player, gated on health.
