@@ -51,6 +51,19 @@ CREATE TABLE IF NOT EXISTS backend_state (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Title capability (migration 006): does a backend HAVE the title, independent of where it
+-- plays (vixsrc URLs are device-minted/IP-bound, so availability is a catalogue fact).
+CREATE TABLE IF NOT EXISTS title_capability (
+  tmdb_id INTEGER NOT NULL,
+  media_type TEXT NOT NULL,
+  backend TEXT NOT NULL,
+  available INTEGER NOT NULL DEFAULT 0,
+  checked_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (tmdb_id, media_type, backend)
+);
+CREATE INDEX IF NOT EXISTS idx_title_capability_lookup
+  ON title_capability(tmdb_id, media_type, checked_at DESC);
+
 -- Stream cache: resolved HLS URLs from the free runner (the Worker cannot fetch these itself;
 -- vidrift's origin rejects its TLS fingerprint). Clients play these directly with Media3.
 -- Keyed per EPISODE for TV: a live HLS URL serves exactly one episode. Movies use the 0/0

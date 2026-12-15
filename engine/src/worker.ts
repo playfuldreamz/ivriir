@@ -25,6 +25,31 @@ interface Env {
   BROWSER: Fetcher
 }
 
+/**
+ * SQLite datetime('now') format in UTC (YYYY-MM-DD HH:MM:SS).
+ *
+ * Ingest used `new Date().toISOString()` (T/Z format) while cron defaults use datetime('now');
+ * mixing them broke lexicographic comparisons against `datetime('now', '-24 hours')` and the
+ * `checked_at` index range scans. All checked_at writes must use this format.
+ */
+function sqliteNow(): string {
+  return new Date().toISOString().slice(0, 19).replace('T', ' ')
+}
+
+/** Drop probe/backend history older than this. Keeps D1 small and bounds index maintenance. */
+const HISTORY_RETENTION_DAYS = 30
+
+async function pruneHistory(env: Env): Promise<void> {
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM probe_history WHERE checked_at < datetime('now', ?)").bind(
+      `-${HISTORY_RETENTION_DAYS} days`,
+    ),
+    env.DB.prepare("DELETE FROM backend_history WHERE checked_at < datetime('now', ?)").bind(
+      `-${HISTORY_RETENTION_DAYS} days`,
+    ),
+  ])
+}
+
 interface ProviderEntry {
   id: string
   name: string
@@ -894,7 +919,7 @@ export default {
         return json({ error: 'results[] or backends[] or streams[] required' }, 400)
       }
 
-      const now = new Date().toISOString()
+      const now = sqliteNow()
       const valid = (Array.isArray(incoming) ? incoming : []).filter(
         (r) => typeof r.provider === 'string' && r.provider.length > 0,
       )
@@ -2448,6 +2473,7 @@ export default {
     await runL0(env)
     await runDeep(env)
     await recomputeStates(env)
+    await pruneHistory(env)
     // Keep the resolution pipeline alive even if GitHub's scheduler does not.
     ctx.waitUntil(kickRunner(env))
   },

@@ -110,3 +110,51 @@ def test_energy_vad_synthetic(tmp_path: Path):
     assert len(segs) == 4, segs
     assert abs(segs[0].start_ms - 1000) <= 60
     assert abs(segs[2].start_ms - 5000) <= 60
+
+
+def test_calibration_fields_false_pass_reject():
+    ok = base.calibration_fields("pass", -95.0, -100.0)
+    assert ok["offset_error_ms"] == 5.0
+    assert ok["false_pass"] is False and ok["false_reject"] is False
+    fp = base.calibration_fields("pass", -1400.0, 0.0)
+    assert fp["false_pass"] is True and fp["false_reject"] is False
+    fr = base.calibration_fields("insufficient", None, 0.0)
+    assert fr == {}  # no offset estimate -> no calibration verdict
+    assert base.calibration_fields("fail", -80.0, 0.0)["false_reject"] is True
+
+
+def test_offline_analyze_via_wav_and_vtt(tmp_path: Path):
+    import json
+    sr = base.SAMPLE_RATE
+    dur = 30.0
+    n = int(sr * dur)
+    x = np.zeros(n, dtype=np.float64)
+    rng = np.random.default_rng(11)
+    starts = [1.0 + 2.0 * i for i in range(13)]
+    for t0 in starts:
+        i0 = int(t0 * sr)
+        i1 = i0 + int(0.4 * sr)
+        x[i0:i1] = rng.normal(0, 3000, i1 - i0)
+    wav = tmp_path / "a.wav"
+    with wave.open(str(wav), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+        w.writeframes(np.clip(x, -32768, 32767).astype("<i2").tobytes())
+    # cues 350ms late, enough windows: duration 30s -> analyze adapts windows to 2? use 60s? 30s yields window ~15s stride 7.5 -> 2 windows
+    vtt = tmp_path / "s.vtt"
+    lines = ["WEBVTT", ""]
+    for i, t0 in enumerate(starts):
+        s = t0 + 0.35
+        e = s + 0.4
+        lines += [f"00:00:{s:06.3f} --> 00:00:{e:06.3f}" if s < 60 else "", f"cue {i}", ""]
+    vtt.write_text("\n".join(lines), encoding="utf-8")
+    args = type("A", (), dict(
+        out=str(tmp_path / "out"), vtt=str(vtt), audio=str(wav), offline_title="synthetic",
+        vad="energy", search_ms=5000, window_seconds=10.0, label_offset_ms=-350.0,
+    ))()
+    res = base.run_offline(args)
+    rec = res["records"][0]
+    assert rec["status"] == "measured", rec
+    assert abs(rec["offset_ms"] - (-350.0)) <= 80, rec
+    assert rec["ground_truth_offset_ms"] == -350.0
+    data = json.loads((tmp_path / "out" / "baseline.json").read_text(encoding="utf-8"))
+    assert data["summary"]["calibration_counts"]["labelled"] == 1

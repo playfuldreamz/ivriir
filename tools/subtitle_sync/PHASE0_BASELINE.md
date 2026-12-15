@@ -1,6 +1,6 @@
 # Phase 0 subtitle-sync baseline - initial run (2026-12-15)
 
-Tool: `tools/subtitle_sync/baseline.py` (fixes/deps in `README.md`, unit tests 7 passed).
+Tool: `tools/subtitle_sync/baseline.py` (fixes/deps in `README.md`, unit tests 9 passed; offline `--vtt`/`--audio` + labelled calibration `--label-offset-ms` added after the initial slice).
 Command: `python tools/subtitle_sync/baseline.py --out qa/runs/subtitle-sync-phase0 --max-seconds 300 --only 603,27205,155,1399 --window-seconds 60`.
 
 - Scope of this initial slice: 4 of 25 canary titles, 300 s audio clips from the first cached

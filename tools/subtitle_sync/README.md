@@ -47,9 +47,23 @@ Use `--only 603,27205` for a subset, `--max-seconds 0` for full streams, `--vad 
 `Origin` headers; `extract_audio` adds them automatically. Some cached cinesrc URLs are stale
 (HTTP 5xx) — the harness tries the next candidate and records `no_audio`.
 
+## Offline / embedded tracks + labelled calibration
+
+```powershell
+# prepare your own 16 kHz mono WAV from any captured audio (e.g. a device-minted vixsrc rendition)
+& $ffmpeg -i input.mkv -vn -ac 1 -ar 16000 -c:a pcm_s16le audio.wav
+& $py tools/subtitle_sync/baseline.py --out qa/runs/subtitle-sync-offline --vtt track.vtt --audio audio.wav --offline-title "title ? embedded track" --label-offset-ms -350
+```
+
+This analyzes a local VTT/WAV pair (e.g. vixsrc embedded dialogue-only / CC captured from a device
+mint) with the same estimator. `--label-offset-ms` adds simple labelled calibration fields
+(`offset_error_ms`, `false_pass` / `false_reject` vs the gate) and summary counts; canary entries
+may carry `ground_truth_offset_ms` / `ground_truth_slope_ms_per_min` for a labelled sweep.
+
 ## Phase 0 limits (explicit)
 
-- Only the side-loaded vidrift English track is automated. vixsrc's embedded renditions
+- The default canary loop automates only the side-loaded vidrift English track; embedded vixsrc
+  renditions can be analyzed offline via `--vtt`/`--audio` but are not auto-captured yet. vixsrc's embedded renditions
   (dialogue-only / CC / forced) are device-minted with an IP-bound short-lived token, so the
   engine/host cannot fetch them; they need a device-mint hook or offline VTT/audio inputs
   (Phase 0/1). Until then this baseline covers one of the three candidate classes.

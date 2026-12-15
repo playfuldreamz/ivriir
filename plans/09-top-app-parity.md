@@ -540,3 +540,25 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   calibration, and licensing review remain open. Local VTT/audio under gitignored
   `qa/runs/subtitle-sync-phase0/`; no signed URLs committed. Capability index check: 126 entry
   points up to date (tool lives under `Ivriir/tools/subtitle_sync/`).
+
+- D1 analytics history normalization + retention (2026-12-15, code committed, deploy pending
+  user request): `engine/src/worker.ts` ingest used `new Date().toISOString()` (T/Z) while cron
+  rows default to `datetime('now')` (space format) and queries compare `checked_at >=
+  datetime('now', '-24 hours')` / '-7 days'; mixed formats broke lexicographic comparisons and
+  index range scans (test reproduces old ISO row wrongly included). Added `sqliteNow()` used for
+  ingest `checked_at`, `HISTORY_RETENTION_DAYS=30` + `pruneHistory(env)` in scheduled cron
+  (deletes probe_history/backend_history older than 30 days); migration
+  `engine/migrations/009-history-normalize-retention.sql` normalizes legacy ISO `checked_at` in
+  probe_history/backend_history/stream_cache/stream_variants/title_capability/origin_sample/
+  intro_cache; added missing `title_capability` table to `engine/schema.sql` (schema drift from
+  migration 006). Tests: new `tools/probe/tests/test_engine_history.py` (3 SQLite tests);
+  `pytest tools/probe/tests tools/subtitle_sync/test_baseline.py -q` -> 70 passed, 1 skipped;
+  `pnpm run typecheck` clean. Not deployed/migrated remotely (no user deploy request; deploy
+  pending).
+- Subtitle-sync Phase 0 harness follow-up (2026-12-15): added offline mode `--vtt`/`--audio`
+  for embedded/device-captured tracks with `--offline-title` and `--label-offset-ms` weighted
+  calibration (`offset_error_ms`, `false_pass`/`false_reject`, summary calibration counts; canary
+  entries also accept ground_truth fields). `tools/subtitle_sync/test_baseline.py` now 9 tests
+  passed (adds calibration and offline WAV+VTT end-to-end); README/PHASE0_BASELINE updated.
+  Embedded vixsrc auto-capture, populated labels/full-runtime 25-title sweep and licensing review
+  remain open.

@@ -411,6 +411,23 @@ def analyze_alignment(
     }
 
 
+
+def calibration_fields(gate_estimate: str, offset_ms, ground_truth_offset_ms) -> dict:
+    """Simple labelled calibration: does the estimator agree with labelled truth, and did the gate
+    pass/fail match that agreement? (Phase 0 ?10.2)"""
+    if ground_truth_offset_ms is None or offset_ms is None:
+        return {}
+    err = round(float(offset_ms) - float(ground_truth_offset_ms), 1)
+    accurate = abs(err) <= 150.0
+    estimated_pass = gate_estimate == "pass"
+    return {
+        "ground_truth_offset_ms": float(ground_truth_offset_ms),
+        "offset_error_ms": err,
+        "false_pass": bool(estimated_pass and not accurate),
+        "false_reject": bool(not estimated_pass and accurate),
+    }
+
+
 def extract_audio(
     ffmpeg_exe: str,
     candidate: dict,
@@ -496,6 +513,65 @@ def play_url(engine: str, spec: TitleSpec) -> str:
             f"&season={spec.season}&episode={spec.episode}"
         )
     return f"{base}/v1/play?id={spec.id}&type=movie"
+
+
+def run_offline(args: argparse.Namespace) -> dict:
+    """Analyze an explicit --vtt + --audio pair (e.g. vixsrc embedded VTT captured offline)."""
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    vtt_path = Path(args.vtt)
+    audio_path = Path(args.audio)
+    cues = parse_vtt(vtt_path.read_text(encoding="utf-8", errors="replace"))
+    pcm = read_wav_mono16(str(audio_path))
+    duration_ms = len(pcm) / SAMPLE_RATE * 1000.0
+    activity, vad_used = vad_activity(pcm, args.vad)
+    speech_segments = activity_to_segments(activity)
+    res = analyze_alignment(
+        cues, speech_segments, duration_ms, search_ms=args.search_ms,
+        window_seconds=args.window_seconds,
+    )
+    rec = {
+        "id": 0,
+        "type": "offline",
+        "season": 0,
+        "episode": 0,
+        "title": args.offline_title,
+        "status": res["status"],
+        "subtitle_source": "offline-vtt",
+        "subtitle_host": "-",
+        "subtitle_sha256": short_hash(str(vtt_path)),
+        "audio_backend": "offline-wav",
+        "audio_host": "-",
+        "audio_sha256": short_hash(str(audio_path)),
+        "analyzed_duration_s": round(duration_ms / 1000.0, 1),
+        "vad": vad_used,
+        "speech_fraction": round(activity.mean(), 3) if len(activity) else 0.0,
+        "speech_segments": len(speech_segments),
+        **{k: v for k, v in res.items() if k != "status"},
+    }
+    if args.label_offset_ms is not None:
+        rec.update(calibration_fields(rec.get("gate_estimate", "insufficient"), rec.get("offset_ms"), args.label_offset_ms))
+    summary = {
+        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "engine": "offline",
+        "canary_total": 1,
+        "measured": 1 if rec["status"] == "measured" else 0,
+        "gate_counts": {rec.get("gate_estimate", "insufficient"): 1},
+        "estimated_gate_fail_rate": None,
+        "max_seconds": 0,
+        "search_ms": args.search_ms,
+        "window_seconds": args.window_seconds,
+        "vad_requested": args.vad,
+        "backends": ["offline"],
+        "calibration_counts": {
+            "labelled": 1 if args.label_offset_ms is not None else 0,
+            "false_pass": 1 if rec.get("false_pass") else 0,
+            "false_reject": 1 if rec.get("false_reject") else 0,
+        },
+    }
+    (out_dir / "baseline.json").write_text(json.dumps({"summary": summary, "records": [rec]}, indent=2), encoding="utf-8")
+    print(json.dumps({"summary": summary, "record": rec}, indent=2))
+    return {"summary": summary, "records": [rec]}
 
 
 def run(args: argparse.Namespace) -> dict:
@@ -616,9 +692,14 @@ def run(args: argparse.Namespace) -> dict:
                         **{k: v for k, v in res.items() if k not in ("status",)},
                     }
                 )
-                if spec.ground_truth_offset_ms is not None and res.get("offset_ms") is not None:
-                    rec["ground_truth_offset_ms"] = spec.ground_truth_offset_ms
-                    rec["offset_error_ms"] = round(res["offset_ms"] - spec.ground_truth_offset_ms, 1)
+                if spec.ground_truth_offset_ms is not None:
+                    rec.update(
+                        calibration_fields(
+                            rec.get("gate_estimate", "insufficient"),
+                            rec.get("offset_ms"),
+                            spec.ground_truth_offset_ms,
+                        )
+                    )
                 if spec.ground_truth_slope_ms_per_min is not None and res.get("slope_ms_per_min") is not None:
                     rec["ground_truth_slope_ms_per_min"] = spec.ground_truth_slope_ms_per_min
                     rec["slope_error_ms_per_min"] = round(
@@ -650,6 +731,12 @@ def run(args: argparse.Namespace) -> dict:
     for r in measured:
         g = r.get("gate_estimate") or "insufficient"
         gate_counts[g] = gate_counts.get(g, 0) + 1
+    labelled = [r for r in records if "offset_error_ms" in r and r.get("gate_estimate") in ("pass", "fail")]
+    calib = {
+        "labelled": len(labelled),
+        "false_pass": sum(1 for r in labelled if r.get("false_pass")),
+        "false_reject": sum(1 for r in labelled if r.get("false_reject")),
+    }
     summary = {
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "engine": args.engine,
@@ -659,6 +746,7 @@ def run(args: argparse.Namespace) -> dict:
         "estimated_gate_fail_rate": round(
             gate_counts["fail"] / len(measured), 3
         ) if measured else None,
+        "calibration_counts": calib,
         "max_seconds": args.max_seconds,
         "search_ms": args.search_ms,
         "window_seconds": args.window_seconds,
@@ -745,8 +833,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--window-seconds", type=float, default=60.0)
     ap.add_argument("--vad", choices=("auto", "webrtc", "energy"), default="auto")
     ap.add_argument("--keep-audio", action="store_true")
+    ap.add_argument("--vtt", default="", help="offline mode: VTT file path")
+    ap.add_argument("--audio", default="", help="offline mode: 16kHz mono s16 WAV path")
+    ap.add_argument("--offline-title", default="offline")
+    ap.add_argument("--label-offset-ms", type=float, default=None)
     args = ap.parse_args(argv)
-    run(args)
+    if args.vtt or args.audio:
+        if not (args.vtt and args.audio):
+            ap.error("--vtt and --audio must be provided together")
+        run_offline(args)
+    else:
+        run(args)
     return 0
 
 
