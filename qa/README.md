@@ -49,6 +49,23 @@ python qa/verify_run.py qa/runs/<ts>
 
 `verify_run.py` exits non-zero and prints the exact violation when a run is not acceptance-grade.
 
+### P6 breadth table (QA sweep on the emulator)
+
+QA sweeps belong on `emulator-5554` (the living-room TV is final hardware sign-off only; running
+`app_flow.py` on it pm-clears the app data). The published P6 table lives at
+[`P6-BREADTH.md`](P6-BREADTH.md); regenerate it with:
+
+```powershell
+python qa/p6_breadth.py --serial emulator-5554
+# resume/rebuild from an existing run directory (skips cases that already have report.json)
+python qa/p6_breadth.py --serial emulator-5554 --out qa/runs/p6-breadth-<ts> --reuse
+```
+
+Each case is a clean `app_flow.py --allow-short --soak-seconds 25` child run; the table records
+the engine ladder (`/v1/play` variants + guaranteedRung), decoded `rend=`, source backend, switch
+outcome, incidents and the raw child `report.json` path. The emulator has no UHD decoder: 4K decode
+is TV sign-off evidence, while the ladder column shows engine 2160 availability.
+
 ## What a run directory must contain
 
 | file | meaning |

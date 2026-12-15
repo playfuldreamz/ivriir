@@ -240,13 +240,24 @@ def card_index_at(xml: str, rows: list[tuple[str, int | None, int, int]]) -> int
     focused = [r for _, r, f in rects if f]
     if not focused:
         return None
+    # The search field itself is an EditText whose own text equals the query (e.g. the query
+    # "Bad Day" while a right-column result is also "Bad Day"). Its centre is near that right
+    # column, so without this check the focused FIELD was mistaken for result card 1 and the
+    # helper pressed LEFT instead of DOWN (measured 2026-12-15 p6 breadth trial). A focused
+    # result card is an empty-text View/Button whose children carry the title.
+    focused_nodes = [(t, r) for t, r, f in rects if f]
+    if focused_nodes and all(t.strip() for t, _ in focused_nodes):
+        return None
     for i, (title, year, x, y) in enumerate(rows):
         want = norm(title)
         for text, rect, _ in rects:
             if norm(text) != want:
                 continue
             cx, cy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
-            if abs(cx - x) > 220:  # the twin sits in the other column
+            # Match the title's LEFT edge (rows store x = left), not its centre: a long title
+            # is ~450 px wide and its centre then sits >220 px from the left edge, which made
+            # card_index_at return None for focused long-titled cards (Demon Slayer p6 trial).
+            if abs(rect[0] - x) > 80:  # the twin sits in the other column
                 continue
             for fx1, fy1, fx2, fy2 in focused:
                 if fx1 - 8 <= cx <= fx2 + 8 and fy1 - 8 <= cy <= fy2 + 8:
@@ -302,17 +313,21 @@ class Runner:
 
     def dump(self) -> str:
         """Fresh uiautomator XML (dump can fail and leave the previous file in place)."""
-        for _ in range(3):
+        # API 28 uiautomator intermittently answers "null root node" / "could not get idle state"
+        # while the screen is loading; 3 quick retries sometimes all landed in the same busy window
+        # and callers then mistook "" for "no card focused" (pushing focus down a row). Retry
+        # longer, with a short backoff, and only return XML that parses as a full hierarchy.
+        for attempt in range(6):
             self.adb("shell", "rm", "-f", "/sdcard/qa.xml")
             out = self.adb("shell", "uiautomator", "dump", "/sdcard/qa.xml", timeout=90)
             if "dumped" not in out.lower():
-                time.sleep(1.0)
+                time.sleep(0.5 + 0.3 * attempt)
                 continue
             xml = self.adb("shell", "cat", "/sdcard/qa.xml", timeout=60)
             if xml.strip().startswith("<?xml") and "</hierarchy>" in xml:
                 return xml
-            time.sleep(1.0)
-        self.log.append("dump failed after 3 attempts")
+            time.sleep(0.5 + 0.3 * attempt)
+        self.log.append("dump failed after 6 attempts")
         return ""
 
     def texts(self) -> list[str]:
@@ -455,11 +470,18 @@ def launch_search(r: Runner) -> None:
 def _focus_and_open(r: Runner, rows, pos, idx: int, title: str) -> bool:
     """Move grid focus onto card `idx`, prove it geometrically, then press ENTER."""
     tr, tc = pos[idx]
-    for _attempt in range(10):
-        cur = card_index_at(r.dump(), rows)
+    for _attempt in range(12):
+        xml = r.dump()
+        if not xml:
+            # A failed dump is NOT "nothing focused": never press a direction key on no evidence.
+            r.log.append("focus dump failed; retrying without moving")
+            time.sleep(0.5)
+            continue
+        cur = card_index_at(xml, rows)
         if cur == idx:
             break
         if cur is None:
+            # Field still focused after the IME closed: the app moves DOWN into result 0.
             r.key(20, wait=0.9)
             continue
         cr, cc = pos[cur]
@@ -471,7 +493,14 @@ def _focus_and_open(r: Runner, rows, pos, idx: int, title: str) -> bool:
             r.key(21, wait=0.8)
         else:
             r.key(22, wait=0.8)
-    if card_index_at(r.dump(), rows) != idx:
+    confirmed = False
+    for _try in range(4):
+        xml = r.dump()
+        if xml and card_index_at(xml, rows) == idx:
+            confirmed = True
+            break
+        time.sleep(0.4)
+    if not confirmed:
         return False
     r.shot("02_result_focused")
     r.key(23, wait=0.9)
@@ -480,7 +509,9 @@ def _focus_and_open(r: Runner, rows, pos, idx: int, title: str) -> bool:
 
 
 def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int, year: int | None = None) -> None:
-    r.require("RESULTS", "search screen with results")
+    # G1 made the empty Search screen show Recent/placeholder with NO "N RESULTS" count until a
+    # query is typed (formerly a default query populated results on entry), so RESULTS can only be
+    # required AFTER typing, not before.
 
     # Field is empty thanks to pm clear; type once and verify from the visible text.
     typed = False
@@ -519,6 +550,7 @@ def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int, year
     if not found:
         r.shot("results-missing")
         raise AssertionError(f"results never showed {title!r}; screen={r.texts()[:8]}")
+    r.require("RESULTS", "search screen with results")
     time.sleep(1.0)
     r.shot("results")
     # The leanback IME can swallow the D-pad even when dumpsys reports it hidden (measured: six
@@ -527,22 +559,21 @@ def search_and_open(r: Runner, query: str, title: str, tmdb: int, row: int, year
     for attempt in range(3):
         r.key(4, wait=1.5)
         vis = r.texts()
-        if on_results(vis):
+        # RESULTS can be visible behind the leanback keyboard, so also require the IME to be
+        # hidden; otherwise focus never reaches the grid and the next key lands in the keyboard.
+        if on_results(vis) and not r.ime_shown():
             break
-        r.log.append(f"back {attempt + 1} left Search ({vis[:3]}); reopening and retyping")
-        launch_search(r)
-        r.adb("shell", "input", "text", query.replace(" ", "%s"))
-        time.sleep(2.5)
+        if not on_results(vis):
+            r.log.append(f"back {attempt + 1} left Search ({vis[:3]}); reopening and retyping")
+            launch_search(r)
+            r.adb("shell", "input", "text", query.replace(" ", "%s"))
+            time.sleep(2.5)
+        else:
+            r.log.append(f"back {attempt + 1}: IME still shown; BACK again")
     if not on_results(r.texts()):
         raise AssertionError(f"not on Search after IME recovery; screen={r.texts()[:6]}")
-
-    # BACK already hands focus to the first result on the TV. An unconditional DOWN skipped to
-    # row 2 and opened the wrong same-name card (measured AFTMM 2026-12-13: "From" and the 2026
-    # Odyssey). Only press DOWN when the field still holds focus.
-    _xml = r.dump()
-    _rows = result_rows(_xml)
-    if card_index_at(_xml, _rows) is None:
-        r.key(20, wait=1.0)
+    # _focus_and_open moves DOWN from the still-focused field into result 0 when needed; it
+    # never guesses from a failed dump (see the p6 breadth trial, 2026-12-15).
 
     # Row identity = (title, year) from the rendered grid; movement is grid-aware (row/column).
     # Two different films can share a title AND a year (measured: two 'The Odyssey' 2026 entries), so

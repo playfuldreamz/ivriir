@@ -56,6 +56,8 @@ qa/pc-emulator/*
 # QA tooling that MUST ship: the testing contract and its verifier.
 !qa/verify_run.py
 !qa/sweep.py
+!qa/p6_breadth.py
+!qa/P6-BREADTH.md
 
 # Harness stdout captured by the shell while running a case. These are transient (one per attempt,
 # ~150 of them after a long session); the run DIRECTORY under qa/runs/ is the evidence that counts.

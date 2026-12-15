@@ -287,7 +287,28 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   failed; leave mid-poll -> no failure log; normal GoT PLAY regression `play tap` 39.349 ->
   `premint hit` 40.271 -> `firstFrame ttffMs=3517` -> `rend=1920x1080` state=3. Build
   `assembleRelease` exit 0. No playback/visual code change beyond the Detail resolve effect.
-- Next queue: P6 breadth table; 7movies fallback; G6 follow-ups (self-hosted runner /
-  `requestTitle` on search, parked WebView memory/release policy, vixsrc token reuse). Remaining
-  TV-only gaps: G4 kids/PIN flows re-run on hardware (clean data), G5 subtitle/audio menu depth on
-  TV, G7 TalkBack on a device that has it.
+- P6 breadth table (2026-12-15, gk108 `280419c`, emulator-5554): `qa/p6_breadth.py` updated
+  (dynamic uncached classics + current engine-covered movies, `--serial` default emulator per QA
+  contract, `--reuse`, ladder/decode/source/switch columns, TABLE.md) and published as
+  `qa/P6-BREADTH.md` with raw run dirs `qa/runs/p6-breadth-20261215/` (9 cases, real app flow
+  `--allow-short` 25 s soak, 720p down-switch; manifest cases.json). Results: 5 uncached classics
+  (Pulp Fiction, Fight Club, GoodFellas, Se7en, The Silence of the Lambs) all PASS via device
+  vidfast-direct pre-mint (4 at 1920x1080, Silence 1328x720; engine ladder `none (device-only)` -
+  no /v1/request needed; 0 incidents). 4 cached engine movies all decoded 1920x1080 cinesrc
+  (ladder `720/1080`, g=1080 or g=720; no portable 2160 in sample): Demon Slayer PASS,
+  Clayface PASS; Avengers: Doomsday FAIL on 720 switch only (cinesrc source is a 1:00 countdown
+  promo clip "is not out until December 18, 2026" that ended during switch, playback 1080p clean
+  0 incidents); Bad Day FAIL on 720 switch only (healthy 1920x1080 cinesrc, 0 incidents, no
+  apply ui target=720 landed in window; `--visual` trial `qa/runs/p6-trial3` was PASS/clean 2160
+  refusal). Engine coverage snapshot at run start (perRow=20): 68 titles, 13 covered 19.1%,
+  21 device-only, playablePct 50, ladderTitles 22, with1080Titles 9, with2160Titles 0, q1080Pct
+  13.2, q2160Pct 0. Harness fixes shipped with it: `app_flow.py` requires RESULTS after typing
+  (G1 empty Search), 6 dump retries + no directional key on failed dump, card_index_at ignores
+  focused EditText query text, matches title LEFT edge (long titles), IME-hidden check; `qa/test_nav.py`
+  5/5 OK; `py_compile` OK. Emulator-only + no UHD decoder (4K is TV sign-off evidence); TV
+  AFTMM untouched on gk107. `qa/p6_breadth.py` + `qa/P6-BREADTH.md` tracked via .gitignore
+  negations and qa/README section.
+- Next queue: 7movies fallback; G6 follow-ups (self-hosted runner / `requestTitle` on search,
+  parked WebView memory/release policy, vixsrc token reuse). Remaining TV-only gaps: G4 kids/PIN
+  flows re-run on hardware (clean data), G5 subtitle/audio menu depth on TV, G7 TalkBack on a
+  device that has it; install gk108 on next TV pass.
