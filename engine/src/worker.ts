@@ -1424,23 +1424,115 @@ export default {
       const q = new URL(request.url).searchParams.get('q')?.trim() ?? ''
       if (q.length < 2) return json({ error: 'q required (min 2 chars)' }, 400)
       try {
-        const res = await fetch(`https://7movies.ws/api/search?q=${encodeURIComponent(q)}`, {
-          headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
-          signal: AbortSignal.timeout(10_000),
-        })
-        if (!res.ok) return json({ error: `upstream ${res.status}` }, 502)
-        const body = (await res.json()) as {
-          results?: Array<Record<string, unknown>>
+        type SearchItem = {
+          tmdbId: number
+          title: string
+          year: string | null
+          type: string
+          rating: number | null
+          poster: string | null
+          description: string | null
+          popularity?: number
         }
-        const items = (body.results ?? []).slice(0, 40).map((r) => ({
-          tmdbId: r.id,
-          title: r.title ?? r.name,
-          year: r.year ?? null,
-          type: r.mediaType ?? 'movie',
-          rating: r.rating ?? null,
-          poster: r.poster ?? null,
-          description: r.description ?? null,
-        }))
+        // Two sources in parallel: the aggregator upstream (its own catalogue) and TMDB
+        // multi-search. The upstream alone missed the canonical title: "game of thrones" returned
+        // 12 documentaries/specials and not the 2011 series (tmdb 1399), so the app listed
+        // spinoffs first and could not open the show (measured 2026-12-14).
+        const key = env.TMDB_API_KEY
+        const upstreamP: Promise<SearchItem[]> = fetch(
+          `https://7movies.ws/api/search?q=${encodeURIComponent(q)}`,
+          {
+            headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+            signal: AbortSignal.timeout(10_000),
+          },
+        ).then(async (res): Promise<SearchItem[]> => {
+          if (!res.ok) throw new Error(`upstream ${res.status}`)
+          const body = (await res.json()) as { results?: Array<Record<string, unknown>> }
+          return (body.results ?? []).slice(0, 40).map((r) => ({
+            tmdbId: Number(r.id),
+            title: String(r.title ?? r.name ?? ''),
+            year: r.year == null ? null : String(r.year),
+            type: String(r.mediaType ?? 'movie'),
+            rating: (r.rating as number | null) ?? null,
+            poster: (r.poster as string | null) ?? null,
+            description: (r.description as string | null) ?? null,
+          }))
+        }).catch(() => [] as SearchItem[])
+
+        const tmdbP: Promise<SearchItem[]> = key
+          ? fetch(
+              `https://api.themoviedb.org/3/search/multi?api_key=${key}&language=en-US&include_adult=false&page=1&query=${encodeURIComponent(q)}`,
+              { signal: AbortSignal.timeout(8000) },
+            ).then(async (res): Promise<SearchItem[]> => {
+              if (!res.ok) return []
+              const body = (await res.json()) as { results?: Array<Record<string, unknown>> }
+              return (body.results ?? [])
+                .filter((r) => r.media_type === 'movie' || r.media_type === 'tv')
+                .map((r) => {
+                  const date = String(r.release_date ?? r.first_air_date ?? '')
+                  return {
+                    tmdbId: Number(r.id),
+                    title: String(r.title ?? r.name ?? ''),
+                    year: date ? date.slice(0, 4) : null,
+                    type: String(r.media_type),
+                    rating: typeof r.vote_average === 'number' ? r.vote_average : null,
+                    poster: r.poster_path ? `https://image.tmdb.org/t/p/w780${r.poster_path}` : null,
+                    description: (r.overview as string) || null,
+                    popularity: typeof r.popularity === 'number' ? r.popularity : 0,
+                  }
+                })
+            }).catch(() => [] as SearchItem[])
+          : Promise.resolve([] as SearchItem[])
+
+        const [upstream, tmdb] = await Promise.all([upstreamP, tmdbP])
+        if (!upstream.length && !tmdb.length && !key) return json({ error: 'upstream empty' }, 502)
+
+        // Merge on tmdbId+type: TMDB is canonical, upstream fills anything it lacks.
+        const merged = new Map<string, SearchItem>()
+        for (const it of [...tmdb, ...upstream]) {
+          if (!Number.isFinite(it.tmdbId) || it.tmdbId <= 0) continue
+          const k = `${it.type}:${it.tmdbId}`
+          const prev = merged.get(k)
+          if (!prev) {
+            merged.set(k, it)
+            continue
+          }
+          merged.set(k, {
+            ...prev,
+            poster: prev.poster ?? it.poster,
+            description: prev.description ?? it.description,
+            rating: prev.rating ?? it.rating,
+            year: prev.year ?? it.year,
+            popularity: Math.max(prev.popularity ?? 0, it.popularity ?? 0),
+          })
+        }
+
+        // Relevance: exact normalized title first, then prefix, then contains, then the rest;
+        // popularity and rating break ties so the canonical series/film leads its spinoffs.
+        const norm = (s: string) =>
+          s.toLowerCase().normalize('NFKD').replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim()
+        const nq = norm(q)
+        const tierOf = (it: SearchItem): number => {
+          const nt = norm(it.title)
+          if (nt === nq) return 0
+          if (nt.startsWith(nq)) return 1
+          if (nt.includes(nq)) return 2
+          return 3
+        }
+        const items = [...merged.values()]
+          .sort((a, b) => {
+            const ta = tierOf(a)
+            const tb = tierOf(b)
+            if (ta !== tb) return ta - tb
+            const pa = a.popularity ?? 0
+            const pb = b.popularity ?? 0
+            if (pa !== pb) return pb - pa
+            const ra = a.rating ?? 0
+            const rb = b.rating ?? 0
+            if (ra !== rb) return rb - ra
+            return String(b.year ?? '').localeCompare(String(a.year ?? ''))
+          })
+          .slice(0, 40)
         return json({ query: q, count: items.length, items })
       } catch (err) {
         return json({ error: String(err).slice(0, 120) }, 502)

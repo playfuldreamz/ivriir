@@ -1,0 +1,63 @@
+# Plan 09 — Top-app parity goals (Netflix / Apple TV / HBO Max)
+
+Created 2026-12-14. Seven goals, in priority order. Each has an acceptance test so "done" is
+measurable on the emulator and the Fire TV.
+
+## G1 — Search relevance (P0, S)
+Rank results so the canonical title is first: exact normalized title match > prefix > contains,
+weighted by popularity/vote count; movie/series matches over documentaries/specials of the same
+name when the query is the bare title. Add recent searches to the Search screen.
+**Acceptance:** searching "game of thrones" puts the 2011 series first; "only murders in the
+building" puts the series first; a movie query (e.g. "the dark knight") puts the film first.
+Recent searches persist across launches and can be cleared.
+
+## G2 — Discovery + Detail enrichment (P0, M)
+Detail: "More like this" (TMDB recommendations/similar), cast, genres, maturity rating, episode
+stills/descriptions, trailer entry. Home: "Because you watched…" from Continue Watching genres,
+a Top 10 row with rank badges, New badges on recently added/updated rows.
+**Acceptance:** Detail shows cast/genres/certification/similar titles; Home shows the new rows;
+artwork and text are real (no placeholder rows); navigation into each new row works with D-pad.
+
+## G3 — My List (P1, S)
+Local watchlist: add/remove from Detail (button + focus path), persisted; "My List" row on Home;
+survives app restart; remove when empty. No account needed.
+**Acceptance:** add two titles, see them in My List on Home, restart the app, still there;
+remove works; empty list hides the row.
+
+## G4 — Profiles + Kids mode (P1, M)
+Local profiles (name + avatar choice), switch from the rail; kids profile with a maturity cap
+(TMDB certification) filtering Home rows, Search results and Detail (blocked titles explain why);
+optional PIN for profile changes. Per-profile Continue Watching and saved quality.
+**Acceptance:** create a kids profile; restricted titles do not appear in rows/search and cannot
+be opened; Continue Watching is separate per profile across app restarts.
+
+## G5 — Playback polish: Skip Recap + subtitle/audio depth (P2, S–M)
+Skip Recap via IntroDB recap segments (reuse the Skip Intro screen popup); subtitle language list
+from the source plus on/off; audio description where available; check whether source tracks offer
+SDH; document gaps that are source-bound.
+**Acceptance:** a title with a recap segment shows SKIP RECAP and OK jumps past it; subtitle
+languages list matches the source; no regression to Skip Intro or the Next Episode card.
+
+## G6 — Instant start: vidfast mint latency (P2, M)
+Cut first-play 1080/4K latency from 10–27 s. Levers from the 2026-12-14 speed analysis:
+self-hosted GitHub runner for the queue (minutes → seconds), warm-on-search (queue the top
+uncached search results), persistent browser. Also revisit the session mint cache coverage.
+**Acceptance:** an uncached title that needs vidfast reaches 1080/4K in <5 s on the TV with no
+regression to the 0.2–1 s cached/vixsrc paths; zero soak incidents.
+
+## G7 — Accessibility + localisation polish (P2, S)
+TalkBack content descriptions and focus labels on rail, cards, transport pills and OSD state;
+larger-text check; consistent uppercase labels; UI strings centralised so localisation is
+possible later.
+**Acceptance:** TalkBack reads meaningful labels on every focus stop of Search → Detail → Player;
+no unlabeled icon-only controls; visual pass shows no clipping at the largest text setting.
+
+## Status
+- G1: ranking **done** (2026-12-15) — engine `/v1/search` now merges TMDB multi-search with the
+  upstream, dedupes on tmdbId+type, and ranks exact title > prefix > contains with popularity and
+  rating tie-breaks. Deployed `50a92380-e5b7-407f-a347-ebe36a9a9405`. Live: "game of thrones" →
+  Game of Thrones (tmdb 1399, tv 2011) first; "only murders in the building" → 107113 first;
+  "the dark knight" → 155 first; "breaking bad" → 1396 first. Emulator: search → first result →
+  Detail tmdb=1399. **Remaining for G1:** recent searches on the Search screen (needs its own
+  design-gate pick as a new surface).
+- G2–G7: pending
