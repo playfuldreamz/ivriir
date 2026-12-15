@@ -827,6 +827,8 @@ private fun HomeScreen(
     // "Because you watched X": personalised row from the most recent Continue Watching title.
     // Null (hidden) when there is no history or TMDB has no recommendations — never a placeholder.
     var forYou by remember { mutableStateOf<EngineApi.Row?>(null) }
+    // My List: local watchlist cards, newest first. Hidden while empty (no placeholder row).
+    var myList by remember { mutableStateOf<List<EngineApi.RowItem>>(emptyList()) }
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     val firstCard = remember { FocusRequester() }
@@ -836,7 +838,7 @@ private fun HomeScreen(
     // Rail section jumps. "top" returns to the hero; "continue" to the timetable; anything else
     // matches a catalogue row title. The target is cleared once consumed so recomposition does
     // not keep re-scrolling.
-    LaunchedEffect(scrollTarget, rows, resume, forYou) {
+    LaunchedEffect(scrollTarget, rows, resume, forYou, myList) {
         val target = scrollTarget ?: return@LaunchedEffect
         if (target == "top") {
             runCatching { listState.animateScrollToItem(0) }
@@ -844,18 +846,21 @@ private fun HomeScreen(
             return@LaunchedEffect
         }
         val fy = forYou
-        if (rows.isEmpty() && fy == null) return@LaunchedEffect
+        val ml = myList.isNotEmpty()
+        if (rows.isEmpty() && fy == null && !ml) return@LaunchedEffect
         val hasHero = rows.firstOrNull()?.items?.isNullOrEmpty() == false
         val heroOffset = if (hasHero) 1 else 0
         val resumeOffset = if (resume.isNotEmpty()) 1 else 0
+        val myListOffset = if (ml) 1 else 0
         val forYouOffset = if (fy != null) 1 else 0
         val index = when {
             target == "continue" -> if (resume.isNotEmpty()) heroOffset else -1
+            ml && target.equals("My List", ignoreCase = true) -> heroOffset + resumeOffset
             fy != null && target.equals(fy.title, ignoreCase = true) ->
-                heroOffset + resumeOffset
+                heroOffset + resumeOffset + myListOffset
             else -> {
                 val rowIndex = rows.indexOfFirst { it.title.equals(target, ignoreCase = true) }
-                if (rowIndex >= 0) heroOffset + resumeOffset + forYouOffset + rowIndex else -1
+                if (rowIndex >= 0) heroOffset + resumeOffset + myListOffset + forYouOffset + rowIndex else -1
             }
         }
         if (index >= 0) runCatching { listState.animateScrollToItem(index) }
@@ -926,10 +931,19 @@ private fun HomeScreen(
         resume = ContinueWatching.list(context)
     }
 
+    // MENU on a My List card removes it directly from Home; reloading from disk keeps the row
+    // honest and hides it the moment the last entry goes.
+    fun forgetFromMyList(item: EngineApi.RowItem) {
+        MyList.remove(context, item.type, item.tmdbId)
+        myList = MyList.list(context).map { it.toRowItem() }
+        android.util.Log.i("IvriirDiag", "mylist remove tmdb=${item.tmdbId} size=${myList.size}")
+    }
+
     LaunchedEffect(Unit) {
         // Reloaded every time Home is composed, so a position saved by the player shows up as
         // soon as the user backs out.
         resume = withContext(Dispatchers.IO) { ContinueWatching.list(context) }
+        myList = withContext(Dispatchers.IO) { MyList.list(context).map { it.toRowItem() } }
         try {
             rows = withContext(Dispatchers.IO) { EngineApi.rows() }
             android.util.Log.i(
@@ -957,6 +971,10 @@ private fun HomeScreen(
             "IvriirDiag",
             "home forYou seed=${seed?.type}:${seed?.tmdbId} " +
                 "row=${forYou?.title ?: "none"} items=${forYou?.items?.size ?: 0}",
+        )
+        android.util.Log.i(
+            "IvriirDiag",
+            "home myList size=${myList.size} ids=${myList.joinToString(",") { "${it.type}:${it.tmdbId}" }}",
         )
     }
 
@@ -1130,22 +1148,37 @@ private fun HomeScreen(
                 }
             }
 
-            // The hero is item 0 and the Continue table (when present) item 1; the personalised
-            // "Because you watched" shelf (when present) follows, then the catalogue rows.
+            // The hero is item 0 and the Continue table (when present) item 1; My List (when
+            // non-empty) follows the Continue table, then the personalised "Because you watched"
+            // shelf, then the catalogue rows.
             val hasHero = rows.firstOrNull()?.items?.isNullOrEmpty() == false
             val prefix = (if (hasHero) 1 else 0) + (if (resume.isNotEmpty()) 1 else 0)
+            val myListOffset = if (myList.isNotEmpty()) 1 else 0
+            if (myList.isNotEmpty()) {
+                item(key = "myList") {
+                    HomeCatalogueRow(
+                        row = EngineApi.Row("mylist", "My List", myList),
+                        listIndex = prefix,
+                        focusGranted = focusGranted,
+                        listState = listState,
+                        onOpen = onOpen,
+                        onRemove = { forgetFromMyList(it) },
+                        hint = "MENU = REMOVE",
+                    )
+                }
+            }
             forYou?.let { row ->
                 item(key = "forYou") {
                     HomeCatalogueRow(
                         row = row,
-                        listIndex = prefix,
+                        listIndex = prefix + myListOffset,
                         focusGranted = focusGranted,
                         listState = listState,
                         onOpen = onOpen,
                     )
                 }
             }
-            val rowsOffset = prefix + (if (forYou != null) 1 else 0)
+            val rowsOffset = prefix + myListOffset + (if (forYou != null) 1 else 0)
             itemsIndexed(rows) { rowIndex, row ->
                 HomeCatalogueRow(
                     row = row,
@@ -1187,6 +1220,10 @@ private fun HomeCatalogueRow(
     focusGranted: Boolean,
     listState: LazyListState,
     onOpen: (EngineApi.RowItem) -> Unit,
+    /** When set, MENU on a focused card calls this (My List: remove directly from Home). */
+    onRemove: ((EngineApi.RowItem) -> Unit)? = null,
+    /** Optional right-aligned header hint (e.g. "MENU = REMOVE"). */
+    hint: String? = null,
 ) {
     var rowFocused by remember(row.id) { mutableStateOf(false) }
     LaunchedEffect(rowFocused, listIndex) {
@@ -1212,6 +1249,10 @@ private fun HomeCatalogueRow(
             Box(Modifier.border(1.dp, SG.line).padding(horizontal = 5.dp)) {
                 SgLabel(row.items.size.toString(), size = 10)
             }
+            if (hint != null) {
+                Spacer(Modifier.weight(1f))
+                SgLabel(hint, size = 10)
+            }
         }
         LazyRow(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1223,6 +1264,7 @@ private fun HomeCatalogueRow(
                     item = item,
                     focusRequester = null,
                     onClick = { onOpen(item) },
+                    onRemove = onRemove?.let { remove -> { remove(item) } },
                 )
             }
         }
@@ -1358,6 +1400,8 @@ private fun PosterCard(
     item: EngineApi.RowItem,
     focusRequester: FocusRequester?,
     onClick: () -> Unit,
+    /** Remote MENU key on a focused card (My List row: remove without opening Detail). */
+    onRemove: (() -> Unit)? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
     // 2dp transparent ring always, so focus never changes the card's size. The scene's tiles
@@ -1367,6 +1411,18 @@ private fun PosterCard(
             .width(ST.artTile)
             .border(2.dp, if (focused) SG.signal else Color.Transparent)
             .onFocusChanged { focused = it.isFocused }
+            .then(
+                if (onRemove != null) {
+                    Modifier.onPreviewKeyEvent { event ->
+                        if (event.type == KeyEventType.KeyDown && event.key == Key.Menu) {
+                            onRemove()
+                            true
+                        } else false
+                    }
+                } else {
+                    Modifier
+                },
+            )
             // A stable handle for automated tests.
             //
             // uiautomator reports the FOCUSED Compose node as the header, so a harness had to open
@@ -1459,6 +1515,8 @@ private fun DetailScreen(
     // Honest trailer fallback: a device with neither YouTube nor a browser cannot open the
     // external trailer URL, so say so instead of leaving OK as a dead button.
     var trailerNote by remember(item.tmdbId) { mutableStateOf<String?>(null) }
+    // My List membership for this title; toggled by the detail action and persisted on device.
+    var inMyList by remember(item.tmdbId) { mutableStateOf(MyList.contains(ctx, item.type, item.tmdbId)) }
     // Owned here so the initial focus settle can return the page to the top (see the focus effect).
     val detailScroll = rememberScrollState()
     var initialScrollSettled by remember(item.tmdbId) { mutableStateOf(false) }
@@ -2316,6 +2374,17 @@ private fun DetailScreen(
                                 }
                         })
                     }
+                    // My List toggle: labelled action with an explicit saved state ("+ MY LIST" ↔
+                    // "✓ MY LIST", signal outline while saved). Local + immediate; no account.
+                    Spacer(Modifier.width(8.dp))
+                    SgButton(
+                        label = if (inMyList) "\u2713 MY LIST" else "+ MY LIST",
+                        go = inMyList,
+                        onClick = {
+                            inMyList = MyList.toggle(ctx, item)
+                            android.util.Log.i("IvriirDiag", "mylist toggle tmdb=${item.tmdbId} in=$inMyList")
+                        },
+                    )
                     Spacer(Modifier.width(16.dp))
                     SgLabel(if (isTv) "DOWN = EPISODES   \u00b7   BACK = HOME" else "BACK = HOME", size = 10)
                 }

@@ -84,4 +84,19 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   bring-into-view auto-scroll fixed). Evidence: emulator `qa/runs/g2-*.png`; reports
   `design/polish-2026-12-14-discovery-detail.md`,
   `design/visual-proof-2026-12-14-discovery-detail.md` (validated). Emulator-only; TV not run.
-- G3–G7: pending. Next: **G3 My List**.
+- G3: **done** (2026-12-15). Local watchlist in `MyList.kt` (SharedPreferences
+  `ivriir_mylist/entries`, full catalogue cards, newest first, one per type:tmdbId, max 100, local
+  only). Detail action row gains `+ MY LIST` ↔ `✓ MY LIST` (SgButton; signal outline when saved)
+  initialised from disk and toggled with immediate feedback (logcat `mylist toggle tmdb=… in=…`).
+  Home renders `MY LIST [n]` (PosterCard shelf, `MENU = REMOVE` hint) directly under the hero/Continue
+  and before Because you watched, only when non-empty; remote MENU on a focused card removes it in
+  place; rail jumps / shelf auto-scroll indices account for the shelf. Acceptance verified on
+  emulator-5554: clean install Home has no MY LIST row (`home myList size=0`); added Game of
+  Thrones (tv:1399) and The Dark Knight (movie:155) via Detail → Home `MY LIST [2]` newest first
+  (`home myList size=2 ids=movie:155,tv:1399`); force-stop + relaunch still size=2; D-pad focus +
+  MENU removed GoT (`mylist remove tmdb=1399 size=1`); reopened The Dark Knight showed `✓ MY LIST`
+  and toggle-off removed it (`mylist toggle tmdb=155 in=false`); Home row hidden with size=0 and
+  after relaunch. Evidence `qa/runs/mylist-*.png`; reports
+  `design/polish-2026-12-14-mylist.md`, `design/visual-proof-2026-12-14-mylist.md` (validated).
+  Emulator-only; TV not run.
+- G4–G7: pending. Next: **G4 Profiles + Kids mode**.
