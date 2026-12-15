@@ -1,0 +1,46 @@
+# Phase 0 subtitle-sync baseline - initial run (2026-12-15)
+
+Tool: `tools/subtitle_sync/baseline.py` (fixes/deps in `README.md`, unit tests 7 passed).
+Command: `python tools/subtitle_sync/baseline.py --out qa/runs/subtitle-sync-phase0 --max-seconds 300 --only 603,27205,155,1399 --window-seconds 60`.
+
+- Scope of this initial slice: 4 of 25 canary titles, 300 s audio clips from the first cached
+  portable candidate (vidlink for 603, cinesrc for the other three), side-loaded vidrift EN VTT.
+- Measured pairs: 3/4 (`The Dark Knight` returned insufficient evidence: only 8% of cues matched
+  speech after alignment, so the estimate correctly failed closed instead of publishing an offset).
+- Gate estimates (self-consistency, not ground truth): 1 pass (`603`, offset +1394 ms, residual
+  p95 66 ms), 1 fail (`27205`, slope -258 ms/min, residual p95 365 ms, piecewise suspected),
+  1 insufficient (`1399`, 35% matched cues, piecewise suspected).
+- Interpretation guard: a low self-consistency residual only proves the subtitle's cue timeline
+  agrees with itself against the VAD model; it is NOT proof of true onset accuracy or a correct
+  edition. Labels (`ground_truth_offset_ms` / `ground_truth_slope_ms_per_min`) are not populated
+  yet; full-runtime (`--max-seconds 0`) and embedded vixsrc tracks (device-minted tokens) remain
+  Phase 0 work. The Matrix's consistent ~+1.39 s offset and Inception's drift are candidate
+  findings to verify with labelled/visual checks, not final verdicts.
+- Track VTT copies and per-title audio are local-only under `qa/runs/subtitle-sync-phase0/`
+  (gitignored); no signed stream URLs or subtitle bytes are committed.
+
+---
+
+# Subtitle-sync Phase 0 baseline
+
+- Generated (UTC): 2026-12-15T23:39:50Z
+- Engine: `https://ivriir-engine.oboseuwadiale.workers.dev`
+- Canary titles: 4, measured audio+subtitle pairs: 3
+- Clip limit per title: 300.0 s; search window: 15000 ms; VAD request: auto
+- Gate estimate counts: pass=1, fail=1, insufficient=1; estimated fail rate = 33.3%
+
+> Offset sign: value to ADD to cue times (ms) to align to speech onset; negative = cues late.
+> This is a self-consistency estimate over local window lags, not human-labelled ground truth.
+
+| Title | Backend | Analyzed s | Cues | Speech % | Offset ms | Slope ms/min | Local res p95 ms | Max ms | Matched cues | Piecewise | Gate est | Status/Notes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| The Matrix (movie 603) | vidlink | 300.0 | 36 | 64.4 | 1394.4 | 2.41 | 66.3 | 68.9 | 0.81 | no | pass | webrtc |
+| Inception (movie 27205) | cinesrc | 300.0 | 35 | 71.6 | 177.0 | -258.13 | 364.9 | 366.1 | 0.60 | yes | fail | webrtc |
+| The Dark Knight (movie 155) | - | - | 2010 | - | - | - | - | - | - | - | - | insufficient_evidence  |
+| Game of Thrones (tv 1399) | cinesrc | 300.0 | 34 | 80.6 | -8061.4 | 156.57 | 1041.5 | 1068.4 | 0.35 | yes | insufficient | webrtc |
+
+## Notes
+
+- Embedded vixsrc tracks are not fetched automatically yet (device-minted, IP-bound token); use `--vtt`/offline files or a device-side mint hook in Phase 0/1.
+- `no_audio_candidate` means the live engine cache has no portable candidate for that title right now; `no_audio` means ffmpeg could not extract the candidate (dead origin / 5xx).
+- Gate estimate requires >=60% matched cue onsets and checks window residual p95 <=150 ms, max <=300 ms, and no piecewise jump; insufficient evidence fails closed.

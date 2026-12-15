@@ -512,3 +512,25 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   (switch/Home/Search/Detail done); exact embedded-label match on second multi-track source;
   cinesrc 720 variant dead CDN-side (client rescues once); G7 TalkBack unavailable on Fire OS;
   G5 AD/SDH source-bound; plan 10 Phase 0.
+
+- Subtitle-sync Phase 0 baseline harness v0 (2026-12-15): new `tools/subtitle_sync/`
+  (`baseline.py`, `canary.json` 25 titles, `requirements.txt`, `README.md`, `test_baseline.py`
+  7 unit tests passing, `PHASE0_BASELINE.md`). No app/engine change. Harness: engine `/v1/play`
+  -> vidrift EN VTT + cached portable candidate (vidlink/cinesrc; ffmpeg needs
+  `-extension_picky 0 -allowed_extensions ALL -allowed_segment_extensions ALL` plus `Referer`
+  and `Origin` for cinesrc HLS with `.jpg/.png/.jpeg` segments) -> 16 kHz mono clip (default
+  limit 120 s; supports 0 = full) -> WebRTC VAD (auto energy fallback) -> cue onset x speech
+  onset FFT xcorr -> global offset (sign: add to cue times) + sliding-window local lags ->
+  affine slope / residual p95 / max / piecewise flag / matched-cue ratio / fail-closed gate
+  estimate (>=60% matched, >=2 windows, p95<=150 ms, max<=300 ms, no piecewise). Optional
+  ground_truth fields exist for calibration but are unpopulated. Initial live slice: 4 of 25
+  canary titles, 300 s clips (`--only 603,27205,155,1399 --max-seconds 300 --window-seconds 60`):
+  Matrix 603 (vidlink) measured offset +1394.4 ms, slope +2.41 ms/min, local residual p95 66.3 ms,
+  matched 0.806, gate estimate pass; Inception 27205 (cinesrc) offset +177 ms, slope -258.13
+  ms/min, residual p95 364.9 ms, matched 0.6, piecewise suspected, gate fail; Dark Knight 155
+  (cinesrc) matched 0.08 -> insufficient (no offset); Game of Thrones 1399 S1E1 (cinesrc) matched
+  0.353, piecewise -> insufficient. These are self-consistency estimates, not ground truth;
+  embedded vixsrc tracks (IP-bound device mint), full-runtime runs, labels/false-pass/reject
+  calibration, and licensing review remain open. Local VTT/audio under gitignored
+  `qa/runs/subtitle-sync-phase0/`; no signed URLs committed. Capability index check: 126 entry
+  points up to date (tool lives under `Ivriir/tools/subtitle_sync/`).
