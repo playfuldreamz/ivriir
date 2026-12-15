@@ -140,4 +140,65 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   documented). Evidence `qa/runs/g5-*.png`; reports
   `design/polish-2026-12-14-skip-recap-subtitles.md`,
   `design/visual-proof-2026-12-14-skip-recap-subtitles.md` (validated). Emulator-only; TV not run.
-- G6–G7: pending. Next: **G6 Instant start — vidfast mint latency**.
+- G6: **done** (2026-12-15). No engine change. Client (`VidfastDirect.kt`, `WebViewPrewarm.kt`,
+  `LadderPrefetch.kt`, `MainActivity.kt`):
+  - **Persistent parked WebView**: one 1x1 INVISIBLE WebView reused across mints (`VidfastDirect.warm`/
+    `ensureView`; `WebViewPrewarm` delegates to it instead of building a separate empty WebView).
+    After capture/timeout it unloads to `about:blank` (caught it streaming the old video in the
+    background: `vidfast-req …seg-79…` every 6 s). `resolveAttempt` gained cooperative `cancel`
+    (polled 250 ms).
+  - **Warm-on-search**: after results settle (450 ms) the top result's `/v1/play` is checked and a
+    vidfast mint is warmed when the source cannot deliver 1080/4K (uncached counts as below 1080);
+    skipped on pref 720. Detail promotes a same-key warm, supersedes another title's warm; a warm
+    never supersedes a priority mint; single-flight `VidfastMintCache` (generation cancel + lastJob
+    join, 6-slot 20-min LRU, target-aware cache skip via `requested`, `isActive`/`anyActive`/
+    `cancelWarm`, sources search/detail/player/next). Player mints route through the cache too
+    (source=player), so the parked WebView has one owner. Detail adopts a pre-mint for autoStart
+    (Next Episode/Continue Watching) via `prefNow != 720` since `mintTarget` is not computed yet.
+  - **Instant-start prefetch**: when a mint finishes, `LadderPrefetch.prefetch(..., segments = 1)`
+    writes the master, variant playlist, init and first segment into `SwapCache` with the captured
+    headers; PlayerScreen's `SwapCache.clear()` skips a minted episode. Detail's `start()` resolves
+    vixsrc in parallel with `/v1/play` when a pre-mint is ready.
+  - **Mint cache coverage**: next episode is warmed at `creditsReached` (`warm-next`, source=next;
+    waits for any active mint first) → Next Episode/auto-advance adopts the entry. `requested`
+    target stops re-minting a proved 1080 top; 4K player start skips when any entry exists.
+  - **Watchdog startup grace fix**: `sawPlayback` (position > 0) now gates the 3 s rule; first frame
+    alone is not enough because a 4K player fills its 10 s startup cushion after the frame renders.
+  - **Auto preference fix (found on the TV)**: `renditions`/`onStreamMax` now run for Auto too (the
+    clamp stays gated on an explicit saved quality); before, Auto skipped `onStreamMax` so a
+    Detail-planned vidfast switch never fired when the mint was not ready at PLAY.
+  - **TV sign-off (AFTMM `192.168.1.195:5555`, gk89)**: GoT S1E1 (tmdb 1399, uncached in engine,
+    vixsrc 720 only) via Search → Detail → PLAY. Warm path: `warm-search` 00:26:26.217 → `premint
+    done top=2160p dt=12480ms` 38.706 → `prefetch rung=2160 variant=3840x2160 bytes=8565670
+    ms=1052` → Detail 44.939 (`premint cache age=8500ms`) → `play tap` 48.986 → `premint hit`
+    49.756 (0.77 s) → attached 50.188 → `firstFrame` 52.238 (`ttffMs=2049`) = **3.25 s after PLAY**,
+    `rend=3840x2160` (4K), READY (state=3) 56.351 (7.4 s, 10 s startup cushion), 0 incidents
+    (playback continued 4K at 70–125 Mbps). Screenshots `qa/runs/g6-tv5-2300ms.png` (LOADING ·
+    2160p (4K) · vidfast-direct), `g6-tv5-4100ms.png` (4K picture on screen). Earlier warm run
+    gk88: 3.28 s tap→firstFrame; gk86 (1-seg prefetch): 3.45 s. TV mint itself: 12–18 s (CPU-bound
+    `_protection/v3`: page 4 s, protection 8.8 s; persistent WebView cut cold 19.5–20.7 s to
+    12–14.6 s first mint). Hurried path (PLAY at 1.6 s into the mint, gk89 TV): `premint peek not
+    ready -> open contract, swap when it lands` → vixsrc-direct plays (~6–7 s cold start on TV),
+    mint done at 18.15 s → `premint consumed by swap` → vidfast 1080 committed 17.2 s after PLAY
+    (`swap trigger=proactive … blackout_ms=1346`); honest gap: a user who rushes PLAY faster than
+    the TV mint cannot have 4K in <5 s (TV protection JS is the floor) — fallback plays meanwhile.
+  - Emulator (gk89): warm path GoT: `warm-search` 05:28:18.216 → mint dt=7667 ms → `prefetch
+    rung=1080 bytes=3444393 ms=2127` → `play tap` 34.863 → `premint hit` 35.917 → `firstFrame`
+    39.687 (4.82 s tap→first frame) → `state=3 rend=1920x1080` 40.354 (5.5 s); 70 s playback, 0
+    incidents. Next Episode (Only Murders S3E1→S3E2, gk85 emulator): `warm-next ep=3/2` →
+    `premint done top=1040p src=next` → after OK `premint hit top=1040p` → vidfast-direct attempt=0,
+    firstFrame 3.5 s after tap (1920x1040). Cached path non-regression: Only Murders S1E1 (cinesrc
+    1080 cached) search → no `warm-search`/`premint`/`vidfast warm` lines, Detail no mint, PLAY
+    firstFrame 1525 ms TTFF (2–4 s tap→state=3, emulator variance), no WebView created. Pref 720
+    (gk85): no warm/no mint, vixsrc-direct 1280x720 (firstFrame ttffMs=2803). Emulator 132 s soak
+    on vidfast 1080p: 0 incident lines (rebufferStart/playerError/watchdog/swap/FATAL/ANR).
+  - Gaps: TV mint stays 12–18 s (hardware-bound protection JS); hurried PLAY gets vixsrc 720 first
+    and swaps when the mint lands (not <5 s); READY/state=3 on 4K TV comes ~7 s after PLAY because
+    of the 10 s startup cushion (picture/firstFrame is at 3.25 s); emulator is software decode;
+    self-hosted GitHub runner / engine `requestTitle` on search not implemented (runner infra is a
+    separate deployment; search warm only warms the on-device vidfast mint; engine `requestTitle`
+    resets attempts and fires Browser Rendering, so it was not added to warm-on-search). Parked
+    WebView costs ~55 MB PSS (emulator: 54 MB search → 108 MB after a mint, 198 MB during vidfast
+    playback; TV 4K playback 188 MB PSS) and stays for the session. No new UI/design surface →
+    commit carries `Design-Exemption: non-visual`.
+- G7: pending. Next: **G7 Accessibility + localisation polish**.

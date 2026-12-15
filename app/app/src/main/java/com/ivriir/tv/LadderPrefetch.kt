@@ -78,6 +78,9 @@ object LadderPrefetch {
         // passes the Detail screen's job state and the prefetch stops between reads. Backing out
         // of Detail must not keep pulling a 6 MB segment in the background.
         shouldStop: () -> Boolean = { false },
+        // Segments to cache. The opening rung defaults to 2 (a 10 s startup cushion on 8 s
+        // segments needs two); a vidfast pre-mint only needs the first segment for the first frame.
+        segments: Int = 2,
     ): Result? {
         if (rung <= 0 || masterUrl.isEmpty()) return null
         val cache = SwapCache.get() ?: return null
@@ -123,7 +126,7 @@ object LadderPrefetch {
             val segUris = playlist.lineSequence()
                 .map { it.trim() }
                 .filter { it.isNotEmpty() && !it.startsWith("#") }
-                .take(2)
+                .take(segments.coerceAtLeast(1))
                 .toList()
             val initUrl = initUri?.let { resolve(variantBase, it) }
             val segmentUrl = segUris.firstOrNull()?.let { resolve(variantBase, it) }

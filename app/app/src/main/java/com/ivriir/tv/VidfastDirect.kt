@@ -42,6 +42,94 @@ object VidfastDirect {
     private const val HOST = "https://vidfast.vc"
     private const val TAG = "IvriirDiag"
 
+    /**
+     * One parked WebView reused across mints (main thread only).
+     *
+     * WHY: every mint used to construct, load and then destroy its own WebView, so every mint paid
+     * the WebView start plus the site's full Next.js/protection boot (~7 s of the ~11 s warm mint
+     * measured on the emulator 2026-12-15). Keeping the instance alive lets the next mint navigate
+     * inside an already-initialised renderer. The page is parked 1x1 INVISIBLE on the current
+     * Activity's content root; after a capture its video elements are paused and unloaded so it
+     * holds no decoder/stream while parked.
+     */
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var warmView: WebView? = null
+
+    /** True once the parked WebView exists in this process (QA asserts Auto never warms). */
+    @Volatile
+    var warmed: Boolean = false
+        private set
+
+    /** Create the parked WebView ahead of the first mint (called on Detail when a mint is needed). */
+    fun warm(context: android.content.Context) {
+        mainHandler.post {
+            try {
+                ensureView(context)
+                android.util.Log.i(TAG, "vidfast warm: webview ready (reused by the next mint)")
+            } catch (e: Exception) {
+                android.util.Log.w(TAG, "vidfast warm failed: ${e.javaClass.simpleName}: ${e.message}")
+            }
+        }
+    }
+
+    /** Destroy the parked WebView (tests/teardown); normal play leaves it warm for the next mint. */
+    fun release() {
+        mainHandler.post {
+            val wv = warmView ?: return@post
+            warmView = null
+            try {
+                (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+                wv.stopLoading()
+                wv.destroy()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /** Main thread only: return the parked WebView, creating/configuring/re-attaching it if needed. */
+    private fun ensureView(context: android.content.Context): WebView {
+        val appContext = context.applicationContext
+        val root = (context as? android.app.Activity)?.window?.decorView
+            ?.findViewById<android.view.ViewGroup>(android.R.id.content)
+        var wv = warmView
+        if (wv == null) {
+            wv = WebView(appContext)
+            wv.layoutParams = android.view.ViewGroup.LayoutParams(1, 1)
+            wv.settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                mediaPlaybackRequiresUserGesture = false
+                userAgentString = UA
+                loadsImagesAutomatically = true
+                blockNetworkImage = false
+            }
+            // Surface the page's own console: if the protection bundle throws, the master can
+            // never arrive and the reason must be visible rather than guessed at.
+            wv.webChromeClient = object : android.webkit.WebChromeClient() {
+                override fun onConsoleMessage(msg: android.webkit.ConsoleMessage): Boolean {
+                    android.util.Log.i(TAG, "vidfast-console: ${msg.messageLevel()} ${msg.message()}")
+                    return true
+                }
+            }
+            warmView = wv
+            warmed = true
+        }
+        // The WebView MUST be attached to a window (an unattached one has its renderer reaped
+        // mid-mint). Re-attach when the Activity/content root changed (rotation, new task).
+        if (root != null && wv.parent !== root) {
+            try {
+                (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+            } catch (_: Exception) {
+            }
+            try {
+                root.addView(wv)
+                wv.visibility = android.view.View.INVISIBLE
+            } catch (_: Exception) {
+            }
+        }
+        return wv
+    }
+
     /** A desktop-ish UA: the site serves the same player, but this avoids any mobile branch. */
     private const val UA =
         "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) AppleWebKit/537.36 " +
@@ -132,6 +220,8 @@ object VidfastDirect {
         episode: Int = 1,
         timeoutMs: Long = TIMEOUT_MS,
         onStage: (String) -> Unit = {},
+        /** Cooperative cancellation: polled while waiting so a superseded mint frees the WebView. */
+        cancel: () -> Boolean = { false },
     ): Attempt {
         val page = pageUrl(tmdbId, type, season, episode)
         val started = System.currentTimeMillis()
@@ -147,7 +237,6 @@ object VidfastDirect {
         val sawProtection = AtomicBoolean(false)
         val sawPage = AtomicBoolean(false)
         val stage = AtomicReference("init")
-        val appContext = context.applicationContext
         val main = Handler(Looper.getMainLooper())
         val webRef = AtomicReference<WebView?>(null)
 
@@ -161,42 +250,13 @@ object VidfastDirect {
             return (timeoutMs - spent).coerceAtLeast(0L)
         }
 
-        // Create and drive the WebView on the main thread.
+        // Drive the parked (reused) WebView on the main thread.
         main.post {
             try {
-                val wv = WebView(appContext)
-                // MUST be attached to a window. Measured 2026-12-05: an unattached WebView loads
-                // the page and runs _protection/v3, then ActivityManager reaps its isolated
-                // renderer ("isolated not needed") mid-mint and the master never arrives. Memory
-                // was never the problem - 644 MB free, 3 MB Java heap at the time. Park it 1x1
-                // and invisible rather than showing it: the user must not see a player page.
-                wv.layoutParams = android.view.ViewGroup.LayoutParams(1, 1)
-                try {
-                    val root = (context as? android.app.Activity)?.window?.decorView
-                        ?.findViewById<android.view.ViewGroup>(android.R.id.content)
-                    root?.addView(wv)
-                    wv.visibility = android.view.View.INVISIBLE
-                } catch (_: Exception) { }
+                val wv = ensureView(context)
                 webRef.set(wv)
-                wv.settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    mediaPlaybackRequiresUserGesture = false
-                    userAgentString = UA
-                    loadsImagesAutomatically = true
-                    // The protection bundle is ordinary JS + fetch. Keep third-party cookies on:
-                    // some players key their token on one.
-                    blockNetworkImage = false
-                }
-
-                // Surface the page's own console: if the protection bundle throws, the master can
-                // never arrive and the reason must be visible rather than guessed at.
-                wv.webChromeClient = object : android.webkit.WebChromeClient() {
-                    override fun onConsoleMessage(msg: android.webkit.ConsoleMessage): Boolean {
-                        android.util.Log.i(TAG, "vidfast-console: ${msg.messageLevel()} ${msg.message()}")
-                        return true
-                    }
-                }
+                // Stop anything still running from the previous mint before swapping the client.
+                try { wv.stopLoading() } catch (_: Exception) { }
 
                 wv.webViewClient = object : WebViewClient() {
                     override fun shouldInterceptRequest(
@@ -276,8 +336,10 @@ object VidfastDirect {
         // construction can take ~20 s on a cold renderer; that wait must not eat the mint budget,
         // so keep re-checking `remaining()` rather than awaiting one fixed deadline.
         var captured = false
+        var cancelled = false
         try {
             while (true) {
+                if (cancel()) { cancelled = true; break }
                 val left = remaining()
                 if (left <= 0L) break
                 // Poll in 250 ms slices: `remaining()` only starts moving once the page loads.
@@ -288,19 +350,22 @@ object VidfastDirect {
             captured = false
         }
 
-        // Tear down on the main thread, regardless of outcome.
+        // Park the WebView instead of destroying it: the next mint reuses the same instance and its
+        // already-warmed Chromium process/network cache. UNLOAD the page though: leaving it loaded
+        // let the site's player keep streaming video in the background (measured 2026-12-15: a
+        // previous mint kept fetching seg-79..88 every 6 s). about:blank stops JS/media while the
+        // WebView instance (and its HTTP cache) stays warm for the next mint.
         main.post {
             try {
-                val wv = webRef.get()
-                if (wv != null) {
-                    // Detach before destroying, or the parked 1x1 view leaks in the content root.
-                    try { (wv.parent as? android.view.ViewGroup)?.removeView(wv) } catch (_: Exception) { }
-                    wv.stopLoading()
-                    wv.destroy()
-                }
+                val wv = webRef.get() ?: return@post
+                try { wv.stopLoading() } catch (_: Exception) { }
+                try { wv.loadUrl("about:blank") } catch (_: Exception) { }
             } catch (_: Exception) { }
         }
 
+        if (cancelled) {
+            return Attempt(null, elapsed(), "cancelled", "superseded by a newer mint")
+        }
         if (!captured || found.get() == null) {
             val why = when {
                 !sawPage.get() -> "page never started (network or WebView blocked)"

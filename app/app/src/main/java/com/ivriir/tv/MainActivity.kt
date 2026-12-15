@@ -112,6 +112,7 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import androidx.tv.material3.darkColorScheme
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -1957,8 +1958,18 @@ private fun DetailScreen(
     // tied to this screen; the first WebView in a process costs ~20 s, which is why this is not
     // done at app launch. PLAY does not wait for it: start() opens the current source and the
     // player consumes this same mint and swaps when it lands.
-    LaunchedEffect(mintTarget, item.tmdbId, seasonIdx, episode) {
-        if (mintTarget == 0) return@LaunchedEffect
+    LaunchedEffect(mintTarget, hasPlayableStream, blockedReason, item.tmdbId, seasonIdx, episode) {
+        if (blockedReason != null) {
+            VidfastMintCache.cancelWarm()
+            return@LaunchedEffect
+        }
+        if (!hasPlayableStream) return@LaunchedEffect  // still resolving: never cancel a Search warm
+        if (mintTarget == 0) {
+            // This Detail resolved and needs no mint (source already meets the saved quality):
+            // drop a Search warm for some other title so it does not keep the parked WebView busy.
+            VidfastMintCache.cancelWarm()
+            return@LaunchedEffect
+        }
         val activity = ctx.findActivity()
         if (activity == null) {
             android.util.Log.w("IvriirDiag", "prewarm-gate: no Activity, cannot mint")
@@ -1966,12 +1977,14 @@ private fun DetailScreen(
         }
         val seasonNo = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
         val episodeNo = if (isTv) episode else 1
-        // A cached entry means this episode was minted in this session: skip the WebView warm-up
+        // A cached entry that already meets this target means the episode was minted in this
+        // session (Search warm, an earlier open, the previous episode): skip the WebView warm-up
         // and let the poll below report state 2 immediately.
-        if (VidfastMintCache.peek(item.tmdbId, item.type, seasonNo, episodeNo) == null) {
+        val cached = VidfastMintCache.peek(item.tmdbId, item.type, seasonNo, episodeNo)
+        if (cached == null || qualityRung(cached.top) < mintTarget) {
             WebViewPrewarm.warm(activity)
         }
-        VidfastMintCache.start(activity, item.tmdbId, item.type, seasonNo, episodeNo)
+        VidfastMintCache.start(activity, item.tmdbId, item.type, seasonNo, episodeNo, target = mintTarget)
         while (true) {
             val (s, top) = VidfastMintCache.status(item.tmdbId, item.type, seasonNo, episodeNo)
             mintState = s
@@ -1997,6 +2010,11 @@ private fun DetailScreen(
         startingPlayback = true
         val seasonNumber = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
         val episodeNumber = if (isTv) (epOverride ?: episode) else 1
+        android.util.Log.i(
+            "IvriirDiag",
+            "play tap tmdb=${item.tmdbId} type=${item.type} ep=$seasonNumber/$episodeNumber " +
+                "mintState=$mintState mintTop=${mintTop}p",
+        )
         val label = if (isTv) "${item.title}  S$seasonNumber E$episodeNumber" else item.title
         // Resume only the episode the Detail was opened for. Selecting a different episode must
         // not inherit the saved position of the first one.
@@ -2020,6 +2038,21 @@ private fun DetailScreen(
             loading = true
             error = null
             queued = null
+            // A ready pre-mint means vidfast will be the primary source; resolve the vixsrc
+            // fallback in PARALLEL with /v1/play instead of serially after it (saves the second
+            // vixsrc mint from the tap-to-attach path). Cached/non-pre-mint paths keep the
+            // original sequential logic untouched.
+            val preMintNow = if (mintTarget > 0) {
+                VidfastMintCache.peek(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                    ?.takeIf { qualityRung(it.top) >= 1080 }
+            } else null
+            val directDef = if (preMintNow != null) {
+                scope.async(Dispatchers.IO) {
+                    runCatching {
+                        VixsrcDirect.resolve(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                    }.getOrNull()
+                }
+            } else null
             try {
                 var pb = withContext(Dispatchers.IO) {
                     EngineApi.playback(item.tmdbId, item.type, seasonNumber, episodeNumber)
@@ -2034,10 +2067,16 @@ private fun DetailScreen(
                 // IP-bound), so ask vixsrc from this device first: ~0.3 s instead of a WebView.
                 var direct: VixsrcDirect.Stream? = null
                 if (native == null) {
-                    direct = withContext(Dispatchers.IO) {
-                        VixsrcDirect.resolve(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                    direct = if (directDef != null) {
+                        runCatching { directDef.await() }.getOrNull()
+                    } else {
+                        withContext(Dispatchers.IO) {
+                            VixsrcDirect.resolve(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                        }
                     }
                     native = direct?.url
+                } else {
+                    directDef?.cancel()
                 }
                 if (native == null && best == null) {
                     error = "no playable source"
@@ -2108,12 +2147,16 @@ private fun DetailScreen(
                             EngineApi.rankCandidates(pb.candidates)
                         }
                     }
-                    val wants4kNow = (PlayerPrefs.quality(ctx) ?: 0) >= 2160
+                    val prefNow = PlayerPrefs.quality(ctx) ?: 0
+                    val wants4kNow = prefNow >= 2160
                     // Consume a finished mint of EITHER tier (1080 or 2160). A 2160 ask that only
                     // reached 1080 still opens the better source. A mint still running stays in the
                     // cache: the player awaits it and swaps with a prefetched handoff (no blackout
                     // beyond the existing swap), so PLAY never waits for the WebView here.
-                    val preMint = if (mintTarget > 0) {
+                    // The pref check replaces `mintTarget > 0` because autoStart (Next Episode /
+                    // Continue Watching) presses PLAY before the Detail resolve effect has computed
+                    // mintTarget — a Search/next-episode warm must still be adopted there.
+                    val preMint = if (prefNow != 720) {
                         VidfastMintCache.peek(item.tmdbId, item.type, seasonNumber, episodeNumber)
                             ?.takeIf { qualityRung(it.top) >= 1080 }
                             ?.also {
@@ -2199,6 +2242,7 @@ private fun DetailScreen(
             } catch (e: Exception) {
                 error = e.message
             } finally {
+                directDef?.cancel()
                 loading = false
             }
         }
@@ -3063,6 +3107,50 @@ private fun SearchScreen(
         }
     }
 
+    // G6 warm-on-search: once results for the settled query are on screen, check the top result's
+    // source and (when it cannot already deliver 1080/4K) warm a vidfast mint in the parked
+    // WebView. The user's next few seconds (reading results, Detail loading, pressing PLAY) overlap
+    // the ~7-9 s mint, so PLAY often opens the 1080/4K source directly instead of swapping to it.
+    // Cancelled automatically when the query, results or loading state change, or on leaving Search.
+    LaunchedEffect(results, query, loading) {
+        if (loading || results.isEmpty()) return@LaunchedEffect
+        val q = query.trim()
+        if (q.isEmpty()) return@LaunchedEffect
+        kotlinx.coroutines.delay(450)
+        val top = results.firstOrNull() ?: return@LaunchedEffect
+        val activity = ctx.findActivity() ?: return@LaunchedEffect
+        val pref = PlayerPrefs.quality(ctx) ?: 0
+        if (pref == 720) return@LaunchedEffect
+        // Search opens a series at S1E1 (season/episode selection happens in Detail), so that is
+        // the episode Detail would mint if the user picks this result.
+        val season = 1
+        val episode = 1
+        if (VidfastMintCache.peek(top.tmdbId, top.type, season, episode) != null) return@LaunchedEffect
+        if (VidfastMintCache.isActive(top.tmdbId, top.type, season, episode)) return@LaunchedEffect
+        val pb = withContext(Dispatchers.IO) {
+            runCatching { EngineApi.playback(top.tmdbId, top.type, season, episode) }.getOrNull()
+        } ?: return@LaunchedEffect
+        // Same target rule as Detail: 4K when asked and decodable, else 1080 when the source tops
+        // out below it (an uncached engine result counts as below: vixsrc can only add 720).
+        val rawContract = contractFor(pb)
+        val knownTop = maxOf(pb.variants.maxOfOrNull { it.rung } ?: 0, rawContract.first)
+        val device4k = DeviceCapabilities.supportsUhd24("video/avc") ||
+            DeviceCapabilities.supportsUhd24("video/hevc")
+        val target = when {
+            pref >= 2160 && device4k && qualityRung(knownTop) < 2160 -> 2160
+            pref != 720 && qualityRung(knownTop) < 1080 -> 1080
+            else -> 0
+        }
+        if (target == 0) return@LaunchedEffect
+        android.util.Log.i(
+            "IvriirDiag",
+            "warm-search tmdb=${top.tmdbId} type=${top.type} ep=$season/$episode " +
+                "target=${target}p knownTop=${knownTop}p q=\"$q\"",
+        )
+        WebViewPrewarm.warm(activity)
+        VidfastMintCache.warm(activity, top.tmdbId, top.type, season, episode, target)
+    }
+
     Column(
         Modifier.fillMaxSize().background(SG.bg).onPreviewKeyEvent { event ->
             // Root-level preview: the field's own handler does not fire on AFTMM (no log),
@@ -3442,11 +3530,15 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // successful 6.26 MB prefetch). Keys are full URLs, so cross-title aliasing is not a
     // reason to clear here.
     LaunchedEffect(request.tmdbId, request.season, request.episode) {
+        val mintEntry = VidfastMintCache.peek(request.tmdbId, request.type, request.season, request.episode)
         val prefetched = LadderPrefetch.get(
             request.tmdbId, request.type, request.season, request.episode,
             request.hlsUrl ?: "",
-        )
-        if (prefetched == null) SwapCache.clear()
+        ) ?: mintEntry?.let {
+            LadderPrefetch.get(request.tmdbId, request.type, request.season, request.episode, it.url)
+        }
+        // A vidfast pre-mint's prefetch (or one still in flight) must not be wiped on PLAY.
+        if (prefetched == null && mintEntry == null) SwapCache.clear()
     }
 
     // Continue Watching: the player owns the truth about position/duration. Write at most every
@@ -3525,6 +3617,11 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // A first frame proves the source is actually rendering; before that, a slow cold open is
     // expected, not a stall (see the startup grace in the watchdog).
     var sawFrame by remember(attempt) { mutableStateOf(false) }
+    // Playback has actually advanced past 0: on a 4K stream the first frame can render while the
+    // player is still filling its 10 s startup cushion, and that final buffering gap (>3 s on a
+    // slow side-loaded subtitle, measured 2026-12-15 on AFTMM) is startup, not a stall. Only a
+    // freeze AFTER the position has moved uses the 3 s rule; startup keeps the 20 s grace.
+    var sawPlayback by remember(attempt) { mutableStateOf(false) }
     // Backends that stalled during this playback: never bounce a rescue back to one.
     var stalledBackends by remember { mutableStateOf(emptySet<String>()) }
     // Timing for the in-flight swap, or null. Emitted exactly once when the swap resolves.
@@ -3560,10 +3657,10 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // coroutine deadlocks - measured 2026-12-05: the gate fired, the main thread sat in the latch,
     // no WebView was ever created and not one vidfast request appeared.
     val mintVidfast: suspend (Int, String, Int, Int) -> VidfastDirect.Attempt = { tmdb, t, se, ep ->
-        // Consume the Detail pre-mint instead of building a SECOND WebView. It is already in
-        // flight (or done); awaiting it here only costs the remaining mint time, and the
-        // resolveAttempt that produced it has already destroyed its WebView before the standby
-        // player needs that memory (AFTMM: 1.79 GB, 32-bit, instances=5).
+        // One owner for the parked WebView: consume a finished/in-flight pre-mint, otherwise
+        // request the mint through the SAME single-flight cache (source=player). That supersedes
+        // any stale warm, registers as a PRIORITY active job so Search/next warms skip instead of
+        // colliding on the WebView, and keeps the minted URL for the session cache.
         val pre = VidfastMintCache.await(tmdb, t, se, ep, 30_000L)
         if (pre != null && qualityRung(pre.top) >= 1080) {
             android.util.Log.i("IvriirDiag", "premint consumed by swap top=${pre.top}p")
@@ -3574,14 +3671,22 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 detail = "minted while on Detail",
             )
         } else {
-            withContext(Dispatchers.IO) {
-                VidfastDirect.resolveAttempt(
-                    context = context,
-                    tmdbId = tmdb,
-                    type = t,
-                    season = se,
-                    episode = ep,
-                    timeoutMs = 30_000L, // cold WebView + provider protection can pass 20 s
+            VidfastMintCache.start(context, tmdb, t, se, ep, target = 1080, source = "player")
+            val e = VidfastMintCache.await(tmdb, t, se, ep, 33_000L)
+            if (e != null) {
+                android.util.Log.i("IvriirDiag", "premint consumed by swap top=${e.top}p")
+                VidfastDirect.Attempt(
+                    stream = VidfastDirect.Stream(e.url, e.referer, e.headers, 0L),
+                    elapsedMs = 0L,
+                    stage = "premint",
+                    detail = "minted by player",
+                )
+            } else {
+                VidfastDirect.Attempt(
+                    stream = null,
+                    elapsedMs = 0L,
+                    stage = "failed",
+                    detail = "vidfast mint failed or timed out",
                 )
             }
         }
@@ -3607,14 +3712,20 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // path picks it up without the user touching anything.
     LaunchedEffect(request.tmdbId, request.season, request.episode, streamCeiling) {
         val pref = PlayerPrefs.quality(context) ?: 0
+        // Any existing entry already carries a minted verdict for this episode (top=1040 means
+        // the master tops out at 1080): never re-mint for 4K beside it.
+        val cachedAny = VidfastMintCache.peek(request.tmdbId, request.type, request.season, request.episode) != null
         if (request.allowProactive4k && deviceSupports4k && pref >= 2160 && streamCeiling in 1 until 1440 &&
-            VidfastMintCache.peek(request.tmdbId, request.type, request.season, request.episode) == null
+            !cachedAny
         ) {
             android.util.Log.i(
                 "IvriirDiag",
                 "premint start from player (no Detail): tmdb=${request.tmdbId} ceiling=${streamCeiling}p",
             )
-            VidfastMintCache.start(context, request.tmdbId, request.type, request.season, request.episode)
+            VidfastMintCache.start(
+                context, request.tmdbId, request.type, request.season, request.episode,
+                target = 2160, source = "player",
+            )
         } else if (pref >= 2160 && streamCeiling >= 2160) {
             // Positive evidence that a native-4K source skipped the ~25 s WebView mint.
             android.util.Log.i(
@@ -4102,6 +4213,34 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // wins: the first BACK closes a menu, the next one exits the player.
     BackHandler { onExit() }
 
+    // G6 next-episode warm: once the credits card appears (measured outro segment), warm the next
+    // episode's vidfast mint in the parked WebView while the countdown runs. The next Detail
+    // adopts the entry, so Next Episode / auto-advance opens 1080/4K first instead of swapping
+    // ~8-10 s in. One warm per next key; no-op when the episode is already cached or pref is 720.
+    LaunchedEffect(creditsReached, next?.season, next?.episode) {
+        if (!creditsReached || request.type != "tv" || request.tmdbId <= 0) return@LaunchedEffect
+        val n = next ?: return@LaunchedEffect
+        val pref = PlayerPrefs.quality(context) ?: 0
+        if (pref == 720) return@LaunchedEffect
+        val target = if (pref >= 2160 && deviceSupports4k) 2160 else 1080
+        // Wait for any in-flight mint (e.g. this episode's own Detail mint on a deep link) to
+        // finish: a warm must never supersede a real mint the player swap may be awaiting.
+        var waited = 0
+        while (VidfastMintCache.anyActive() && waited < 20_000) {
+            kotlinx.coroutines.delay(500)
+            waited += 500
+        }
+        if (VidfastMintCache.peek(request.tmdbId, request.type, n.season, n.episode) != null) return@LaunchedEffect
+        if (VidfastMintCache.isActive(request.tmdbId, request.type, n.season, n.episode)) return@LaunchedEffect
+        val activity = context.findActivity() ?: return@LaunchedEffect
+        android.util.Log.i(
+            "IvriirDiag",
+            "warm-next tmdb=${request.tmdbId} ep=${n.season}/${n.episode} target=${target}p",
+        )
+        WebViewPrewarm.warm(activity)
+        VidfastMintCache.warm(activity, request.tmdbId, request.type, n.season, n.episode, target, source = "next")
+    }
+
     Column(Modifier.fillMaxSize().background(SG.bg)) {
         // Native playback is full-bleed and the OSD owns all chrome. Only the WebView fallback
         // keeps a strip, because the vendor page has no way back and no status of its own.
@@ -4273,6 +4412,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     // always what the user/contract actually wants. Measured rule: a healthy segment
                     // fetch is well under 3 s even on a cold origin; a real freeze is not.
                     if (!watchdogFired) {
+                        if (pos > 0) sawPlayback = true
                         if (pos > stallPos) {
                             stallPos = pos
                             stallSince = now
@@ -4281,14 +4421,15 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             // takes 10-12 s, and a 3 s clock from player creation fired a 14 s
                             // vidfast mint 2 s BEFORE cinesrc's first load (measured AFTMM
                             // 00:58:15 mint vs 00:58:17 loadStart). Only a freeze AFTER playback
-                            // started is a stall.
+                            // started is a stall. The first frame alone is not enough: a 4K player
+                            // fills its 10 s startup cushion after the frame renders.
                             PlaybackPolicy.stalled(
                                 pos, stallPos, stallSince, now,
                                 // Cold cinesrc startup measured 13 s on AFTMM (2160 master at
                                 // t+3, first 1080 segment at t+13, first frame at t+13.3) and a
                                 // 12 s grace fired 1.3 s BEFORE the first frame. 20 s is above
                                 // the measured cold open and still far below 'user thinks it hung'.
-                                if (sawFrame) 3_000L else 20_000L,
+                                if (sawPlayback) 3_000L else 20_000L,
                             )
                         ) {
                             watchdogFired = true
@@ -4297,7 +4438,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             resumeAfterSwitchMs = pos
                             android.util.Log.i(
                                 "IvriirDiag",
-                                "watchdog trigger frozen=${if (sawFrame) 3 else 20}s asked=$asked attempt=$attempt " +
+                                "watchdog trigger frozen=${if (sawPlayback) 3 else 20}s asked=$asked attempt=$attempt " +
                                     "backend=${allAttempts.getOrNull(attempt)?.backend} buf=${bufAhead}ms",
                             )
                             // A >=1080 contract must never rescue to vixsrc (720 ceiling).
@@ -5055,12 +5196,18 @@ private fun android.content.Context.findActivity(): android.app.Activity? {
  */
 
 /**
- * A vidfast stream minted while the user is still on the Detail page, and reused for the session.
+ * A vidfast stream minted before the user presses PLAY, and reused for the session.
  *
- * vidfast is IP-bound and needs a WebView (~6-20 s), so minting only after PLAY can only produce a
- * mid-playback switch. Detail starts the mint; PLAY adopts the SAME entry. The entry is kept for
- * [TTL_MS] after it is minted, so a re-open or replay of the same episode inside that window skips
- * the mint entirely (measured 2026-12-14: first mint 19.5-20.7 s, warm mint 10.9 s, cached 0 s).
+ * vidfast is IP-bound and needs a WebView (~7-20 s), so minting only after PLAY can only produce a
+ * mid-playback switch. Detail starts the mint; PLAY adopts the SAME entry. G6 adds two earlier
+ * start points: Search warms the top result as soon as results settle, and the player warms the
+ * next episode when the credits card appears. Entries live [TTL_MS] in a 6-slot LRU so a re-open,
+ * replay or Next Episode inside that window skips the mint entirely.
+ *
+ * ONE MINT AT A TIME: a newer request supersedes the in-flight one (cooperative cancel within
+ * 250 ms; the parked WebView is unloaded and reused). A Search warm can therefore never fight a
+ * Detail mint over the same WebView, and a Detail request promotes a same-key warm instead of
+ * restarting it.
  */
 private object VidfastMintCache {
     private const val TTL_MS = 20 * 60_000L
@@ -5075,9 +5222,18 @@ private object VidfastMintCache {
         val headers: Map<String, String>,
         val top: Int,
         val at: Long,
+        /** Target the mint was asked for, so a proved 1080 top is not re-minted for 1080 or 4K. */
+        val requested: Int = 0,
     )
 
     private data class Key(val tmdbId: Int, val type: String, val season: Int, val episode: Int)
+
+    private class Active(
+        val key: Key,
+        val job: kotlinx.coroutines.Job,
+        val source: String,
+        @Volatile var priority: Boolean,
+    )
 
     private val scope = kotlinx.coroutines.CoroutineScope(
         kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO,
@@ -5092,11 +5248,11 @@ private object VidfastMintCache {
             size > 6
     }
 
-    @Volatile
-    private var jobKey: Key? = null
-
-    @Volatile
-    private var job: kotlinx.coroutines.Deferred<Entry?>? = null
+    /** Bumped on every new request/cancel so a superseded mint stops at its next 250 ms poll. */
+    private val generation = java.util.concurrent.atomic.AtomicLong(0)
+    private var active: Active? = null
+    /** Last mint job, kept even after cancel so the next request can join its unwind first. */
+    private var lastJob: kotlinx.coroutines.Job? = null
 
     @Volatile
     private var lastKey: Key? = null
@@ -5108,71 +5264,217 @@ private object VidfastMintCache {
     fun status(tmdbId: Int, type: String, season: Int, episode: Int): Pair<Int, Int> {
         val key = Key(tmdbId, type, season, episode)
         peek(tmdbId, type, season, episode)?.let { return 2 to it.top }
-        val running = job
-        if (running != null && jobKey == key && running.isActive) return 1 to 0
+        val cur = synchronized(lock) { active }
+        if (cur != null && cur.key == key && cur.job.isActive) return 1 to 0
         if (lastKey == key && lastOutcome == 3) return 3 to 0
         return 0 to 0
     }
 
-    /** Back-out to Home/Search: stop holding the WebView and any in-flight mint. A completed entry
-     *  is kept: it is a valid IP-bound URL for this session and costs nothing, so a re-open inside
-     *  [TTL_MS] skips the mint. */
+    fun isActive(tmdbId: Int, type: String, season: Int, episode: Int): Boolean {
+        val key = Key(tmdbId, type, season, episode)
+        val cur = synchronized(lock) { active } ?: return false
+        return cur.key == key && cur.job.isActive
+    }
+
+    /** True while any mint (priority or warm) is driving the parked WebView. */
+    fun anyActive(): Boolean {
+        val cur = synchronized(lock) { active } ?: return false
+        return cur.job.isActive
+    }
+
+    /** Back-out to Home/Search: cancel the in-flight mint job. A completed entry is kept (valid
+     *  IP-bound URL for this session, skips the mint on re-open inside [TTL_MS]) and the parked
+     *  WebView stays warm for the next mint instead of being destroyed. */
     fun cancel() {
-        job?.cancel()
-        job = null
-        jobKey = null
+        val cur: Active?
+        synchronized(lock) {
+            generation.incrementAndGet()
+            cur = active
+            if (active === cur) active = null
+        }
+        cur?.job?.cancel()
         lastOutcome = if (synchronized(lock) { entries.isNotEmpty() }) 2 else 3
-        WebViewPrewarm.release()
         android.util.Log.i("IvriirDiag", "premint cancel (left Detail without playing)")
     }
 
-    fun start(context: android.content.Context, tmdbId: Int, type: String, season: Int, episode: Int) {
+    /** Drop an in-flight low-priority warm (Search / next episode) when Detail needs no mint. */
+    fun cancelWarm() {
+        val cur: Active = synchronized(lock) {
+            val c = active ?: return
+            if (c.priority) return
+            generation.incrementAndGet()
+            active = null
+            c
+        }
+        cur.job.cancel()
+        android.util.Log.i("IvriirDiag", "premint cancel warm (Detail needs no mint)")
+    }
+
+    /** Detail/Player request: high priority; joins a same-key warm or supersedes any other mint. */
+    fun start(
+        context: android.content.Context,
+        tmdbId: Int,
+        type: String,
+        season: Int,
+        episode: Int,
+        target: Int,
+        source: String = "detail",
+    ) = request(context, tmdbId, type, season, episode, target, priority = true, source = source)
+
+    /** Search / next-episode warm: low priority, superseded by any Detail request for another key. */
+    fun warm(
+        context: android.content.Context,
+        tmdbId: Int,
+        type: String,
+        season: Int,
+        episode: Int,
+        target: Int,
+        source: String = "search",
+    ) = request(context, tmdbId, type, season, episode, target, priority = false, source = source)
+
+    private fun request(
+        context: android.content.Context,
+        tmdbId: Int,
+        type: String,
+        season: Int,
+        episode: Int,
+        target: Int,
+        priority: Boolean,
+        source: String,
+    ) {
         val key = Key(tmdbId, type, season, episode)
-        val running = job
-        if (running != null && jobKey == key && running.isActive) return
-        if (peek(tmdbId, type, season, episode) != null) return
-        jobKey = key
-        lastKey = key
-        lastOutcome = 1
-        android.util.Log.i("IvriirDiag", "premint start tmdb=$tmdbId ep=$season/$episode")
-        job = scope.async {
-            val t0 = System.currentTimeMillis()
-            android.util.Log.i("IvriirDiag", "premint mint-begin tmdb=$tmdbId")
-            val a = runCatching {
-                // Pass the ACTIVITY, not applicationContext: resolveAttempt attaches the WebView to
-                // the window, and an unattached one has its renderer reaped mid-mint (that is why
-                // the first attempt never produced a stream and PLAY fell back to cinesrc).
-                VidfastDirect.resolveAttempt(context, tmdbId, type, season, episode)
-            }.getOrNull()
-            val st = a?.stream
-            if (st != null) {
-                val rawTop = VidfastDirect.topHeight(st.url, st.headers)
-                // A cinema-aspect 4K master is 3840x1916, not 2160 tall; a 1080-class source can
-                // never exceed 1080, so >=1800 is the 2160 rung. Without this the mint reported
-                // 1916p, the pill stayed "4K —" and PLAY ignored the ready pre-mint (measured
-                // AFTMM 2026-12-13, "From").
-                val top = if (rawTop >= 1800) 2160 else rawTop
-                val e = Entry(
-                    tmdbId = tmdbId, type = type, season = season, episode = episode,
-                    url = st.url, referer = st.referer, headers = st.headers, top = top,
-                    at = System.currentTimeMillis(),
-                )
-                synchronized(lock) { entries[key] = e }
-                lastOutcome = 2
+        synchronized(lock) {
+            peekLocked(key)?.let { e ->
+                val want = target.coerceAtLeast(1)
+                if (qualityRung(e.top) >= want || e.requested >= want) {
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "premint cache tmdb=$tmdbId ep=$season/$episode top=${e.top}p " +
+                            "asked=${e.requested}p age=${System.currentTimeMillis() - e.at}ms src=$source",
+                    )
+                    lastKey = key
+                    lastOutcome = 2
+                    return
+                }
+            }
+            val cur = active
+            if (cur != null && cur.key == key && cur.job.isActive) {
+                if (priority && !cur.priority) {
+                    cur.priority = true
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "premint promote tmdb=$tmdbId ep=$season/$episode src=$source",
+                    )
+                } else {
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "premint join tmdb=$tmdbId ep=$season/$episode src=$source",
+                    )
+                }
+                lastKey = key
+                lastOutcome = 1
+                return
+            }
+            // A low-priority warm (Search / next episode) NEVER supersedes a real mint: the
+            // current episode's Detail mint may still be in flight and awaited by the player's
+            // proactive swap. A newer warm may replace an older warm (stale search query).
+            if (!priority && cur != null && cur.job.isActive && cur.priority) {
                 android.util.Log.i(
                     "IvriirDiag",
-                    "premint done tmdb=$tmdbId ep=$season/$episode top=${top}p " +
-                        "dt=${System.currentTimeMillis() - t0}ms",
+                    "premint skip warm tmdb=$tmdbId ep=$season/$episode src=$source " +
+                        "(active=${cur.source})",
                 )
-                e
-            } else {
-                lastOutcome = 3
+                return
+            }
+            val prev = lastJob
+            val myGen = generation.incrementAndGet()
+            lastKey = key
+            lastOutcome = 1
+            val newJob = scope.launch {
+                // Wait for the previous mint to unwind (its poll notices the new generation within
+                // 250 ms and unloads the page) before driving the same parked WebView.
+                prev?.cancelAndJoin()
+                if (generation.get() != myGen) return@launch
+                val t0 = System.currentTimeMillis()
                 android.util.Log.i(
                     "IvriirDiag",
-                    "premint failed tmdb=$tmdbId dt=${System.currentTimeMillis() - t0}ms " +
-                        "stage=${a?.stage} detail=${a?.detail}",
+                    "premint start tmdb=$tmdbId ep=$season/$episode target=${target}p src=$source",
                 )
-                null
+                android.util.Log.i("IvriirDiag", "premint mint-begin tmdb=$tmdbId src=$source")
+                val a = runCatching {
+                    // Pass the ACTIVITY, not applicationContext: resolveAttempt attaches the
+                    // WebView to the window, and an unattached one has its renderer reaped mid-mint.
+                    VidfastDirect.resolveAttempt(
+                        context, tmdbId, type, season, episode,
+                        cancel = { generation.get() != myGen },
+                    )
+                }.getOrNull()
+                if (generation.get() != myGen) {
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "premint superseded tmdb=$tmdbId dt=${System.currentTimeMillis() - t0}ms",
+                    )
+                    return@launch
+                }
+                val st = a?.stream
+                if (st != null) {
+                    val rawTop = VidfastDirect.topHeight(st.url, st.headers)
+                    // A cinema-aspect 4K master is 3840x1916, not 2160 tall; a 1080-class source
+                    // can never exceed 1080, so >=1800 is the 2160 rung.
+                    val top = if (rawTop >= 1800) 2160 else rawTop
+                    val e = Entry(
+                        tmdbId = tmdbId, type = type, season = season, episode = episode,
+                        url = st.url, referer = st.referer, headers = st.headers, top = top,
+                        at = System.currentTimeMillis(), requested = target,
+                    )
+                    synchronized(lock) { entries[key] = e }
+                    lastOutcome = 2
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "premint done tmdb=$tmdbId ep=$season/$episode top=${top}p " +
+                            "dt=${System.currentTimeMillis() - t0}ms src=$source",
+                    )
+                    // G6 instant start: write the new stream's master, variant playlist, init and
+                    // first segment into SwapCache through the exact captured headers, so the
+                    // player's startup reads are local HITs instead of ~1-2 s of cold CDN fetches.
+                    // Runs in the cache scope (not tied to a screen): a Search warm that finishes
+                    // while the user is still reading results is on disk before Detail/PLAY, and
+                    // the player's SwapCache.clear() skips clearing for a minted episode.
+                    val deviceCap = if (DeviceCapabilities.supportsUhd24("video/avc") ||
+                        DeviceCapabilities.supportsUhd24("video/hevc")
+                    ) 2160 else 1080
+                    val openRung = if (qualityRung(top) >= 2160) deviceCap
+                        else qualityRung(top).coerceIn(480, deviceCap)
+                    val pfKey = LadderPrefetch.key(tmdbId, type, season, episode, st.url)
+                    scope.launch {
+                        runCatching {
+                            LadderPrefetch.prefetch(
+                                context = context.applicationContext,
+                                cacheKey = pfKey,
+                                masterUrl = st.url,
+                                referer = st.referer,
+                                extraHeaders = st.headers,
+                                rung = openRung,
+                                // ONE segment: init + seg0 is all the first frame needs. Two
+                                // segments (measured 2026-12-15 on AFTMM: 15.5 MB, same 2.2 s TTFF,
+                                // READY no earlier) only adds ~7 MB and prefetch time.
+                                segments = 1,
+                            )
+                        }
+                    }
+                } else {
+                    lastOutcome = 3
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "premint failed tmdb=$tmdbId dt=${System.currentTimeMillis() - t0}ms " +
+                            "stage=${a?.stage} detail=${a?.detail} src=$source",
+                    )
+                }
+            }
+            active = Active(key, newJob, source, priority)
+            lastJob = newJob
+            newJob.invokeOnCompletion {
+                synchronized(lock) { if (active?.job === newJob) active = null }
             }
         }
     }
@@ -5186,23 +5488,28 @@ private object VidfastMintCache {
         timeoutMs: Long,
     ): Entry? {
         val key = Key(tmdbId, type, season, episode)
-        val j = job
-        if (j == null || jobKey != key) return peek(tmdbId, type, season, episode)
-        kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { runCatching { j.await() } }
+        val cur = synchronized(lock) { active }
+        if (cur != null && cur.key == key) {
+            kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+                runCatching { cur.job.join() }
+            }
+        }
         return peek(tmdbId, type, season, episode)
+    }
+
+    private fun peekLocked(key: Key): Entry? {
+        val e = entries[key] ?: return null
+        if (System.currentTimeMillis() - e.at > TTL_MS) {
+            // Drop an expired URL so a stale token is never handed to the player.
+            entries.remove(key)
+            return null
+        }
+        return e
     }
 
     fun peek(tmdbId: Int, type: String, season: Int, episode: Int): Entry? {
         val key = Key(tmdbId, type, season, episode)
-        synchronized(lock) {
-            val e = entries[key] ?: return null
-            if (System.currentTimeMillis() - e.at > TTL_MS) {
-                // Drop an expired URL so a stale token is never handed to the player.
-                entries.remove(key)
-                return null
-            }
-            return e
-        }
+        synchronized(lock) { return peekLocked(key) }
     }
 
     /**
@@ -5917,41 +6224,46 @@ private fun NativePlayer(
             }
         }
 
+        // The stream's real ceiling: from the recorded ladder when present (no extra fetch),
+        // otherwise a master read. Reported upward ALWAYS, because the Detail-planned vidfast
+        // switch (proactiveTarget >= 1080) must fire on Auto preference too; the clamp below is
+        // what only applies to an explicit saved quality. On Auto without a Detail target this is
+        // one background master read that does not block PLAY (prepare() already ran).
+        // NOTE: must be off the main thread - a blocking fetch here throws
+        // NetworkOnMainThreadException, which the helper swallows into an empty list, and
+        // the clamp silently did nothing (measured: still flapping at 2160p bounds).
+        // The engine ladder is the whole point of P2: when it is present, the clamp
+        // must NOT fetch the master again (that fetch was one of the three PLAY-path
+        // round trips). Fall back to the master only for a title never laddered.
+        val rendered = if (ladderVariants.isEmpty()) {
+            withContext(Dispatchers.IO) { EngineApi.renditions(hlsUrl, referer) }
+        } else {
+            emptyList()
+        }
+        val streamMax = if (ladderVariants.isNotEmpty()) {
+            ladderVariants.maxOf { it.rung }
+        } else {
+            rendered.maxOfOrNull {
+                PlaybackPolicy.standardRung(it.width, it.height) ?: it.height
+            } ?: 0
+        }
+        // Logged because an empty list is otherwise invisible: it means the master carried no
+        // STREAM-INF variants (a bare media playlist) and every pin decision is skipped.
+        android.util.Log.i(
+            "IvriirDiag",
+            "renditions attempt$attemptKey n=${rendered.size} " +
+                "heights=${rendered.map { it.height }} " +
+                "rungs=${rendered.map { PlaybackPolicy.standardRung(it.width, it.height) }} " +
+                "streamMax=$streamMax saved=$savedQuality pin=$pinHeight",
+        )
+        // Report the stream's real ceiling upward: PlayerScreen decides whether vidfast is
+        // worth its ~11-13 s mint (only when 4K is wanted AND this stream cannot supply it).
+        onStreamMax(streamMax)
         // A saved quality is a PREFERENCE, not a promise: if the user last picked 4K and this
         // stream tops out at 1080p, honouring 2160p kept the ceiling at 3840x2160, enabled the
         // heavy rendition and made the selector flap (measured: ratio 0.94, 11 switches, 1
         // rebuffer on a 1080p-max source). Clamp to the stream's real maximum and persist it.
         if (savedQuality != null) {
-            // NOTE: must be off the main thread - a blocking fetch here throws
-            // NetworkOnMainThreadException, which the helper swallows into an empty list, and
-            // the clamp silently did nothing (measured: still flapping at 2160p bounds).
-            // The engine ladder is the whole point of P2: when it is present, the clamp
-            // must NOT fetch the master again (that fetch was one of the three PLAY-path
-            // round trips). Fall back to the master only for a title never laddered.
-            val rendered = if (ladderVariants.isEmpty()) {
-                withContext(Dispatchers.IO) { EngineApi.renditions(hlsUrl, referer) }
-            } else {
-                emptyList()
-            }
-            val streamMax = if (ladderVariants.isNotEmpty()) {
-                ladderVariants.maxOf { it.rung }
-            } else {
-                rendered.maxOfOrNull {
-                    PlaybackPolicy.standardRung(it.width, it.height) ?: it.height
-                } ?: 0
-            }
-            // Logged because an empty list is otherwise invisible: it means the master carried no
-            // STREAM-INF variants (a bare media playlist) and every pin decision is skipped.
-            android.util.Log.i(
-                "IvriirDiag",
-                "renditions attempt$attemptKey n=${rendered.size} " +
-                    "heights=${rendered.map { it.height }} " +
-                    "rungs=${rendered.map { PlaybackPolicy.standardRung(it.width, it.height) }} " +
-                    "streamMax=$streamMax saved=$savedQuality pin=$pinHeight",
-            )
-            // Report the stream's real ceiling upward: PlayerScreen decides whether vidfast is
-            // worth its ~11-13 s mint (only when 4K is wanted AND this stream cannot supply it).
-            onStreamMax(streamMax)
             // The ladder in hand may belong to the PREVIOUS source: after a vidfast 4K swap the
             // rebuilt player still carries cinesrc's 1080 ladder, so the clamp 'proved' a 1080 top
             // on a minted master that is 2160 (measured: switch-clamp target=2160 streamMax=1080
