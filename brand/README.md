@@ -98,6 +98,11 @@ The APK resources are the shipped copy: app manifest points `android:icon="@mipm
   set IVRIIR in lower case or another face.
 - **Do not** use the icon on a photograph without a solid panel of clear space.
 
+**Fire TV focus note:** Fire TV adds its own grey highlight wash to whichever app tile is focused.
+The stored icon/banner field is still pure black `#000000`; unfocused Fire TV pixels measure
+`(0, 0, 0)`. The grey is platform UI, not part of the artwork, and cannot be removed by changing the
+app's banner image. Judge the field colour from the unfocused tile (or the icons/banner masters).
+
 ## Verification
 
 - App + assets verified on **emulator-5554** (Android TV API 28) and **Fire TV AFTMM** (API 25):

@@ -39,6 +39,7 @@ From the emulator Home screen, click **Add app to favorites**, select **Ivriir**
 - Result: the pure-black Acquire tile reads clearly at launcher size: four ink brackets around one green dot with the all-caps IVRIIR wordmark on the right. The Fire TV focused state keeps the mark legible under the focus wash and adds the "Ivriir" label. The square adaptive icon in Settings shows brackets + dot on black without clipping.
 - Mobile/dark: native TV surfaces only (Android TV API 28 emulator, Fire TV AFTMM API 25); both dark. No mobile browser surface exists for this app.
 - Console/network: brand sheet in Chrome produced 0 console messages and 9/9 successful local requests. The launcher checks are native, so console/network do not apply; runtime evidence is adb/uiautomator/package state instead.
+- Pixel check on the Fire TV captures: the **unfocused** Ivriir tile background samples `(0, 0, 0)` (pure black); the same tile while **focused** samples `(67, 67, 67)` / `(34, 34, 34)` because Fire TV overlays its own focus wash. The artwork itself is `#000000`; the grey is launcher UI, not the banner.
 - Defects found: none in the final captures. During the build, the shared repo's unrelated in-flight `ProfilesScreen` changes broke compilation, so the verification APK was built from a clean worktree at HEAD `0e58dfc` plus this kit's changes. An earlier nested-SVG lockup structure produced svg_audit overflow warnings; final lockups are flattened.
 
 ## Fixes made
