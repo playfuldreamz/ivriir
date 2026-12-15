@@ -495,10 +495,20 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   RESULTS; Detail tmdb 123025 cert=PG-13 allowed; switched back main, deleted TEEN (`purge ...
   keys=0`, `remaining=1`), Home main YOU with 5 Continue entries unchanged; 0 TV FATAL/ANR;
   (d) 20-char name `PRABCDEFGHIJKLMNOPQR` saved, card ellipsis + full labels on action row fit
-  one row at 1.0 (`qa/runs/g15-20chars-editor.png`, `g15-21-profiles-20chars.png`). Observed but
-  not fixed: on emulator cinesrc Only Murders S1E1, picking 720p from QUALITY logged `apply ui
-  target=720 from=1080` -> `apply timeout want=720 rend=null` then rapid watchdog triggers
-  (attempts 16-23 on vixsrc-direct frozen); untouched quality-switch code; separate playback
-  follow-up needed. Remaining gaps: TV TEEN playback not run (switch/Home/Search/Detail done);
-  exact embedded-label match on second multi-track source; cinesrc quality-switch/watchdog loop;
-  G7 TalkBack unavailable on Fire OS; G5 AD/SDH source-bound; plan 10 Phase 0.
+  one row at 1.0 (`qa/runs/g15-20chars-editor.png`, `g15-21-profiles-20chars.png`). (e) cinesrc
+  720p quality switch + watchdog loop fixed 2026-12-15: picking 720p on cinesrc Only Murders
+  S1E1 hit a dead cinesrc 720 variant (HTTP 530) and exposed stale `stallPos`/`stallSince` not
+  keyed on `attempt`, so each fresh rescue attempt fired the watchdog within one tick and
+  pushed vixsrc-direct repeatedly (attempts 1..23 in ~8 s). Fix: key stall clock on `attempt`
+  and never push a second vixsrc-direct candidate when one is already in `allAttempts`
+  (`watchdog vixsrc already tried -> vidfast` fallback). Verified emulator real flow: cinesrc
+  opened at 1080p; pick 720 -> single `watchdog trigger frozen=3s asked=720 attempt=0
+  backend=cinesrc` 23:29:01.720 -> `vixsrc mint ... top=720 ms=791 force=true` -> `attempt=1
+  backend=vixsrc-direct ... state=3 rend=1280x720` from 23:29:14.703, advancing healthy through
+  35 s (`g17-quality-fix720-playing.png`: OSD `QUALITY 720P`, `PLAYING ? 720P ? VIXSRC-DIRECT ?
+  BUF HEALTHY`); no loop, no Ivriir FATAL. cinesrc's 720 variant remains source-side HTTP 530.
+  TV AFTMM updated to gk115 via install -r (Home main YOU, 5 Continue unchanged, only YOU, PIN
+  off; no TV playback test for this fix). Remaining gaps: TV TEEN playback not run
+  (switch/Home/Search/Detail done); exact embedded-label match on second multi-track source;
+  cinesrc 720 variant dead CDN-side (client rescues once); G7 TalkBack unavailable on Fire OS;
+  G5 AD/SDH source-bound; plan 10 Phase 0.

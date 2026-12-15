@@ -3879,8 +3879,13 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // restart the title (the player is recreated with a new attempt key).
     var resumeAfterSwitchMs by remember { mutableStateOf(0L) }
     // Stall detector feeding the 4K trigger: last position and the moment it last advanced.
-    var stallPos by remember { mutableStateOf(-1L) }
-    var stallSince by remember { mutableStateOf(0L) }
+    // Keyed on attempt: a failover/rescue attempt starts at resumeAfterSwitchMs (or 0) with an
+    // empty buffer; carrying the previous attempt's stall clock made the fresh attempt look
+    // frozen immediately (>3 s old) and fired the watchdog again within one tick, spawning a
+    // rapid vixsrc-direct push loop (measured 2026-12-15: attempts 1..23 in ~8 s after a dead
+    // cinesrc 720 variant returned HTTP 530).
+    var stallPos by remember(attempt) { mutableStateOf(-1L) }
+    var stallSince by remember(attempt) { mutableStateOf(0L) }
     // One watchdog decision per attempt: the old separate ladders could each fire once and
     // fight over the same freeze clock. Reset with attemptKey so a new source gets a fresh run.
     var watchdogFired by remember(attempt) { mutableStateOf(false) }
@@ -4725,23 +4730,36 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                 }
                             } else {
                                 status = Str.sourceStalledVixsrc
-                                scope.launch {
-                                    val direct = withContext(Dispatchers.IO) {
-                                        VixsrcDirect.resolve(
-                                            request.tmdbId, request.type, request.season, request.episode,
-                                            force = true,
-                                        )
-                                    }
-                                    if (direct != null) {
-                                        attempt = pushCandidate(
-                                            EngineApi.Candidate(
-                                                "vixsrc-direct", direct.url, direct.referer,
-                                                "application/x-mpegURL",
-                                            ),
-                                        )
-                                        status = Str.switchedToVixsrc
-                                    } else {
-                                        startVidfastSwitch(if (asked > 0) asked else 1080, "watchdog")
+                                // Never push a second vixsrc-direct after one was already added
+                                // (initial list or earlier rescue): re-minting the same device
+                                // source for a 720 ceiling cannot fix a frozen 720 stream and a
+                                // stale stall clock made this fire every tick (attempts 1..23).
+                                val vixsrcAlready = allAttempts.any { it.backend == "vixsrc-direct" }
+                                if (vixsrcAlready) {
+                                    android.util.Log.i(
+                                        "IvriirDiag",
+                                        "watchdog vixsrc already tried asked=$asked attempt=$attempt -> vidfast",
+                                    )
+                                    startVidfastSwitch(if (asked > 0) asked else 1080, "watchdog")
+                                } else {
+                                    scope.launch {
+                                        val direct = withContext(Dispatchers.IO) {
+                                            VixsrcDirect.resolve(
+                                                request.tmdbId, request.type, request.season, request.episode,
+                                                force = true,
+                                            )
+                                        }
+                                        if (direct != null) {
+                                            attempt = pushCandidate(
+                                                EngineApi.Candidate(
+                                                    "vixsrc-direct", direct.url, direct.referer,
+                                                    "application/x-mpegURL",
+                                                ),
+                                            )
+                                            status = Str.switchedToVixsrc
+                                        } else {
+                                            startVidfastSwitch(if (asked > 0) asked else 1080, "watchdog")
+                                        }
                                     }
                                 }
                             }
