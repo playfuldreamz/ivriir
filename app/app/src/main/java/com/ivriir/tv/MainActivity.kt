@@ -640,7 +640,8 @@ private fun App(
                     Screen.Search -> when {
                         search.loading -> "SEARCHING"
                         search.results.isNotEmpty() -> "${search.results.size} RESULTS"
-                        search.loaded -> "NO RESULTS"
+                        // An empty field shows Recent; it is not a failed search.
+                        search.loaded && search.query.isNotBlank() -> "NO RESULTS"
                         else -> ""
                     }
                     else -> ""
@@ -2471,11 +2472,18 @@ private fun SearchScreen(
             error = null
             queuedHint = null
             try {
-                results = withContext(Dispatchers.IO) { EngineApi.search(q) }
-                state.loaded = true
+                val found = withContext(Dispatchers.IO) { EngineApi.search(q) }
+                // A slow response must not overwrite the screen after the user has already
+                // cleared the field: an empty query shows Recent, never stale results.
+                if (query.trim() == q) {
+                    results = found
+                    state.loaded = true
+                }
             } catch (e: Exception) {
-                error = e.message ?: "search failed"
-                results = emptyList()
+                if (query.trim() == q) {
+                    error = e.message ?: "search failed"
+                    results = emptyList()
+                }
             } finally {
                 loading = false
                 sync()
@@ -2571,6 +2579,9 @@ private fun SearchScreen(
         if (q.length >= 2) {
             kotlinx.coroutines.delay(650)
             doSearch(q)
+        } else if (q.isEmpty() && results.isNotEmpty()) {
+            // Backspacing to an empty field returns the screen to its Recent state.
+            doSearch("")
         }
     }
 
@@ -2579,6 +2590,12 @@ private fun SearchScreen(
     // The query owns the screen because typing is the expensive action on a TV remote.
     val fieldFocus = remember { FocusRequester() }
     val firstResultFocus = remember { FocusRequester() }
+    // Recent searches: local, persisted, newest first. Shown only while the query is empty.
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var recents by remember { mutableStateOf(SearchRecents.list(ctx)) }
+    var clearFocused by remember { mutableStateOf(false) }
+    val showRecents = query.isBlank() && results.isEmpty() && recents.isNotEmpty()
+    val firstRecentFocus = remember { FocusRequester() }
     var fieldFocused by remember { mutableStateOf(false) }
     // On a TV the leanback keyboard is modal and swallows DOWN. After the user dismisses it with
     // BACK the field loses focus; hand focus to the first result so the next action is a choice,
@@ -2586,12 +2603,13 @@ private fun SearchScreen(
     var fieldWasFocused by remember { mutableStateOf(false) }
     var suppressResultFocus by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { runCatching { fieldFocus.requestFocus() } }
-    LaunchedEffect(fieldFocused, results) {
+    LaunchedEffect(fieldFocused, results, recents) {
         if (fieldFocused) {
             fieldWasFocused = true
             suppressResultFocus = false
-        } else if (fieldWasFocused && !suppressResultFocus && results.isNotEmpty()) {
-            runCatching { firstResultFocus.requestFocus() }
+        } else if (fieldWasFocused && !suppressResultFocus && (results.isNotEmpty() || showRecents)) {
+            if (results.isNotEmpty()) runCatching { firstResultFocus.requestFocus() }
+            else runCatching { firstRecentFocus.requestFocus() }
             fieldWasFocused = false
         }
     }
@@ -2601,10 +2619,17 @@ private fun SearchScreen(
             // Root-level preview: the field's own handler does not fire on AFTMM (no log),
             // so DOWN is intercepted here before the text field swallows it.
             if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown &&
-                fieldFocused && results.isNotEmpty()
+                fieldFocused && (results.isNotEmpty() || showRecents)
             ) {
-                val ok = runCatching { firstResultFocus.requestFocus() }.isSuccess
-                android.util.Log.i("IvriirDiag", "search root down ok=$ok results=${results.size}")
+                val ok = if (results.isNotEmpty()) {
+                    runCatching { firstResultFocus.requestFocus() }.isSuccess
+                } else {
+                    runCatching { firstRecentFocus.requestFocus() }.isSuccess
+                }
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "search root down ok=$ok results=${results.size} recents=${recents.size}",
+                )
                 true
             } else {
                 false
@@ -2642,7 +2667,10 @@ private fun SearchScreen(
                             // The scene's blinking signal caret.
                             cursorBrush = SolidColor(SG.signal),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                            keyboardActions = KeyboardActions(onSearch = { doSearch(query) }),
+                            keyboardActions = KeyboardActions(onSearch = {
+                                recents = SearchRecents.add(ctx, query)
+                                doSearch(query)
+                            }),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .focusRequester(fieldFocus)
@@ -2662,9 +2690,13 @@ private fun SearchScreen(
                                             // not bound yet (measured on AFTMM: focus stayed in the
                                             // field and results were unreachable), so fall back to
                                             // the focus system and log which path ran.
-                                            val direct = runCatching {
-                                                firstResultFocus.requestFocus()
-                                            }.isSuccess
+                                            val direct = when {
+                                                results.isNotEmpty() ->
+                                                    runCatching { firstResultFocus.requestFocus() }.isSuccess
+                                                showRecents ->
+                                                    runCatching { firstRecentFocus.requestFocus() }.isSuccess
+                                                else -> false
+                                            }
                                             val moved = if (!direct) {
                                                 runCatching {
                                                     focusManager.moveFocus(FocusDirection.Down)
@@ -2697,7 +2729,33 @@ private fun SearchScreen(
                     Spacer(Modifier.height(4.dp))
                 }
 
-                if (results.isEmpty()) {
+                if (results.isEmpty() && query.isBlank()) {
+                    if (recents.isNotEmpty()) {
+                        Spacer(Modifier.height(16.dp))
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            SgLabel("\u25b8", color = SG.signal, size = 10)
+                            Spacer(Modifier.width(6.dp))
+                            SgLabel("RECENT", color = SG.ink, size = ST.meta)
+                            Spacer(Modifier.weight(1f))
+                            SgLabel("OK = SEARCH AGAIN", size = ST.micro)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        recents.forEachIndexed { idx, recent ->
+                            RecentQueryRow(
+                                query = recent,
+                                focusRequester = if (idx == 0) firstRecentFocus else null,
+                            ) {
+                                query = recent
+                                doSearch(recent)
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        ClearRecentsRow(onFocusChanged = { clearFocused = it }) {
+                            recents = SearchRecents.clear(ctx)
+                            runCatching { fieldFocus.requestFocus() }
+                        }
+                    }
+                } else if (results.isEmpty()) {
                     Spacer(Modifier.height(16.dp))
                     Box(Modifier.fillMaxWidth().border(1.dp, SG.line).padding(16.dp)) {
                         SgLabel(
@@ -2722,6 +2780,8 @@ private fun SearchScreen(
                                             // Product flow: a result ALWAYS opens Detail, which
                                             // lazily resolves the measured quality ladder; the user
                                             // presses PLAY there. Only Home's resume row skips Detail.
+                                            // Opening a result commits the query to Recent searches.
+                                            recents = SearchRecents.add(ctx, state.query.ifBlank { query })
                                             onOpenDetail(item.asRowItem())
                                         }
                                     }
@@ -2736,7 +2796,18 @@ private fun SearchScreen(
                 Row(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 12.dp), horizontalArrangement = Arrangement.End) {
                     SgLabel(
                         if (fieldFocused) {
-                            "OK = TYPE   \u00b7   DOWN = RESULTS   \u00b7   BACK = HOME"
+                            val down = when {
+                                results.isNotEmpty() -> "   \u00b7   DOWN = RESULTS"
+                                showRecents -> "   \u00b7   DOWN = RECENT"
+                                else -> ""
+                            }
+                            "OK = TYPE$down   \u00b7   BACK = HOME"
+                        } else if (results.isEmpty() && showRecents) {
+                            if (clearFocused) {
+                                "OK = CLEAR   \u00b7   UP = RECENT   \u00b7   BACK = HOME"
+                            } else {
+                                "OK = SEARCH AGAIN   \u00b7   UP = QUERY   \u00b7   BACK = HOME"
+                            }
                         } else {
                             "OK = PLAY   \u00b7   UP = QUERY   \u00b7   BACK = HOME"
                         },
@@ -2753,6 +2824,63 @@ private fun SearchScreen(
  * A custom focusable Row rather than a tv-material3 Card: Card's 1.1 focus scale on a full-width
  * grid cell paints over its neighbour, and this row's only focus affordance is the signal border.
  */
+/**
+ * One recent-search row: the query in the mono label voice with the magnifier glyph, focus ring
+ * matching SgResultRow (2dp signal border, panel fill). OK re-runs the query.
+ */
+@Composable
+private fun RecentQueryRow(
+    query: String,
+    focusRequester: FocusRequester? = null,
+    onClick: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    Row(
+        Modifier.fillMaxWidth()
+            .onFocusChanged { focused = it.isFocused }
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .clickable(onClick = onClick)
+            .background(if (focused) SG.panel else Color.Transparent)
+            .border(2.dp, if (focused) SG.signal else Color.Transparent)
+            .padding(horizontal = 8.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("\u2315", color = if (focused) SG.signal else SG.muted, fontSize = 13.sp)
+        Spacer(Modifier.width(10.dp))
+        SgLabel(
+            query.uppercase(),
+            color = if (focused) SG.ink else SG.muted,
+            size = 12,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+        )
+        SgLabel("\u21b5", color = if (focused) SG.signal else SG.muted, size = 12)
+    }
+}
+
+/** Clears the recent-search list and hands focus back to the query field. */
+@Composable
+private fun ClearRecentsRow(
+    onFocusChanged: (Boolean) -> Unit = {},
+    onClick: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    Row(
+        Modifier
+            .onFocusChanged {
+                focused = it.isFocused
+                onFocusChanged(it.isFocused)
+            }
+            .clickable(onClick = onClick)
+            .border(1.dp, if (focused) SG.amber else SG.line)
+            .background(if (focused) SG.panel else Color.Transparent)
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SgLabel("CLEAR RECENT SEARCHES", color = if (focused) SG.amber else SG.muted, size = ST.micro)
+    }
+}
+
 @Composable
 private fun SgResultRow(
     item: EngineApi.Item,

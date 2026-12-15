@@ -53,11 +53,19 @@ possible later.
 no unlabeled icon-only controls; visual pass shows no clipping at the largest text setting.
 
 ## Status
-- G1: ranking **done** (2026-12-15) — engine `/v1/search` now merges TMDB multi-search with the
-  upstream, dedupes on tmdbId+type, and ranks exact title > prefix > contains with popularity and
-  rating tie-breaks. Deployed `50a92380-e5b7-407f-a347-ebe36a9a9405`. Live: "game of thrones" →
-  Game of Thrones (tmdb 1399, tv 2011) first; "only murders in the building" → 107113 first;
-  "the dark knight" → 155 first; "breaking bad" → 1396 first. Emulator: search → first result →
-  Detail tmdb=1399. **Remaining for G1:** recent searches on the Search screen (needs its own
-  design-gate pick as a new surface).
-- G2–G7: pending
+- G1: **done** (2026-12-15).
+  - Ranking: engine `/v1/search` merges TMDB multi-search with the upstream, dedupes on
+    tmdbId+type, and ranks exact title > prefix > contains with popularity and rating tie-breaks.
+    Deployed `50a92380-e5b7-407f-a347-ebe36a9a9405`. Live: "game of thrones" → Game of Thrones
+    (tmdb 1399, tv 2011) first; "only murders in the building" → 107113 first; "the dark knight" →
+    155 first; "breaking bad" → 1396 first.
+  - Recent searches: `SearchRecents` (local SharedPreferences, max 6, newest first, case-insensitive
+    dedupe, recorded on result open and IME search — never on debounced keystrokes). RECENT block
+    under the Search field with focusable query rows and an amber CLEAR RECENT SEARCHES row;
+    backspacing to empty returns to RECENT and drops stale results; focus-aware footer
+    (`OK = SEARCH AGAIN`, `OK = CLEAR`, `OK = TYPE · DOWN = RECENT`). Evidence: emulator
+    `qa/runs/recents-1-empty.png` … `recents-10-clear-persisted.png`; reports
+    `design/polish-2026-12-14-search-recents.md`,
+    `design/visual-proof-2026-12-14-search-recents.md` (validated). Commit in Ivriir with
+    `Design-Study: ivriir-search`.
+- G2–G7: pending. Next: **G2 discovery + Detail enrichment**.
