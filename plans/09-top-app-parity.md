@@ -482,8 +482,23 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   vixsrc-direct (`subs off`), automatic standby switch to vidfast-direct 1080p: `standby commit`
   -> `subs restore off` -> menu `subsmenu n=1 on=false ... sel=false`; explicit ENGLISH [CC]
   selection on vixsrc carried `en` across switch (single side-loaded ENGLISH already selected).
-  Evidence `qa/runs/g15-*.png`, `qa/runs/tv-g15-*.png`, `qa/runs/g16-*.png`; reports
-  `design/polish-2026-12-15-profile-tiers.md`, `design/visual-proof-2026-12-15-profile-tiers.md`
-  (validated). Remaining gaps: per-profile quality live UI check, TEEN switch/play on TV, exact
-  embedded-label match on a second multi-track source, PixelCopy subtitle restore path re-run,
-  G7 TalkBack unavailable on Fire OS, G5 AD/SDH source-bound, plan 10 Phase 0.
+  Evidence `qa/runs/g15-*.png`, `qa/runs/tv-g15-*.png`, `qa/runs/tv-g16-*.png`, `qa/runs/g16-*.png`;
+  reports `design/polish-2026-12-15-profile-tiers.md`,
+  `design/visual-proof-2026-12-15-profile-tiers.md` (validated).
+- G4/G5 verification follow-up (2026-12-15, docs/evidence only; no code change): (a) per-profile
+  saved quality isolated: main seeded 480, KIDS seeded 720 (QA `setQuality`), KIDS diagnostic
+  playback `renditions attempt0 ... saved=720 pin=0`, main `renditions ... saved=480 pin=0`;
+  (b) subtitle Off restored on PixelCopy fallback too: `subs off` -> `swap-handoff ... allowStandby=false`
+  -> `swap-fallback reason=unavailable` -> `subs restore off` (22:52:07.204); (c) TV AFTMM TEEN
+  switch/Home/Search/Detail: `profile switch ... cap=pg13`, `home profile=... cap=pg13 rows=Top 10
+  for kids:10, Kids movies:12, Kids series:12, Family top rated:11`; Search "the dark knight" 7
+  RESULTS; Detail tmdb 123025 cert=PG-13 allowed; switched back main, deleted TEEN (`purge ...
+  keys=0`, `remaining=1`), Home main YOU with 5 Continue entries unchanged; 0 TV FATAL/ANR;
+  (d) 20-char name `PRABCDEFGHIJKLMNOPQR` saved, card ellipsis + full labels on action row fit
+  one row at 1.0 (`qa/runs/g15-20chars-editor.png`, `g15-21-profiles-20chars.png`). Observed but
+  not fixed: on emulator cinesrc Only Murders S1E1, picking 720p from QUALITY logged `apply ui
+  target=720 from=1080` -> `apply timeout want=720 rend=null` then rapid watchdog triggers
+  (attempts 16-23 on vixsrc-direct frozen); untouched quality-switch code; separate playback
+  follow-up needed. Remaining gaps: TV TEEN playback not run (switch/Home/Search/Detail done);
+  exact embedded-label match on second multi-track source; cinesrc quality-switch/watchdog loop;
+  G7 TalkBack unavailable on Fire OS; G5 AD/SDH source-bound; plan 10 Phase 0.
