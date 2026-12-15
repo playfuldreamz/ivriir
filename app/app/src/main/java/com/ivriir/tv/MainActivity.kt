@@ -1602,6 +1602,9 @@ private fun DetailScreen(
     // Owned here so the initial focus settle can return the page to the top (see the focus effect).
     val detailScroll = rememberScrollState()
     var initialScrollSettled by remember(item.tmdbId) { mutableStateOf(false) }
+    // Last engine queue request sent from this Detail visit, keyed by title + episode + retry.
+    // A resolve-effect restart must never POST /v1/request for the same episode a second time.
+    var lastQueuedKey by remember(item.tmdbId) { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var queued by remember { mutableStateOf<String?>(null) }
@@ -1685,40 +1688,50 @@ private fun DetailScreen(
     // Enrichment is independent of playback resolution: it loads alongside tvInfo/the contract and
     // a failure just leaves the optional sections out (the page still plays).
     LaunchedEffect(item.tmdbId, item.type) {
-        runCatching { withContext(Dispatchers.IO) { EngineApi.detail(item.tmdbId, item.type, capParam) } }
-            .onSuccess { info ->
-                detailInfo = info
-                android.util.Log.i(
-                    "IvriirDiag",
-                    "detail info tmdb=${item.tmdbId} genres=${info.genres.size} " +
-                        "cert=${info.certification ?: "-"} cast=${info.cast.size} " +
-                        "trailer=${info.trailer?.key ?: "-"} similar=${info.similar.size}",
-                )
-            }
-            .onFailure {
-                android.util.Log.w("IvriirDiag", "detail info failed tmdb=${item.tmdbId}: ${it.message}")
-            }
+        try {
+            val info = withContext(Dispatchers.IO) { EngineApi.detail(item.tmdbId, item.type, capParam) }
+            detailInfo = info
+            android.util.Log.i(
+                "IvriirDiag",
+                "detail info tmdb=${item.tmdbId} genres=${info.genres.size} " +
+                    "cert=${info.certification ?: "-"} cast=${info.cast.size} " +
+                    "trailer=${info.trailer?.key ?: "-"} similar=${info.similar.size}",
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // Leaving Detail cancels this effect; that is not a fetch failure (it used to log
+            // "detail info failed ...: The coroutine scope left the composition").
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("IvriirDiag", "detail info failed tmdb=${item.tmdbId}: ${e.message}")
+        }
         detailTried = true
     }
 
     LaunchedEffect(item.tmdbId) {
         if (isTv) {
-            runCatching { withContext(Dispatchers.IO) { EngineApi.tvInfo(item.tmdbId) } }
-                .onSuccess { info ->
-                    tvInfo = info
-                    // Honour a deep-linked season/episode (QA hook) and keep the picker consistent
-                    // with what PLAY will send.
-                    val index = info.seasons.indexOfFirst { it.number == initialSeason }
-                    if (index >= 0) {
-                        seasonIdx = index
-                        episode = initialEpisode.coerceIn(1, maxOf(info.seasons[index].episodes, 1))
-                    }
+            try {
+                val info = withContext(Dispatchers.IO) { EngineApi.tvInfo(item.tmdbId) }
+                tvInfo = info
+                // Honour a deep-linked season/episode (QA hook) and keep the picker consistent
+                // with what PLAY will send.
+                val index = info.seasons.indexOfFirst { it.number == initialSeason }
+                if (index >= 0) {
+                    seasonIdx = index
+                    episode = initialEpisode.coerceIn(1, maxOf(info.seasons[index].episodes, 1))
                 }
-                .onFailure { tvError = it.message }
-            runCatching { withContext(Dispatchers.IO) { ContinueWatching.list(ctx) } }
-                .onSuccess { all ->
-                    resumeEntries = all.filter { it.tmdbId == item.tmdbId && it.type == item.type }
-                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                tvError = e.message
+            }
+            try {
+                val all = withContext(Dispatchers.IO) { ContinueWatching.list(ctx) }
+                resumeEntries = all.filter { it.tmdbId == item.tmdbId && it.type == item.type }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // History is optional decoration on Detail; resolution does not depend on it.
+            }
         }
     }
 
@@ -1729,13 +1742,19 @@ private fun DetailScreen(
         val season = tvInfo?.seasons?.getOrNull(seasonIdx) ?: return@LaunchedEffect
         episodesLoading = true
         episodesError = null
-        runCatching { withContext(Dispatchers.IO) { EngineApi.seasonEpisodes(item.tmdbId, season.number) } }
-            .onSuccess { seasonList = it.episodes }
-            .onFailure {
-                episodesError = it.message
-                seasonList = emptyList()
-            }
-        episodesLoading = false
+        try {
+            seasonList = withContext(Dispatchers.IO) {
+                EngineApi.seasonEpisodes(item.tmdbId, season.number)
+            }.episodes
+            episodesLoading = false
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // Season/episode switch or leaving Detail: the next pass owns the state.
+            throw e
+        } catch (e: Exception) {
+            episodesError = e.message
+            seasonList = emptyList()
+            episodesLoading = false
+        }
     }
 
     // A series' ladder is per EPISODE, so the contract is keyed on the selection as well.
@@ -1744,9 +1763,16 @@ private fun DetailScreen(
     // ladder, and the PLAY gate then left the button reading "… LOADING QUALITY" forever without
     // a request ever being sent. Detail now queues the title with the runner itself, polls while
     // the user is here, and turns the action into CHECK AGAIN after a bounded wait.
-    LaunchedEffect(item.tmdbId, item.type, seasonIdx, episode, tvInfo, resolveRetry) {
+    LaunchedEffect(item.tmdbId, item.type, seasonIdx, episode, tvInfo, tvError, resolveRetry) {
         val seasonNumber = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
         val episodeNumber = if (isTv) episode else 1
+        // A series' season list decides which episode to resolve. Before tvInfo arrives this
+        // effect used to guess season 1, call /v1/play (+ vixsrc, sometimes /v1/request), then get
+        // cancelled and restarted when tvInfo landed — logging "detail resolve failed: The
+        // coroutine scope left the composition" and queueing the title twice. Wait for tvInfo (or
+        // tvError, which falls back to the season-1 guess) — both are keys, so the effect starts
+        // once, after the selection is settled.
+        if (isTv && tvInfo == null && tvError == null) return@LaunchedEffect
         resolveState = 0
         hasPlayableStream = false
         contractRung = 0
@@ -1817,13 +1843,25 @@ private fun DetailScreen(
                     return@LaunchedEffect
                 }
                 resolveState = 1
-                withContext(Dispatchers.IO) {
-                    EngineApi.requestTitle(item.tmdbId, item.type, item.title, seasonNumber, episodeNumber)
+                // One /v1/request per episode (and per explicit CHECK AGAIN retry): the guard is
+                // written BEFORE the network call, so a cancellation mid-POST cannot cause a
+                // duplicate queue on the next pass.
+                val queueKey = "${item.tmdbId}|${item.type}|$seasonNumber|$episodeNumber|$resolveRetry"
+                if (lastQueuedKey != queueKey) {
+                    lastQueuedKey = queueKey
+                    withContext(Dispatchers.IO) {
+                        EngineApi.requestTitle(item.tmdbId, item.type, item.title, seasonNumber, episodeNumber)
+                    }
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "resolve queued tmdb=${item.tmdbId} season=$seasonNumber ep=$episodeNumber",
+                    )
+                } else {
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "resolve queue skip duplicate tmdb=${item.tmdbId} season=$seasonNumber ep=$episodeNumber",
+                    )
                 }
-                android.util.Log.i(
-                    "IvriirDiag",
-                    "resolve queued tmdb=${item.tmdbId} season=$seasonNumber ep=$episodeNumber",
-                )
                 var waitedS = 0
                 // ONE loading state until the answer is known. A title that resolves lands on
                 // PLAYABLE directly; only an exhausted wait becomes CHECK AGAIN, so the page never
@@ -1934,6 +1972,10 @@ private fun DetailScreen(
                 "contract detail rung=${contract.first} kbps=${contract.second} " +
                     "season=$seasonNumber ep=$episodeNumber",
             )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // Normal lifecycle (leaving Detail, switching season/episode, CHECK AGAIN): the next
+            // pass owns the state, so do not log a failure or overwrite resolveState/contractRung.
+            throw e
         } catch (e: Exception) {
             contractRung = 0
             contractKbps = 0

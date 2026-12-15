@@ -270,7 +270,24 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   font_scale 1.0, accessibility off, My List 0, app on Home, pref Auto; side effects: Only
   Murders S3E1 added to Continue Watching (~7%) and GoT S1E1 progress was reset to 0% by the
   fresh-play test. Evidence `qa/runs/tv-g7-*.png` (local, ignored).
-- Next queue: quiet resolve-effect cancellation / duplicate `/v1/request`; P6 breadth table;
-  7movies fallback; G6 follow-ups (self-hosted runner / `requestTitle` on search, parked WebView
-  memory/release policy, vixsrc token reuse). Remaining TV-only gaps: G4 kids/PIN flows re-run on
-  hardware (clean data), G5 subtitle/audio menu depth on TV, G7 TalkBack on a device that has it.
+- Resolve-effect hygiene (2026-12-15, gk108, emulator-5554; non-visual, `Design-Exemption`):
+  DetailScreen resolve `LaunchedEffect` now waits for `tvInfo`/`tvError` before resolving a series
+  (both are keys), so it no longer guesses season 1, starts `/v1/play` + vixsrc, gets cancelled as
+  `tvInfo` lands and restarts; `catch (CancellationException)` is rethrown instead of logging
+  `detail resolve failed: The coroutine scope left the composition` / writing stale
+  `resolveState=2` + `contractRung=0`; `EngineApi.requestTitle` is deduped per
+  `(tmdbId, type, season, episode, resolveRetry)` within a Detail visit with the key written before
+  the POST (explicit CHECK AGAIN retry still re-queues because `resolveRetry` is in the key); the
+  detail-info, tvInfo/ContinueWatching and season-episodes effects also rethrow
+  `CancellationException` instead of logging "detail info failed" or setting stale state on leave.
+  Verified gk108 emulator: GoT 1399 Detail -> single `detail vixsrc hit=true` (no failure lines);
+  leave during tvInfo/info load -> only `nav detail` + `home profile`, zero
+  `detail info failed`/`detail resolve failed`; uncached TV title 259166 (The Last Watch,
+  `detail vixsrc hit=false`) -> exactly one `resolve queued tmdb=259166 season=1 ep=1`, 0 skip, 0
+  failed; leave mid-poll -> no failure log; normal GoT PLAY regression `play tap` 39.349 ->
+  `premint hit` 40.271 -> `firstFrame ttffMs=3517` -> `rend=1920x1080` state=3. Build
+  `assembleRelease` exit 0. No playback/visual code change beyond the Detail resolve effect.
+- Next queue: P6 breadth table; 7movies fallback; G6 follow-ups (self-hosted runner /
+  `requestTitle` on search, parked WebView memory/release policy, vixsrc token reuse). Remaining
+  TV-only gaps: G4 kids/PIN flows re-run on hardware (clean data), G5 subtitle/audio menu depth on
+  TV, G7 TalkBack on a device that has it.
