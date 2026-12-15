@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192" role="img" aria-labelledby="title">
+  <title id="title">Ivriir symbol — for light grounds</title>
+  <g id="symbol-acquire">
+    <path fill="#080B0A" d="M0 64V0H64V24H24V64ZM128 0H192V64H168V24H128ZM0 128V192H64V168H24V128ZM128 192H192V128H168V168H128Z"/>
+    <circle fill="#0B6A3F" cx="96" cy="96" r="28"/>
+  </g>
+</svg>

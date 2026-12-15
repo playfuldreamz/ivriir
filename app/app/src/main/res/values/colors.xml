@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Pure black app-icon field, chosen by the user; Signal Guide UI keeps #080B0A. -->
+    <color name="ic_launcher_background">#000000</color>
+</resources>
