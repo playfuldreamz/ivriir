@@ -143,8 +143,17 @@
 
 ## Remaining gaps
 
-- Emulator-only (software decode, API 28): G7 was not installed or signed off on the Fire TV AFTMM
-  (`192.168.1.195:5555` still has gk89 / G6). TV sign-off for G1-G7 is the next device pass.
+- TV sign-off (AFTMM `192.168.1.195:5555`, Fire OS 7.1.2 / API 25, gk107 APK installed over gk89,
+  2026-12-15) completed after the emulator runs: real-flow Search -> Detail -> PLAY on TV verified
+  4K playback (`rend=3840x2160`, state=3; GoT PLAY->firstFrame 3.04 s: tap 05:03:16.925, premint hit
+  17.697, firstFrame 19.962 `ttffMs=1807`), 1080-class Only Murders S3E1 PLAY->firstFrame 2.94 s
+  (`ttffMs=1557`), SKIP RECAP + `skip-recap to=55300ms`, My List persistence/removal, Profiles/
+  editor/PIN layout, and font_scale 2.0 on Home, Search results and Detail
+  (`qa/runs/tv-g7-25-font2-home.png`, `qa/runs/tv-g7-26-font2-results.png`,
+  `qa/runs/tv-g7-27-font2-detail.png`). Fire OS has no Google TalkBack/VoiceView package, so the
+  TalkBack walkthrough stays emulator-API-28 evidence; the 2.0 Player OSD screenshot stays emulator
+  evidence (TV 2.0 run covered Home/Search/Detail). TV was left at font_scale 1.0, accessibility off,
+  My List 0, pref Auto, main profile.
 - TalkBack speech audio is not captured in this headless emulator run: TalkBack was confirmed enabled
   (`enabled_accessibility_services` + TTS bound + SpeechController audio-focus requests) and every
   focus stop was proved with uiautomator `focused="true"` content-desc dumps, but the audible wording

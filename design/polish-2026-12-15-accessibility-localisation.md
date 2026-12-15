@@ -11,10 +11,14 @@
 
 ## Verdict
 
-- Ready for emulator sign-off; no P0/P1 left on the emulator surfaces covered. TV AFTMM sign-off for
-  G1-G7 is still pending (TV is on gk89). Remaining gaps are recorded in the visual proof: TalkBack
-  spoken audio not captured, Search field editable-node description caveat, 2-line synopsis cap at
-  font_scale 2.0, and 1920x1080-only testing.
+- Ready; no P0/P1 left on the emulator surfaces covered. TV AFTMM sign-off for G1-G7 completed on
+  gk107 (Fire OS 7.1.2 / API 25): real-flow 4K playback + 3.04 s warm start, 1080-class 2.94 s warm
+  start, SKIP RECAP + 1080p playback, My List add/persist/remove, Profiles/editor/PIN layout, and
+  font_scale 2.0 on Home/Search/Detail all verified on hardware (see plan 09 TV sign-off bullet).
+  Remaining gaps are recorded in the visual proof: TalkBack spoken audio not captured (Fire OS has
+  no TalkBack package; emulator-only), Search field editable-node description caveat, 2-line
+  synopsis cap at font_scale 2.0, and 1920x1080-only testing; G4 kids/PIN flows and G5 subtitle/audio
+  menu depth were not re-run on the TV.
 - Passes not applicable and why: none skipped; "mobile native" is reinterpreted for a 10-foot TV
   surface as remote/D-pad ergonomics because there is no touch input or browser viewport.
 

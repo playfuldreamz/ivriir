@@ -234,12 +234,43 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   card boxes; `python qa/test_nav.py` Ran 5 OK; py_compile OK. Reports
   `design/polish-2026-12-15-accessibility-localisation.md`,
   `design/visual-proof-2026-12-15-accessibility-localisation.md` (strict validator PASS).
-  Gaps: emulator-only (TV AFTMM still gk89/G6; TV sign-off for G1-G7 pending); TalkBack speech audio
-  not captured, Search field focused EditText node has empty content-desc while its child/wrapper
-  View carries "Search field. Type a title." (exact spoken wording unverified); 2-line synopsis cap
-  at 2.0 is a deliberate large-text trade-off; 1920x1080 only. Commit carries
-  `Design-Study: ivriir-player`.
-- Next queue: TV AFTMM sign-off pass for G1-G7 (installs the G7 build, re-runs real flows and the
-  large-text check on hardware); quiet resolve-effect cancellation / duplicate `/v1/request`;
-  P6 breadth table; 7movies fallback; G6 follow-ups (self-hosted runner / `requestTitle` on search,
-  parked WebView memory/release policy, vixsrc token reuse).
+  Gaps at G7 commit: TalkBack speech audio not captured, Search field focused EditText node has
+  empty content-desc while its child/wrapper View carries "Search field. Type a title." (exact
+  spoken wording unverified); 2-line synopsis cap at 2.0 is a deliberate large-text trade-off;
+  1920x1080 only. Commit carries `Design-Study: ivriir-player`.
+- TV sign-off (AFTMM `192.168.1.195:5555`, Fire OS 7.1.2 / API 25, gk107 APK installed over gk89;
+  2026-12-15): existing data kept (main profile YOU, quality pref Auto untouched). G1: Search
+  "game of thrones" -> 20 RESULTS, Game of Thrones (series, 2011, 8.5) first + focused; Search
+  "only murders in the building" (input typo "sbuilding") -> 12 RESULTS, Only Murders in the
+  Building (2021) first; after relaunch Search empty showed RECENT rows (Game of Thrones, Only
+  Murders..., Game of Thrones, Bad Day) + CLEAR RECENT SEARCHES. G2: Detail 1399 showed 720P/
+  1080P/4K pills, RESUME 32:35, title, synopsis, TV-MA + 3 genres, PLAY S1 E1 / TRAILER / + MY
+  LIST / hint, CAST 8; `detail info genres=3 cert=TV-MA cast=8 trailer=KPLWWIOCOOQ similar=12`.
+  G3: Detail + MY LIST -> `mylist toggle tmdb=1399 in=true`; Home showed `MY LIST [1]`; after
+  force-stop + relaunch `home myList size=1 ids=tv:1399` (persisted); toggled off ->
+  `mylist toggle tmdb=1399 in=false`, Home `home myList size=0`. G4: Profiles screen, NEW
+  PROFILE editor and PIN pad all render/focus correctly on TV (screenshots); kids creation/cap,
+  PIN correctness and per-profile Continue were NOT re-run on TV (would leave extra profile/PIN on
+  the living-room device; verified emulator G4 session) -> gap. G5 (real flow Search -> Detail ->
+  DOWN season selector S3 -> DOWN episode 1 -> OK): `intro s3e1 recap=0-55000`, `recap active`,
+  SKIP RECAP popup; OK -> `skip-recap to=55300ms`, playback state=3 rend=1920x1040 vidfast-direct,
+  side-loaded subtitles visible, OSD PLAYING · 1080P · VIDFAST-DIRECT · BUF HEALTHY; subtitle/
+  audio menu depth NOT re-run on TV (emulator G5) -> gap. G6: GoT warm-search `premint done
+  top=2160p dt=12723ms`, `prefetch rung=2160 bytes=8565670 ms=1845`; GoT PLAY 05:03:16.925 ->
+  premint hit 17.697 -> firstFrame 19.962 (`ttffMs=1807`, 3.04 s after tap) -> live playback
+  `player attempt=0 backend=vidfast-direct ... rend=3840x2160` state=3 (~138 Mbps, 4K on gk107).
+  Only Murders S3E1 PLAY: `play tap 04:59:45.711` -> `premint hit 46.613` -> `firstFrame 48.655`
+  (`ttffMs=1557`, 2.94 s after tap), state=3 rend=1920x1040. No FATAL/crash on TV. G7 large
+  text on Fire OS: `settings put system font_scale 2.0` accepted (`ui fontScale=2.0 density=2.0`);
+  Home (`tv-g7-25-font2-home.png`), Search results (`tv-g7-26-font2-results.png`) and Detail
+  (`tv-g7-27-font2-detail.png`) render without clipped headline/rail/actions/pills (title, OPEN,
+  rail labels, 2-line synopsis, wrapped genres, PLAY/TRAILER/MY LIST stack, hint all visible).
+  Fire OS has no Google TalkBack/VoiceView package (`pm list packages` matched none;
+  accessibility_enabled=0) -> TalkBack speech/focus wording is emulator-only (gap). TV restored:
+  font_scale 1.0, accessibility off, My List 0, app on Home, pref Auto; side effects: Only
+  Murders S3E1 added to Continue Watching (~7%) and GoT S1E1 progress was reset to 0% by the
+  fresh-play test. Evidence `qa/runs/tv-g7-*.png` (local, ignored).
+- Next queue: quiet resolve-effect cancellation / duplicate `/v1/request`; P6 breadth table;
+  7movies fallback; G6 follow-ups (self-hosted runner / `requestTitle` on search, parked WebView
+  memory/release policy, vixsrc token reuse). Remaining TV-only gaps: G4 kids/PIN flows re-run on
+  hardware (clean data), G5 subtitle/audio menu depth on TV, G7 TalkBack on a device that has it.
