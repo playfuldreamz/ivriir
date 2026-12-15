@@ -15,10 +15,11 @@ database_id = "4daa207a-9779-459f-a13e-6e4f9ee788a0"
 binding = "BROWSER"
 
 [vars]
-# "1" = the standalone Oracle queue worker (probe.py --queue-loop) polls /v1/queue every 5 s;
-# /v1/request skips Browser Run + GitHub dispatch so there is one queue consumer. Set "0" to fall
-# back to Browser Run + probe-queue.yml if the VM is offline.
-QUEUE_DAEMON = "1"
+# "1" = a standalone queue worker (probe.py --queue-loop) polls /v1/queue; /v1/request delegates
+# and skips Browser Run + GitHub dispatch. LEFT "0" after the 2026-12-15 Oracle E2.1.Micro trial:
+# the 1/8-OCPU micro took ~42 s live vs Browser Run ~8 s / GitHub fallback ~26 s, so exclusive
+# delegation made on-demand cache fill slower. Only re-enable with a worker that beats Browser Run.
+QUEUE_DAEMON = "0"
 
 [triggers]
 # Every 30 min. A run takes ~6.5 min, and the stream cache has a 12 h TTL, so 15-minute

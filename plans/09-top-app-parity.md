@@ -329,46 +329,44 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   `design/polish-2026-12-15-remove-web-fallback.md`,
   `design/visual-proof-2026-12-15-remove-web-fallback.md` (strict validator PASS). Emulator-only;
   TV AFTMM still gk107 (not touched; install gk109 on next TV pass). Build `assembleRelease` exit 0.
-- G6 follow-ups (2026-12-15; gk110 emulator; Oracle queue worker live): Search warm-on-search now also
-  queues the top uncached result via `EngineApi.requestTitle` (only when `/v1/play` has
-  `hlsUrl == null && candidates.isEmpty()`; deduped in `SearchState.lastWarmQueuedKey` across
-  compositions; launched in the screen scope so an unreachable engine cannot delay the on-device
-  vidfast mint). Verified emulator-5554 gk110 (`assembleRelease` exit 0): fresh Search "pulp fiction"
-  -> `warm-search tmdb=680 ... target=1080p knownTop=0p`, `warm-search queue tmdb=680 type=movie
-  ep=1/1` once across 22 s; engine `/v1/play?id=680` went hls=false/candidates=0 -> hls=true/
-  candidates=1 cinesrc; cached-result re-search logged `warm-search` with zero queue lines; normal
-  Search -> Detail 1399 -> PLAY -> `player attempt=0 backend=vidfast-direct ... state=3 ...
-  rend=1920x1080`. Runner research: repo `playfuldreamz/ivriir` is public, so GitHub-hosted standard
-  runners are free/unlimited; cost is not the restriction, but hosted jobs are fresh VMs (measured
-  `probe-queue` total 92-222 s: ~2-3 s start wait normally, one 57 s outlier, ~19 s setup, queue step
-  146-154 s; full probe 390-422 s) and GitHub security docs warn against self-hosted runners on
-  public repositories. Added `probe.py --queue-loop [--poll-seconds] [--once]` (limit 10 / 120 s
-  batch budget, ingest runner `queue-worker`), tests 58 passed 1 skipped, real local HTTP fetch
-  smoke exit 0, `tools/probe/queue-worker.service`, and `tools/probe/README.md` with free-cloud
-  comparison/sources. **Oracle deployment:** user chose Oracle; A1 `VM.Standard.A1.Flex` 1 OCPU/6 GB
-  returned `Out of capacity` in AD-3/AD-1/AD-2, so created the second Always Free
-  `VM.Standard.E2.1.Micro` named `ivriir-queue` (Canonical Ubuntu 24.04 Minimal x86_64, AD-3 FD-3,
-  46.6 GB boot, 2 GB swap, public IPv4 `141.148.10.217`, private `10.0.0.55`, existing VCN
-  `vcn-20250101-1823` / subnet `subnet-20250110-2312`, SSH key `ivriir-oracle`, OCID
-  `ocid1.instance.oc1.iad.anuwcljt4pg27dactc2nneorl4z5a7xkvbpurigfho76b43tj76dtfln2wuq`; existing
-  `vite-react-app` untouched). Installed `/opt/ivriir/venv` (curl_cffi 0.17.1), Node **v22.24.0**
-  (Ubuntu apt Node 18 fails puppeteer-core 25 ESM `ERR_REQUIRE_ESM`), Chrome **159.0.8154.58**,
-  puppeteer-core; `/etc/ivriir-queue.env` root:ivriir 0640 with ingest token only; systemd
-  `ivriir-queue-worker` enabled/active (`HOME=/tmp`, `NODE_BIN`, `CHROME_PATH`, `IVRIIR_BACKEND_TIMEOUT=55`,
-  ProtectSystem/ProtectHome/PrivateTmp). `browser_resolve.js` now passes `--disable-gpu` (headless
-  SwiftShader was consuming CPU: cinesrc resolve on E2.1.Micro 70s -> 22.5s for 155 and 32.4s for 278);
-  `probe.py` allows `IVRIIR_BACKEND_TIMEOUT` env override (default 40 for GitHub). Engine Worker
-  deployed **`56a1b4d4-6851-4489-b4fe-859187d3622f`** with `QUEUE_DAEMON="1"` in `wrangler.toml`:
-  `/v1/request` returns `delegated:true, dispatched:false` and skips Browser Run/GitHub dispatch.
-  Live verification: `POST /v1/request` 278 before tuning took 124s (40s cinesrc + 40s vidlink
-  timeouts then 35s cinesrc retry); after tuning `POST /v1/request` 155 was picked 13:20:09, logged
-  `queue movie/155 : resolved via cinesrc`, ingested 1 portable stream 13:20:51 (42s), `/v1/play`
-  returned hls=true/candidates=1 at ~46s; idle memory ~173 MB/952 MB + 84 MB swap. Caveats: E2.1.Micro
-  is slower than Browser Run ~8s/GitHub historical ~26s and A1 capacity is still unavailable;
-  failback is `QUEUE_DAEMON="0"` + `pnpm run deploy`; Always Free idle-reclaim caveat remains
-  (PAYG upgrade is a user billing decision). README has actual deployment details, Node 22 setup
-  gotcha, and failback commands.
-- Next queue: parked WebView memory/release policy, vixsrc token reuse; revisit Oracle A1 capacity
-  or PAYG only if faster queue resolution is wanted (user decision). Remaining TV-only gaps: G4
-  kids/PIN flows re-run on hardware (clean data), G5 subtitle/audio menu depth on TV, G7 TalkBack on
-  a device that has it; install gk110 on next TV pass.
+- G6 follow-ups (2026-12-15; gk110 emulator; Oracle trial rolled back): Search warm-on-search
+  now queues the top uncached result via `EngineApi.requestTitle` (only when `/v1/play` has
+  `hlsUrl == null && candidates.isEmpty()`; deduped in `SearchState.lastWarmQueuedKey`; launched in
+  screen scope so an unreachable engine cannot delay the on-device vidfast mint). Verified
+  emulator-5554 gk110 (`assembleRelease` exit 0): fresh Search "pulp fiction" -> `warm-search
+  tmdb=680 ... target=1080p knownTop=0p` -> `warm-search queue tmdb=680 type=movie ep=1/1` once
+  across 22 s; `/v1/play?id=680` hls=false/candidates=0 -> hls=true/candidates=1 cinesrc; cached
+  re-search logged `warm-search` with zero queue lines; normal Search -> Detail 1399 -> PLAY ->
+  `player attempt=0 ... state=3 ... rend=1920x1080`. GitHub-hosted Actions is free/unlimited on
+  this public repo (cost not restriction) but hosted jobs are ephemeral (measured `probe-queue`
+  92-222 s total; full probe 390-422 s every 30 min) and GitHub docs warn against self-hosted
+  runners on public repos. Added `probe.py --queue-loop [--poll-seconds] [--once]` (limit 10 /
+  120 s batch, ingest runner `queue-worker`), tests 58 passed 1 skipped, real local HTTP smoke,
+  `tools/probe/queue-worker.service`, README guide.
+  - **Oracle deployment + rollback (2026-12-15):** user chose Oracle; A1 `VM.Standard.A1.Flex`
+    1 OCPU/6 GB returned `Out of capacity` in AD-3/AD-1/AD-2, so created the second Always Free
+    `VM.Standard.E2.1.Micro` `ivriir-queue` (Ubuntu 24.04 Minimal x86_64, AD-3 FD-3, 46.6 GB boot,
+    2 GB swap, public IPv4 `141.148.10.217`, private `10.0.0.55`, VCN `vcn-20250101-1823` / subnet
+    `subnet-20250110-2312`, key `ivriir-oracle`, OCID `ocid1.instance.oc1.iad.anuwcljt4pg27dactc2nneorl4z5a7xkvbpurigfho76b43tj76dtfln2wuq`;
+    existing `vite-react-app` untouched). Installed `/opt/ivriir/venv` curl_cffi 0.17.1, Node
+    **v22.24.0** under `/opt/node` (apt Node 18.19 fails puppeteer-core 25 ESM with
+    `ERR_REQUIRE_ESM`), Chrome **159.0.8154.58**, puppeteer-core; `/etc/ivriir-queue.env`
+    root:ivriir 0640 with only the 48-char ingest token; systemd `ivriir-queue-worker` with
+    `HOME=/tmp`, `NODE_BIN`, `CHROME_PATH`, `IVRIIR_BACKEND_TIMEOUT=55`. Kept optimizations:
+    `browser_resolve.js` `--disable-gpu` (cinesrc resolve on E2.1.Micro 35s/70s -> 22.5s/32.4s)
+    and `IVRIIR_BACKEND_TIMEOUT` env override (default 40s GitHub).
+  - **Regression caught and rolled back:** Worker deploy `56a1b4d4-6851-4489-b4fe-859187d3622f`
+    initially set `QUEUE_DAEMON="1"` so `/v1/request` delegated (`delegated:true, dispatched:false`)
+    and skipped Browser Run/GitHub. Live 155 request took 42 s to resolve via cinesrc + ingest
+    (1 portable stream), `/v1/play` hls=true at ~46 s; 278 pre-tuning took 124 s. Cloudflare
+    Browser Run was ~8 s and historical GitHub queue ~26 s, so exclusive E2.1.Micro delegation made
+    the app's on-demand cache fill slower. Rolled back: Worker redeployed
+    **`3e14fac7-ed85-416d-a1d1-791af2fac648`** with `QUEUE_DAEMON="0"`; VM service disabled/
+    inactive; live `POST /v1/request` 550 (Fight Club) returned `queued:true dispatched:true
+    delegated:false` and `/v1/play` hls=true/candidates=1 in **8.4 s** (Browser Run restored).
+    Micro VM remains a spare; do not re-enable delegation unless a worker beats ~8 s. A1 capacity
+    still unavailable; PAYG upgrade is a user billing decision; Always Free idle-reclaim caveat.
+- Next queue: parked WebView memory/release policy, vixsrc token reuse; optionally delete the
+  spare Oracle micro VM or retry A1/PAYG later only if faster queue fill is wanted. Remaining
+  TV-only gaps: G4 kids/PIN flows re-run on hardware (clean data), G5 subtitle/audio menu depth on
+  TV, G7 TalkBack on a device that has it; install gk110 on next TV pass.

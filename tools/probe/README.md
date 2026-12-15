@@ -81,54 +81,53 @@ Sources:
 - Render free: <https://render.com/docs/free>; Koyeb pricing FAQ: <https://www.koyeb.com/docs/faqs/pricing>;
   Fly.io free plan: <https://docs.fly.io/about/free-plan>
 
-## Recommendation and current deployment (2026-12-15)
+## Current deployment and rollback (2026-12-15)
 
-1. **Keep GitHub-hosted Actions for `probe.yml` and the fallback `probe-queue.yml`.** The repo
-   is public, so those minutes are free and unlimited; moving the 30-minute warm to a small VM
-   would only add maintenance.
-2. **User chose Oracle.** A1 `VM.Standard.A1.Flex` (1 OCPU / 6 GB in the simplified create form)
-   returned `Out of capacity` in AD-3, AD-1 and AD-2 during this session, so we created the
-   second Always Free instance instead:
-   - Name `ivriir-queue`; shape `VM.Standard.E2.1.Micro` (Always Free-eligible, x86_64); AD-3,
-     FD-3; Canonical Ubuntu 24.04 Minimal; 46.6 GB boot; 2 GB swap added; public IPv4
-     `141.148.10.217`; private `10.0.0.55`; existing VCN `vcn-20250101-1823` / subnet
-     `subnet-20250110-2312`; SSH key `ivriir-oracle`.
-   - OCID `ocid1.instance.oc1.iad.anuwcljt4pg27dactc2nneorl4z5a7xkvbpurigfho76b43tj76dtfln2wuq`.
-     Created 2026-12-15 12:46:46 UTC. Existing `vite-react-app` micro was not touched.
-   - Installed: `/opt/ivriir/venv` (Python 3.12, `curl_cffi` 0.17.1), `/opt/ivriir/tools/probe`
-     with `puppeteer-core`, Node **v22.24.0** (Ubuntu 24.04 apt Node 18 throws `ERR_REQUIRE_ESM`
-     requiring `puppeteer-core` 25; install Node 22 under `/opt/node` and symlink
-     `/usr/local/bin/node`), Chrome **159.0.8154.58** (`/usr/bin/google-chrome-stable`).
-   - `/etc/ivriir-queue.env` is `root:ivriir 0640` and contains only `IVRIIR_INGEST_URL` and the
-     48-char `IVRIIR_INGEST_TOKEN`; no Cloudflare/GitHub credentials on the VM.
-   - `ivriir-queue-worker.service` is installed, enabled and active (systemd user `ivriir`,
-     `ProtectSystem=strict`, `ProtectHome=yes`, `HOME=/tmp`, `PrivateTmp=yes`,
-     `IVRIIR_BACKEND_TIMEOUT=55`).
-   - Worker deploy **`56a1b4d4-6851-4489-b4fe-859187d3622f`** has `QUEUE_DAEMON="1"`:
-     `/v1/request` returns `delegated:true, dispatched:false` and no longer calls Browser Run or
-     GitHub `probe-queue.yml`; the VM polling loop is the single queue consumer.
-3. **Measured on the deployed E2.1.Micro:**
-   - Before `--disable-gpu`: cinesrc browser resolve for 278 took 70 s, 155 took 35 s; a live
-     `POST /v1/request` for 278 took 124 s (first 40 s cinesrc + 40 s vidlink timeouts, then a
-     35 s cinesrc retry) before `/v1/play` returned `hls=true cand=1`.
-   - `browser_resolve.js` now launches Chrome with `--disable-gpu` (headless Chrome otherwise
-     initialises SwiftShader software GL on CPU-only hosts): direct resolve 155 = 22.5 s,
-     278 = 32.4 s.
-   - Live `POST /v1/request` for The Dark Knight (155) with `QUEUE_DAEMON="1"` at ~13:20 UTC:
-     worker picked the queue row at 13:20:09, logged `queue movie/155 : resolved via cinesrc` and
-     ingested 1 portable stream at 13:20:51 (42 s); `/v1/play` returned `hls=true cand=1` at
-     ~46 s. Idle memory ~173 MB used of 952 MB with 84 MB swap; service active/enabled.
-   - This is a working free fallback, not as fast as Cloudflare Browser Run (~8 s) or GitHub
-     Actions' historical ~26 s resolve; E2.1.Micro's 1/8 OCPU baseline limits cinesrc's JS crypto
-     page. If A1 capacity opens (or the account is upgraded to PAYG), move the same
-     `/opt/ivriir` + unit to A1 for headroom. Also note the 7-day idle-reclaim caveat applies to
-     Always Free instances; the account is still on Free Trial as of 2026-12-10 ($73.47 credit).
-4. **Failback to Browser Run + GitHub dispatch:** if the VM is down or slow, set
-   `QUEUE_DAEMON = "0"` in `engine/wrangler.toml` and run `pnpm run deploy` from `engine/`.
-   With `QUEUE_DAEMON="1"` requests return immediately as `delegated:true` and wait for the
-   daemon; there is no automatic heartbeat fallback yet. Check the daemon with
-   `ssh -i ~/.ssh/ivriir-oracle ubuntu@141.148.10.217 'systemctl status ivriir-queue-worker;
-   journalctl -u ivriir-queue-worker -n 30 -o short-iso'`.
+**Active production path: Browser Run first, GitHub `probe-queue.yml` fallback.** The Oracle
+E2.1.Micro trial was rolled back the same day after live measurement showed it made the app's
+on-demand cache fill slower.
+
+1. Keep GitHub-hosted Actions for `probe.yml` and the fallback `probe-queue.yml` (public repo:
+   free unlimited standard minutes). Do not register a self-hosted runner on this public repo.
+2. **What happened with Oracle:** user chose Oracle; `VM.Standard.A1.Flex` 1 OCPU/6 GB returned
+   `Out of capacity` in AD-3/AD-1/AD-2 again (2026-12-10 and 2026-12-15), so we created the second
+   Always Free `VM.Standard.E2.1.Micro` named `ivriir-queue` (Canonical Ubuntu 24.04 Minimal
+   x86_64, AD-3 FD-3, 46.6 GB boot, 2 GB swap, public IPv4 `141.148.10.217`, private
+   `10.0.0.55`, VCN `vcn-20250101-1823` / subnet `subnet-20250110-2312`, SSH key `ivriir-oracle`;
+   OCID `ocid1.instance.oc1.iad.anuwcljt4pg27dactc2nneorl4z5a7xkvbpurigfho76b43tj76dtfln2wuq`;
+   existing `vite-react-app` untouched).
+   - VM stack: `/opt/ivriir/venv` (curl_cffi 0.17.1), Node **v22.24.0** under `/opt/node`
+     (apt Node 18.19 fails `puppeteer-core` 25 ESM with `ERR_REQUIRE_ESM`), Chrome
+     **159.0.8154.58**, `puppeteer-core`; `/etc/ivriir-queue.env` `root:ivriir 0640` contains only
+     `IVRIIR_INGEST_URL` + the 48-char ingest token (piped from DPAPI vault, never echoed);
+     `ivriir-queue-worker.service` installed with `HOME=/tmp`, `NODE_BIN`, `CHROME_PATH`,
+     `IVRIIR_BACKEND_TIMEOUT=55`.
+   - Optimizations found while measuring (kept): `browser_resolve.js` passes `--disable-gpu`
+     (headless SwiftShader software GL was burning CPU on CPU-only hosts): direct cinesrc
+     resolve on E2.1.Micro 155 = 22.5 s / 278 = 32.4 s vs 35 s / 70 s before; `probe.py` supports
+     `IVRIIR_BACKEND_TIMEOUT` (default 40 s GitHub, 55 s on the VM unit).
+   - **Why rolled back:** Worker deploy `56a1b4d4-6851-4489-b4fe-859187d3622f` set
+     `QUEUE_DAEMON="1"`, so `/v1/request` delegated (`delegated:true, dispatched:false`) and skipped
+     Browser Run/GitHub. A live Dark Knight (155) request took **42 s** for `queue movie/155 :
+     resolved via cinesrc` + ingest (1 portable stream), with `/v1/play` hls=true at **~46 s**;
+     a pre-tuning request 278 took 124 s (two 40 s browser timeouts then a 35 s cinesrc retry).
+     For comparison, the already-integrated Cloudflare Browser Run resolves cinesrc in ~8 s, and
+     historical GitHub queue resolves were ~26 s. The E2.1.Micro's 1/8-OCPU baseline is too slow
+     for cinesrc's JS crypto page; exclusive delegation made the app worse, not better.
+   - **Rollback applied:** Worker redeployed as **`3e14fac7-ed85-416d-a1d1-791af2fac648`** with
+     `QUEUE_DAEMON="0"` in `wrangler.toml`; `ivriir-queue-worker.service` is **disabled and
+     inactive** on the VM; `POST /v1/request` for Fight Club (550) now returns
+     `queued:true dispatched:true delegated:false alreadyResolved:false` and `/v1/play` returned
+     `hls=true candidates=1` in **8.4 s** (Browser Run restored). The micro VM remains as a spare
+     (no queue consumer running) and existing `vite-react-app` is untouched.
+3. Do not re-enable `QUEUE_DAEMON="1"` unless a replacement worker (e.g. Oracle A1 if capacity
+   opens, or another always-on machine) is measured faster than the ~8 s Browser Run path. A1
+   capacity is still unavailable; upgrading to PAYG is a user billing decision and avoids the
+   Always Free idle-reclaim caveat. The VM setup below remains reproducible for that migration.
+4. If a daemon is ever enabled, failback is `QUEUE_DAEMON="0"` + `pnpm run deploy` (restores
+   Browser Run + GitHub `probe-queue.yml`). Check state with
+   `ssh -i ~/.ssh/ivriir-oracle ubuntu@141.148.10.217 'systemctl status ivriir-queue-worker'` and
+   verify `/v1/request` returns `delegated:false, dispatched:true`.
 
 ### Standalone worker setup (reproducible)
 
@@ -187,6 +186,6 @@ Operational notes:
   unit file).
 - `Queue-worker.service` sets `HOME=/tmp` because `ProtectHome=yes` hides the real home and
   Chrome needs a writable profile directory; Chrome runs headless with `--disable-gpu`.
-- The systemd unit was installed and verified on the Oracle E2.1.Micro VM on 2026-12-15
-  (`enabled`/`active`); the offline tests cover the `--queue-loop` code path
-  (`test_queue_loop_once_*`).
+- The systemd unit was installed and verified on the Oracle E2.1.Micro VM on 2026-12-15; it is
+  currently **disabled/inactive** after the rollback. The offline tests cover the `--queue-loop`
+  code path (`test_queue_loop_once_*`).
