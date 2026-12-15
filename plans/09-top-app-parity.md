@@ -384,8 +384,32 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   `ttl_s=5183994`, `player attempt=0 backend=vixsrc-direct state=2->3 rend=1280x534
   firstFrame ttffMs=2902`); no FATAL. Emulator reset clean; TV remains gk111 (not touched; install
   gk112 on next TV pass).
-- Next queue: TV-only gaps (G4 kids/PIN flows and G5 subtitle/audio menu depth on hardware, G7
-  TalkBack unavailable on Fire OS) and install gk112 on next TV pass. Optional Oracle cleanup:
-  spare `ivriir-queue` micro still exists but service disabled/inactive ? delete once user signs in
-  (or retry A1/PAYG only if faster queue than Browser Run ~8s is wanted). No remaining G6 product
-  follow-ups.
+- TV AFTMM gk112 pass ? G5 subtitle/audio depth verified; G4 creation gap remains (2026-12-15):
+  installed gk112 over gk111 via `adb install -r` (data preserved). TV was found at normal Home
+  main profile `YOU` with living-room Continue Watching (Wheel of Time S1E1 26%, GoT S1E1 0%,
+  Only Murders S3E1 7%, Witcher S1E3 16%, Bad Day 94%) - not cleared. **G5 hardware depth passed:**
+  used a fresh vixsrc master for Only Murders S3E1 (tmdb 107113; playlist carries 2 audio tags +
+  4 subtitles tags) via QA diagnostic `--es hls <master> --es ref <embed> --es title ...` (tmdbId
+  0 so ContinueWatching.save skips; logged `diag deeplink launch hls`). TV played
+  `player attempt=0 backend=qa ... state=3 rend=1280x720`; OSD SUBTITLES menu listed
+  `ITALIAN [FORCED], ITALIAN, ENGLISH, ENGLISH [CC]` + `Off` (initial ENGLISH selected; tracks
+  groups g=3..6, role=0 -> source declares no AD flags / SDH only in label `[CC]`); selected
+  `ENGLISH [CC]` (`subs select label=ENGLISH [CC] group=6 track=0`), selected `OFF` (`subs off`,
+  menu on=false), reopened and selected `ENGLISH [CC]` again; AUDIO menu listed
+  `ITALIAN` + `ENGLISH ? DEFAULT` (2 tracks, English selected), selected ITALIAN (`audio select
+  label=ITALIAN group=1 track=0`) then ENGLISH ? DEFAULT (`audio select label=ENGLISH ? DEFAULT
+  group=2 track=0`); screenshots `qa/runs/tv-g13-05-subs-menu.png`,
+  `tv-g13-08-audio-menu.png`; no FATAL. Diagnostic vixsrc 720 stream logged 4 `rebufferStart`
+  over ~3.5 min (including audio switch) - menu depth evidence, not a soak. **G7:** Fire OS
+  `accessibility_enabled=0`, `enabled_accessibility_services=null`, 0 packages matching
+  talkback/voiceview/accessibility -> TalkBack unavailable on this hardware. **G4 hardware
+  creation NOT run:** no profile-delete UI (`Profiles.delete` unused) and TV has active
+  living-room data/Continue state, so creating a kids profile/PIN would leave permanent test
+  data; full G4 create/switch/cap/PIN/per-profile Continue remains a hardware gap (Profiles/
+  editor/PIN render was verified on gk107; full flow verified on emulator). Restored normal app
+  Home main `YOU`; Continue list unchanged (no QA entry; screenshot `tv-g13-09-home-restored.png`);
+  TV now gk112; emulator reset clean.
+- Next queue: G4 kids/PIN hardware flow (requires user permission to leave a test profile or a
+  profile-delete UI); G7 TalkBack remains unavailable on Fire OS; optional Oracle cleanup: delete
+  spare micro after user signs in (service disabled/inactive; Worker `3e14fac7` Browser Run
+  active), or retry A1/PAYG only if faster queue than ~8 s wanted. No code changes in this TV pass.
