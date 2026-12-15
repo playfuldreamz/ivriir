@@ -3917,7 +3917,12 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                         .filterKeys { !it.equals("Host", true) && !it.equals("Content-Length", true) },
                                 )
                         },
-                        mediaItemFor = { c -> buildMediaItem(c.url, emptyList(), c.mimeType) },
+                        // Keep the side-loaded subtitle configurations on the standby source too:
+                        // an automatic source switch (e.g. vixsrc 720 → vidfast 1080) used to build
+                        // the new MediaItem with emptyList(), so currentTracks lost every text track
+                        // and the SUBTITLES pill silently dropped to OFF (measured 2026-12-15:
+                        // subsmenu n=0 tracks=[] on vidfast-direct after the switch).
+                        mediaItemFor = { c -> buildMediaItem(c.url, request.subtitles, c.mimeType) },
                         onCommitted = { b ->
                             // B has a frame: show it, start it, and release A. B is a bare player
                             // (no PlayerScreen), so the pin and audio are applied here.
@@ -4040,6 +4045,10 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     var introSeg by remember(request.tmdbId, request.season, request.episode) {
         mutableStateOf<EngineApi.Segment?>(null)
     }
+    // "Previously on" recap from the same IntroDB payload; reuses the Skip Intro popup/OK path.
+    var recapSeg by remember(request.tmdbId, request.season, request.episode) {
+        mutableStateOf<EngineApi.Segment?>(null)
+    }
     var outroSeg by remember(request.tmdbId, request.season, request.episode) {
         mutableStateOf<EngineApi.Segment?>(null)
     }
@@ -4049,11 +4058,13 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 EngineApi.intro(request.tmdbId, request.type, request.season, request.episode)
             }
             introSeg = data?.intro
+            recapSeg = data?.recap
             outroSeg = data?.outro
             android.util.Log.i(
                 "IvriirDiag",
                 "intro tmdb=${request.tmdbId} s${request.season}e${request.episode} " +
                     "intro=${data?.intro?.startMs ?: -1}-${data?.intro?.endMs ?: -1} " +
+                    "recap=${data?.recap?.startMs ?: -1}-${data?.recap?.endMs ?: -1} " +
                     "outro=${data?.outro?.startMs ?: -1}-${data?.outro?.endMs ?: -1} " +
                     "src=${if (data == null) "none" else "engine"}",
             )
@@ -4442,6 +4453,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     status = "finished"
                 },
                 intro = introSeg,
+                recap = recapSeg,
                 outro = outroSeg,
                 onCreditsStart = { creditsReached = true },
                 playNext = if ((creditsReached || ended) && next != null) {
@@ -5278,6 +5290,8 @@ private fun NativePlayer(
     onEnded: () -> Unit,
     /** Intro segment: the skip control is live while the playhead is inside it. */
     intro: EngineApi.Segment? = null,
+    /** Recap ("previously on") segment: same popup and OK action as Skip Intro, labelled SKIP RECAP. */
+    recap: EngineApi.Segment? = null,
     /** Outro segment: credits start, where the next-episode card appears. */
     outro: EngineApi.Segment? = null,
     /** Called once when the end credits start (outro marker). */
@@ -5509,6 +5523,19 @@ private fun NativePlayer(
     // callback fires once when the playhead reaches the measured outro start (credits begin), not
     // when the file ends.
     val introActive = intro != null && position >= intro.startMs && position < intro.endMs
+    // Recap precedes the intro on most series; if both windows ever overlap recap wins (its end
+    // is earlier or equal in practice). Same measured-window rule as intro: no invented window.
+    val recapActive = recap != null && position >= recap.startMs && position < recap.endMs
+    var recapLogged by remember(attemptKey) { mutableStateOf(false) }
+    LaunchedEffect(recapActive) {
+        if (recapActive && !recapLogged) {
+            recapLogged = true
+            android.util.Log.i(
+                "IvriirDiag",
+                "recap active pos=${position}ms window=${recap?.startMs}-${recap?.endMs}ms",
+            )
+        }
+    }
     var creditsFired by remember { mutableStateOf(false) }
     LaunchedEffect(position, outro) {
         if (!creditsFired && outro != null && position >= outro.startMs) {
@@ -6349,42 +6376,54 @@ private fun NativePlayer(
     }
 
     fun openSubtitleMenu() {
+        // One row per text track the SOURCE actually exposes (HLS in-manifest tracks plus any
+        // side-loaded subtitle configuration); labels are language names + source-declared
+        // accessibility tags (SDH / CC / FORCED). "Off" is appended as the last row. Opens on
+        // the active track (or Off), never blindly on row 0.
         val choices = ArrayList<SubtitleChoice>()
         val groups = exoPlayer.currentTracks.groups
         for ((g, group) in groups.withIndex()) {
             if (group.type != C.TRACK_TYPE_TEXT) continue
             for (i in 0 until group.length) {
                 val f = group.getTrackFormat(i)
-                val lang = if (f.language.isNullOrEmpty() || f.language == "und") "" else " (${f.language})"
-                val label = (f.label ?: "Track ${i + 1}") + lang
-                choices.add(SubtitleChoice(g, i, label, group.isTrackSelected(i)))
+                choices.add(SubtitleChoice(g, i, trackLabel(f, text = true, index = i), group.isTrackSelected(i)))
             }
         }
         subtitleChoices = choices
         qualityChoices = emptyList()
         audioChoices = emptyList()
-        menuIndex = 0
+        menuIndex = choices.indexOfFirst { it.selected }.let { if (it >= 0) it else choices.size }
         menu = PlayerMenu.Subtitles
+        android.util.Log.i(
+            "IvriirDiag",
+            "subsmenu n=${choices.size} on=${choices.any { it.selected }} menu=${choices.map { it.label }} " +
+                "tracks=" + describeTracks(exoPlayer.currentTracks, C.TRACK_TYPE_TEXT),
+        )
         bump()
     }
 
     fun openAudioMenu() {
+        // Every audio track from the source; source-declared roles are surfaced as tags
+        // (AD = audio description, COMMENTARY, DUB) so accessibility tracks are named, not hidden.
         val choices = ArrayList<AudioChoice>()
         val groups = exoPlayer.currentTracks.groups
         for ((g, group) in groups.withIndex()) {
             if (group.type != C.TRACK_TYPE_AUDIO) continue
             for (i in 0 until group.length) {
                 val f = group.getTrackFormat(i)
-                val lang = if (f.language.isNullOrEmpty() || f.language == "und") "" else " (${f.language})"
-                val label = (f.label ?: "Track ${i + 1}") + lang
-                choices.add(AudioChoice(g, i, label, group.isTrackSelected(i)))
+                choices.add(AudioChoice(g, i, trackLabel(f, text = false, index = i), group.isTrackSelected(i)))
             }
         }
         audioChoices = choices
         qualityChoices = emptyList()
         subtitleChoices = emptyList()
-        menuIndex = 0
+        menuIndex = choices.indexOfFirst { it.selected }.coerceAtLeast(0)
         menu = PlayerMenu.Audio
+        android.util.Log.i(
+            "IvriirDiag",
+            "audiomenu n=${choices.size} menu=${choices.map { it.label }} " +
+                "tracks=" + describeTracks(exoPlayer.currentTracks, C.TRACK_TYPE_AUDIO),
+        )
         bump()
     }
 
@@ -6603,6 +6642,11 @@ private fun NativePlayer(
             params.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, choice.trackIndex))
         }
         exoPlayer.trackSelectionParameters = params.build()
+        if (choice == null) {
+            android.util.Log.i("IvriirDiag", "subs off")
+        } else {
+            android.util.Log.i("IvriirDiag", "subs select label=${choice.label} group=${choice.groupIndex} track=${choice.trackIndex}")
+        }
         closeMenus()
     }
 
@@ -6613,6 +6657,7 @@ private fun NativePlayer(
         params.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
         params.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, choice.trackIndex))
         exoPlayer.trackSelectionParameters = params.build()
+        android.util.Log.i("IvriirDiag", "audio select label=${choice.label} group=${choice.groupIndex} track=${choice.trackIndex}")
         closeMenus()
     }
 
@@ -6631,8 +6676,16 @@ private fun NativePlayer(
                     when (event.key) {
                         Key.DirectionCenter, Key.Enter -> {
                             when {
-                                // The OK key doubles as the skip action while the measured intro
-                                // is playing and the OSD is closed; it does not toggle pause then.
+                                // The OK key doubles as the skip action while the measured recap
+                                // or intro is playing and the OSD is closed; it does not toggle pause.
+                                recapActive && open == null && !controlsActive -> {
+                                    recap?.let {
+                                        android.util.Log.i("IvriirDiag", "skip-recap to=${it.endMs + 300}ms")
+                                        exoPlayer.seekTo(it.endMs + 300)
+                                        bump()
+                                    }
+                                    true
+                                }
                                 introActive && open == null && !controlsActive -> {
                                     intro?.let {
                                         android.util.Log.i("IvriirDiag", "skip-intro to=${it.endMs + 300}ms")
@@ -7088,10 +7141,12 @@ private fun NativePlayer(
                 }
             }
         }
-        // Screen-level Skip Intro: visible whenever the measured intro is live, independently
-        // of the OSD. It sits above the OSD when the controls are open and at the lower-right
-        // when they are hidden. OK on the video skips while the OSD is hidden.
-        if (introActive) {
+        // Screen-level Skip Recap / Skip Intro: visible whenever the measured window is live,
+        // independently of the OSD. It sits above the OSD when the controls are open and at the
+        // lower-right when they are hidden. OK on the video skips while the OSD is hidden; while a
+        // menu panel is open OK selects menu rows instead, so the popup hides then (it also shared
+        // the same bottom-right corner as the menu panel and overlapped it — measured 2026-12-15).
+        if ((recapActive || introActive) && menu == null) {
             Box(
                 Modifier.align(Alignment.BottomEnd)
                     .padding(end = 28.dp, bottom = if (showControls) 176.dp else 28.dp)
@@ -7100,7 +7155,7 @@ private fun NativePlayer(
                     .padding(horizontal = 20.dp, vertical = 12.dp),
             ) {
                 Column {
-                    SgLabel("SKIP INTRO", color = SG.signal, size = ST.meta)
+                    SgLabel(if (recapActive) "SKIP RECAP" else "SKIP INTRO", color = SG.signal, size = ST.meta)
                     if (!showControls) SgLabel("OK", color = SG.muted, size = ST.micro)
                 }
             }
@@ -7203,6 +7258,83 @@ private fun fmt(ms: Long): String {
     val m = (total % 3600) / 60
     val s = total % 60
     return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
+}
+
+/**
+ * Human language name for an ISO code: "en" → "ENGLISH", "pt-BR" → "PORTUGUESE".
+ * Empty when the track declares no usable language ("und"/empty).
+ */
+private fun trackLanguageName(lang: String?): String {
+    val code = lang?.trim().orEmpty()
+    if (code.isEmpty() || code.equals("und", true)) return ""
+    return try {
+        val loc = java.util.Locale.forLanguageTag(code.replace('_', '-'))
+        val name = loc.getDisplayLanguage(java.util.Locale.ENGLISH)
+        if (name.isBlank()) code.uppercase(java.util.Locale.ROOT) else name.uppercase(java.util.Locale.ROOT)
+    } catch (_: Exception) {
+        code.uppercase(java.util.Locale.ROOT)
+    }
+}
+
+/**
+ * Accessibility / semantic tags the SOURCE declared on a track. HLS CHARACTERISTICS map to
+ * Media3 roleFlags (public.accessibility.describes-video → ROLE_FLAG_DESCRIBES_VIDEO, etc.), so
+ * these tags are measured from the manifest, never guessed from a track title.
+ */
+private fun trackTags(f: androidx.media3.common.Format, text: Boolean): String {
+    val tags = ArrayList<String>()
+    val rf = f.roleFlags
+    if (rf and C.ROLE_FLAG_DESCRIBES_VIDEO != 0) tags.add("AD")
+    if (rf and C.ROLE_FLAG_COMMENTARY != 0) tags.add("COMMENTARY")
+    if (rf and C.ROLE_FLAG_DUB != 0) tags.add("DUB")
+    // Side-loaded engine subtitles (and any default-flagged source track) carry SELECTION_FLAG_DEFAULT.
+    // Tagging it tells the two bare "ENGLISH" rows apart: the in-manifest English track vs the
+    // default side-loaded English track (measured: vixsrc master exposed Italian [Forced], Italian,
+    // English, English [CC] plus the engine's default English).
+    if (f.selectionFlags and C.SELECTION_FLAG_DEFAULT != 0) tags.add("DEFAULT")
+    if (text) {
+        val sdh = (rf and C.ROLE_FLAG_TRANSCRIBES_DIALOG != 0) ||
+            (rf and C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND != 0)
+        if (sdh) tags.add("SDH")
+        if ((rf and C.ROLE_FLAG_CAPTION != 0) && !sdh) tags.add("CC")
+        if ((f.selectionFlags and C.SELECTION_FLAG_FORCED != 0) || (rf and C.ROLE_FLAG_SIGN != 0)) {
+            tags.add("FORCED")
+        }
+    }
+    return tags.joinToString(" \u00b7 ")
+}
+
+/** One readable mono label for a source track: language, extra source label, declared tags. */
+private fun trackLabel(f: androidx.media3.common.Format, text: Boolean, index: Int): String {
+    val lang = trackLanguageName(f.language)
+    val raw = f.label?.trim().orEmpty()
+    val rawUpper = raw.uppercase(java.util.Locale.ROOT)
+    val langCode = f.language?.trim()?.uppercase(java.util.Locale.ROOT).orEmpty()
+    val base = when {
+        lang.isEmpty() && rawUpper.isEmpty() -> "TRACK ${index + 1}"
+        lang.isEmpty() -> rawUpper
+        rawUpper.isEmpty() || rawUpper == lang || rawUpper == langCode -> lang
+        rawUpper.startsWith(lang) -> rawUpper
+        else -> "$lang \u00b7 $rawUpper"
+    }
+    val tags = trackTags(f, text)
+    return if (tags.isEmpty()) base else "$base \u00b7 $tags"
+}
+
+/** Compact inventory of tracks of one type for the menu log (lang / source label / role flags). */
+private fun describeTracks(tracks: androidx.media3.common.Tracks, type: Int): List<String> {
+    val out = ArrayList<String>()
+    for ((g, group) in tracks.groups.withIndex()) {
+        if (group.type != type) continue
+        for (i in 0 until group.length) {
+            val f = group.getTrackFormat(i)
+            out.add(
+                "{g=$g i=$i lang=${f.language ?: "-"} label=${f.label ?: "-"} " +
+                    "role=${f.roleFlags} selFlags=${f.selectionFlags} sel=${group.isTrackSelected(i)}}",
+            )
+        }
+    }
+    return out
 }
 
 /** Whether a text (subtitle) track is currently selected. */

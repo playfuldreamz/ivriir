@@ -118,4 +118,26 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   Watching across restart, KIDS Continue intact after PIN switch + restart; 0 FATAL. Evidence
   `qa/runs/g4-*.png`; reports `design/polish-2026-12-14-profiles-kids.md`,
   `design/visual-proof-2026-12-14-profiles-kids.md` (validated). Emulator-only; TV not run.
-- G5–G7: pending. Next: **G5 Skip Recap + subtitle/audio depth**.
+- G5: **done** (2026-12-15). `MainActivity.kt` (PlayerScreen): loads the IntroDB **recap**
+  segment already returned by `/v1/intro` (`recapSeg`, logged in the `intro tmdb=…` line), passes it
+  to the native player, and shows the existing screen popup as **SKIP RECAP** while the playhead is
+  inside `[recap.startMs, recap.endMs)`; OK on the video (OSD closed) skips to `endMs + 300` first
+  (`skip-recap to=…`), then intro as before (`skip-intro`). Popup hides while a menu panel is open.
+  Subtitle/audio menus rebuilt from live source tracks: language display names + source label +
+  source-declared tags (`AD`, `SDH`, `CC`, `FORCED`, `COMMENTARY`, `DUB`, `DEFAULT`), opens on the
+  active track (or Off), logs `subsmenu n=… menu=[…] tracks=[…]` / `audiomenu …`, `subs select/off`,
+  `audio select`. Standby source switch (`mediaItemFor`) now keeps `request.subtitles` — before
+  the fix an automatic vixsrc 720 → vidfast 1080 switch dropped all text tracks (`subsmenu n=0`);
+  after the fix `subsmenu n=1 on=true menu=[ENGLISH]` on vidfast-direct. Verified emulator-5554 on
+  Only Murders S3E1 (tmdb 107113): IntroDB `intro=369707-415124 recap=0-55000
+  outro=2185030-2244260`; real-flow PLAY showed "Previously On…" + SKIP RECAP/OK, OK →
+  `skip-recap to=55300ms` pos 55317; intro window → SKIP INTRO, OK → `skip-intro to=415424ms`;
+  outro → `credits start pos=2185486ms` + `UP NEXT - S3 E2` card; vixsrc-direct subtitle menu =
+  5 tracks `[ITALIAN [FORCED], ITALIAN, ENGLISH, ENGLISH [CC], ENGLISH · DEFAULT]` + Off (matches
+  the logged source tracks), `subs off` / `subs select label=ENGLISH …`; audio on vidfast-direct =
+  `TRACK 1` (manifest declares no language/label/role), vixsrc pill `AUDIO EN`; engine `/v1/play`
+  returns 1 English VTT only; no measured source declares AD/SDH role flags (source-bound gap
+  documented). Evidence `qa/runs/g5-*.png`; reports
+  `design/polish-2026-12-14-skip-recap-subtitles.md`,
+  `design/visual-proof-2026-12-14-skip-recap-subtitles.md` (validated). Emulator-only; TV not run.
+- G6–G7: pending. Next: **G6 Instant start — vidfast mint latency**.
