@@ -3596,10 +3596,27 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 // instead of climbing 480p -> 720p -> 1080p over ~50 s.
                 pinHeight = if (request.qaPinHeight > 0) request.qaPinHeight
                             else if (vidfastPin > 0) vidfastPin
-                            else if (allAttempts.getOrNull(attempt)?.url?.let { u -> u.contains("goldenkite.top") || u.contains("rapidbrook.top") } == true)
-                                // Never pin above what this device can decode: the emulator's
-                                // software decoder rejects 2160 and the OSD read FAILED 2160p.
-                                request.climbRung.takeIf { it in 1 until 2160 } ?: 2160
+                            else if (allAttempts.getOrNull(attempt)?.url?.let { u -> u.contains("goldenkite.top") || u.contains("rapidbrook.top") } == true) {
+                                // The engine's climbRung belongs to the CACHED ladder (cinesrc 1080
+                                // for Bad Day), not to the pre-minted vidfast source, which can be
+                                // 2160. Pinning the vidfast attempt to climbRung capped the stream at
+                                // 1080 forever: its ceiling was already 2160, so the auto-upgrade
+                                // never fired (measured 2026-12-14 on the AFTMM, Bad Day). Prefer
+                                // what the mint proved, then climbRung, then device capability.
+                                val mintTop = VidfastMintCache.peek(
+                                    request.tmdbId, request.type, request.season, request.episode,
+                                )?.top ?: 0
+                                val knownTop = maxOf(request.contractRung, mintTop)
+                                val deviceCap = if (DeviceCapabilities.supportsUhd24("video/avc") ||
+                                    DeviceCapabilities.supportsUhd24("video/hevc")
+                                ) 2160 else 1080
+                                when {
+                                    knownTop >= 2160 -> deviceCap
+                                    request.climbRung in 1 until 2160 -> request.climbRung
+                                    knownTop > 0 -> minOf(qualityRung(knownTop), deviceCap)
+                                    else -> deviceCap
+                                }
+                            }
                             else 0,
                 warmJob = warmJob,
                 switchUi = switchUi,
