@@ -766,6 +766,15 @@ private fun App(
                         homeTarget = "top"
                         screen = Screen.Home
                     },
+                    onProfileEdited = {
+                        // Editing the active profile (name/avatar/kids cap) must not keep stale
+                        // Search results from the old cap; Home reloads on next entry.
+                        search.query = ""
+                        search.results = emptyList()
+                        search.loading = false
+                        search.error = null
+                        search.loaded = false
+                    },
                 )
                 is Screen.Detail -> {
                     // One breadcrumb per transition: 'how did we get to the player' must be answerable
@@ -5137,6 +5146,8 @@ internal fun SgButton(
     rightFocus: FocusRequester? = null,
     /** Where DOWN goes from this button (e.g. the search field). */
     downFocus: FocusRequester? = null,
+    /** Where UP goes from this button (profile action row returns to the selected card). */
+    upFocus: FocusRequester? = null,
     /** Optional direct focus target (profile editor's Cancel button). */
     focusRequester: FocusRequester? = null,
     /** Accessibility label when the visible label carries a state symbol or is too terse. */
@@ -5152,10 +5163,11 @@ internal fun SgButton(
             .onFocusChanged { focused = it.isFocused }
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .then(
-                if (rightFocus != null || downFocus != null) {
+                if (rightFocus != null || downFocus != null || upFocus != null) {
                     Modifier.focusProperties {
                         if (rightFocus != null) right = rightFocus
                         if (downFocus != null) down = downFocus
+                        if (upFocus != null) up = upFocus
                     }
                 } else {
                     Modifier

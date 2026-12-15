@@ -54,27 +54,35 @@ import androidx.tv.material3.Text
 import kotlinx.coroutines.delay
 
 /**
- * "Who's watching" — local profile picker + creator + optional PIN pad, inside the locked
- * C — Signal Guide language (bordered cards, mono labels, one signal green, amber for the kids
- * cap and warnings). No account, no network: everything is on this device.
+ * "Who's watching" ? local profile picker + creator/editor + optional PIN pad + delete confirm,
+ * inside the locked C ? Signal Guide language (bordered cards, mono labels, one signal green,
+ * amber for the kids cap and warnings). No account, no network: everything is on this device.
  *
  * Selecting a different profile switches immediately when no PIN is set, otherwise the 4-digit
- * PIN pad gates the switch. A profile editor creates name/avatar/kids profiles; the kids toggle
- * shows the exact maturity cap (movies <= PG, series <= TV-PG) before saving.
+ * PIN pad gates the switch. The action row below the cards reflects the highlighted card: EDIT
+ * (name/avatar/kids, PIN-gated when a PIN is set) and DELETE (non-main, non-active profiles,
+ * PIN-gated and confirmed; purges the profile's scoped data). The editor creates or updates
+ * profiles; the kids toggle shows the exact maturity cap (movies <= PG, series <= TV-PG) before
+ * saving. The main profile stays uncapped and cannot be deleted.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ProfilesScreen(
     onProfileSwitched: () -> Unit,
+    onProfileEdited: () -> Unit = {},
 ) {
     val ctx = LocalContext.current
+    val fontScale = LocalDensity.current.fontScale
     var profiles by remember { mutableStateOf(Profiles.list(ctx)) }
     var activeId by remember { mutableStateOf(Profiles.activeId(ctx)) }
     var hasPin by remember { mutableStateOf(Profiles.hasPin(ctx)) }
+    var selectedId by remember { mutableStateOf(activeId) }
     val requesters = remember { mutableMapOf<String, FocusRequester>() }
     fun requester(id: String): FocusRequester = requesters.getOrPut(id) { FocusRequester() }
 
     var creating by remember { mutableStateOf(false) }
+    var editingId by remember { mutableStateOf<String?>(null) }
+    var confirmDeleteId by remember { mutableStateOf<String?>(null) }
     var editName by remember { mutableStateOf("") }
     var nameCustom by remember { mutableStateOf(false) }
     var editAvatar by remember { mutableStateOf(0) }
@@ -85,13 +93,18 @@ internal fun ProfilesScreen(
     val saveFocus = remember { FocusRequester() }
     val cancelFocus = remember { FocusRequester() }
     val digitFocus = remember { FocusRequester() }
+    val deleteCancelFocus = remember { FocusRequester() }
+    val deleteConfirmFocus = remember { FocusRequester() }
+    val editActionFocus = remember { FocusRequester() }
     var pendingFocusId by remember { mutableStateOf<String?>(null) }
 
-    // PIN pad: "set" (create a PIN), "clear" (verify then turn it off), "switch" (verify then switch).
+    // PIN pad: "set" (create a PIN), "clear" (verify then turn it off), "switch" (verify then switch),
+    // "edit" (verify before editing/deleting a profile).
     var pinMode by remember { mutableStateOf<String?>(null) }
     var pinEntry by remember { mutableStateOf("") }
     var pinError by remember { mutableStateOf<String?>(null) }
     var pendingSwitchId by remember { mutableStateOf<String?>(null) }
+    var pendingEditId by remember { mutableStateOf<String?>(null) }
 
     fun switchNow(id: String) {
         val target = profiles.firstOrNull { it.id == id } ?: return
@@ -116,43 +129,128 @@ internal fun ProfilesScreen(
         }
     }
 
+    fun openEditor(id: String?) {
+        confirmDeleteId = null
+        if (id == null) {
+            editingId = null
+            creating = true
+            editName = Str.defaultProfileName(profiles.size + 1)
+            nameCustom = false
+            editAvatar = profiles.size % Profiles.AVATARS.size
+            editKids = false
+        } else {
+            val p = profiles.firstOrNull { it.id == id } ?: return
+            creating = false
+            editingId = p.id
+            editName = p.name
+            nameCustom = true
+            editAvatar = p.avatar
+            editKids = p.kids
+        }
+    }
+
+    fun requestEdit(id: String) {
+        val target = profiles.firstOrNull { it.id == id } ?: return
+        if (Profiles.hasPin(ctx)) {
+            pendingEditId = target.id
+            pinEntry = ""
+            pinError = null
+            pinMode = "edit"
+            android.util.Log.i("IvriirDiag", "profile edit request id=${target.id} pin=true")
+        } else {
+            android.util.Log.i("IvriirDiag", "profile edit request id=${target.id} pin=false")
+            openEditor(target.id)
+        }
+    }
+
+    fun requestDelete(id: String) {
+        if (!Profiles.canDelete(id, activeId)) return
+        confirmDeleteId = id
+    }
+
     fun closeOverlays() {
         creating = false
+        editingId = null
+        confirmDeleteId = null
         pinMode = null
         pinEntry = ""
         pinError = null
         pendingSwitchId = null
-        pendingFocusId = activeId
+        pendingEditId = null
+        pendingFocusId = selectedId
     }
 
-    // BACK closes the editor / PIN pad first; only a second BACK leaves the screen (App handler).
-    BackHandler(enabled = creating || pinMode != null) { closeOverlays() }
+    val overlayOpen = creating || editingId != null || confirmDeleteId != null || pinMode != null
 
-    // Focus follows the open state: active card on entry, avatar on edit, digit 1 on the PIN pad,
-    // the newly created card after save, and back to the active card after closing an overlay.
-    LaunchedEffect(creating, pinMode, profiles.size) {
+    // BACK closes the editor / delete confirm / PIN pad first; only a second BACK leaves the screen.
+    BackHandler(enabled = overlayOpen) {
+        if (confirmDeleteId != null) confirmDeleteId = null else closeOverlays()
+    }
+
+    // Focus follows the open state: active card on entry, avatar on edit, CANCEL on delete confirm,
+    // digit 1 on the PIN pad, the newly created/edited card after save, and the selected card after
+    // closing an overlay.
+    LaunchedEffect(creating, editingId, confirmDeleteId, pinMode, profiles.size) {
         delay(160)
         when {
-            creating -> runCatching { avatarFocus.requestFocus() }
             pinMode != null -> runCatching { digitFocus.requestFocus() }
+            confirmDeleteId != null -> runCatching { deleteCancelFocus.requestFocus() }
+            creating || editingId != null -> runCatching { avatarFocus.requestFocus() }
             pendingFocusId != null -> {
                 val id = pendingFocusId
                 pendingFocusId = null
                 runCatching { requester(id ?: activeId).requestFocus() }
             }
-            else -> runCatching { requester(activeId).requestFocus() }
+            else -> runCatching { requester(selectedId).requestFocus() }
         }
     }
 
     fun saveNew() {
         val p = Profiles.add(ctx, editName, editAvatar, editKids)
         profiles = Profiles.list(ctx)
+        selectedId = p.id
         creating = false
         pendingFocusId = p.id
         android.util.Log.i(
             "IvriirDiag",
             "profile add id=${p.id} name=${p.name} kids=${p.kids} avatar=${p.avatar}",
         )
+    }
+
+    fun saveEdit() {
+        val id = editingId ?: return
+        val wasActive = id == activeId
+        val p = Profiles.update(ctx, id, editName, editAvatar, editKids) ?: return
+        profiles = Profiles.list(ctx)
+        selectedId = p.id
+        editingId = null
+        creating = false
+        pendingFocusId = p.id
+        android.util.Log.i(
+            "IvriirDiag",
+            "profile edit id=${p.id} name=${p.name} kids=${p.kids} avatar=${p.avatar} active=$wasActive",
+        )
+        if (wasActive) onProfileEdited()
+    }
+
+    fun confirmDelete() {
+        val id = confirmDeleteId ?: return
+        val target = profiles.firstOrNull { it.id == id } ?: return
+        val ok = Profiles.delete(ctx, id)
+        if (ok) {
+            profiles = Profiles.list(ctx)
+            android.util.Log.i(
+                "IvriirDiag",
+                "profile delete id=${target.id} name=${target.name} ok=true remaining=${profiles.size}",
+            )
+        } else {
+            android.util.Log.i("IvriirDiag", "profile delete id=${target.id} name=${target.name} ok=false")
+        }
+        confirmDeleteId = null
+        editingId = null
+        creating = false
+        selectedId = activeId
+        pendingFocusId = activeId
     }
 
     fun onPinDigit(d: Char) {
@@ -167,7 +265,7 @@ internal fun ProfilesScreen(
                 android.util.Log.i("IvriirDiag", "profile pin set")
                 pinMode = null
                 pinEntry = ""
-                pendingFocusId = activeId
+                pendingFocusId = selectedId
             }
             "clear" -> {
                 if (Profiles.checkPin(ctx, pinEntry)) {
@@ -176,7 +274,7 @@ internal fun ProfilesScreen(
                     android.util.Log.i("IvriirDiag", "profile pin cleared")
                     pinMode = null
                     pinEntry = ""
-                    pendingFocusId = activeId
+                    pendingFocusId = selectedId
                 } else {
                     pinError = Str.wrongPin
                     pinEntry = ""
@@ -194,6 +292,19 @@ internal fun ProfilesScreen(
                     pinEntry = ""
                 }
             }
+            "edit" -> {
+                val target = pendingEditId
+                if (target != null && Profiles.checkPin(ctx, pinEntry)) {
+                    pinMode = null
+                    pinEntry = ""
+                    pendingEditId = null
+                    pendingFocusId = target
+                    openEditor(target)
+                } else {
+                    pinError = Str.wrongPin
+                    pinEntry = ""
+                }
+            }
         }
     }
 
@@ -202,51 +313,80 @@ internal fun ProfilesScreen(
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 22.dp, vertical = 18.dp),
     ) {
-        if (creating || pinMode != null) {
+        if (overlayOpen) {
             // An overlay owns the page: the profile grid was scrolled half under the top bar
             // when focus jumped to the avatar / first digit (measured G7 font_scale 2.0), and
             // the footnote was clipped to a sliver under the editor. One task at a time.
-            if (creating) {
-                ProfileEditor(
-                    name = editName,
-                    onName = {
-                        editName = it.replace("\n", " ").take(20)
-                        nameCustom = true
-                    },
-                    avatar = editAvatar,
-                    onAvatarCycle = { editAvatar = (editAvatar + 1) % Profiles.AVATARS.size },
-                    kids = editKids,
-                    onKidsToggle = {
-                        editKids = !editKids
-                        if (!nameCustom) editName =
-                            if (editKids) Str.defaultKidsName else Str.defaultProfileName(profiles.size + 1)
-                    },
-                    nameFocus = nameFocus,
-                    avatarFocus = avatarFocus,
-                    kidsFocus = kidsFocus,
-                    saveFocus = saveFocus,
-                    cancelFocus = cancelFocus,
-                    onSave = { saveNew() },
-                    onCancel = { closeOverlays() },
-                )
-            } else {
-                val title = when (pinMode) {
-                    "set" -> Str.pinNewTitle
-                    "clear" -> Str.pinClearTitle
-                    else -> {
-                        val target = profiles.firstOrNull { it.id == pendingSwitchId }
-                        Str.pinSwitchTitle(target?.name ?: Str.railProfile)
+            when {
+                pinMode != null -> {
+                    val title = when (pinMode) {
+                        "set" -> Str.pinNewTitle
+                        "clear" -> Str.pinClearTitle
+                        "edit" -> {
+                            val target = profiles.firstOrNull { it.id == pendingEditId }
+                            Str.pinEditTitle(target?.name ?: Str.railProfile)
+                        }
+                        else -> {
+                            val target = profiles.firstOrNull { it.id == pendingSwitchId }
+                            Str.pinSwitchTitle(target?.name ?: Str.railProfile)
+                        }
+                    }
+                    PinPad(
+                        title = title,
+                        entry = pinEntry,
+                        error = pinError,
+                        digitFocus = digitFocus,
+                        onDigit = { onPinDigit(it) },
+                        onDelete = { pinEntry = pinEntry.dropLast(1) },
+                        onCancel = { closeOverlays() },
+                    )
+                }
+                confirmDeleteId != null -> {
+                    val target = profiles.firstOrNull { it.id == confirmDeleteId }
+                    if (target != null) {
+                        DeleteConfirm(
+                            profileName = target.name,
+                            cancelFocus = deleteCancelFocus,
+                            confirmFocus = deleteConfirmFocus,
+                            onCancel = { confirmDeleteId = null },
+                            onConfirm = { confirmDelete() },
+                        )
                     }
                 }
-                PinPad(
-                    title = title,
-                    entry = pinEntry,
-                    error = pinError,
-                    digitFocus = digitFocus,
-                    onDigit = { onPinDigit(it) },
-                    onDelete = { pinEntry = pinEntry.dropLast(1) },
-                    onCancel = { closeOverlays() },
-                )
+                else -> {
+                    val editing = profiles.firstOrNull { it.id == editingId }
+                    val editingMain = !creating && editingId == Profiles.MAIN_ID
+                    ProfileEditor(
+                        title = if (creating) Str.newProfile else Str.editProfile,
+                        name = editName,
+                        onName = {
+                            editName = it.replace("\n", " ").take(20)
+                            nameCustom = true
+                        },
+                        avatar = editAvatar,
+                        onAvatarCycle = { editAvatar = (editAvatar + 1) % Profiles.AVATARS.size },
+                        kids = editKids,
+                        onKidsToggle = {
+                            editKids = !editKids
+                            if (!nameCustom && creating) editName =
+                                if (editKids) Str.defaultKidsName else Str.defaultProfileName(profiles.size + 1)
+                        },
+                        kidsLocked = editingMain,
+                        nameFocus = nameFocus,
+                        avatarFocus = avatarFocus,
+                        kidsFocus = kidsFocus,
+                        saveFocus = saveFocus,
+                        cancelFocus = cancelFocus,
+                        saveLabel = if (creating) Str.saveProfile else Str.saveChanges,
+                        onSave = { if (creating) saveNew() else saveEdit() },
+                        onCancel = { closeOverlays() },
+                        onDelete = if (!creating && editing != null && Profiles.canDelete(editing.id, activeId)) {
+                            { requestDelete(editing.id) }
+                        } else {
+                            null
+                        },
+                    )
+                }
             }
         } else {
             FlowRow(
@@ -266,40 +406,64 @@ internal fun ProfilesScreen(
                     ProfileCard(
                         profile = p,
                         active = p.id == activeId,
+                        selected = p.id == selectedId,
                         focusRequester = requester(p.id),
-                        onClick = { trySwitch(p.id) },
+                        downFocus = editActionFocus,
+                        onFocused = { selectedId = p.id },
+                        onClick = {
+                            selectedId = p.id
+                            trySwitch(p.id)
+                        },
                     )
                 }
             }
             Spacer(Modifier.height(16.dp))
+            val selected = profiles.firstOrNull { it.id == selectedId } ?: profiles.firstOrNull()
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SgButton(
-                    label = Str.newProfileButton,
-                    onClick = {
-                        editName = Str.defaultProfileName(profiles.size + 1)
-                        nameCustom = false
-                        editAvatar = profiles.size % Profiles.AVATARS.size
-                        editKids = false
-                        creating = true
-                    },
-                )
-                SgButton(
-                    label = if (hasPin) Str.pinOn else Str.pinOff,
-                    go = hasPin,
-                    selectedState = hasPin,
-                    onClick = {
-                        pinEntry = ""
-                        pinError = null
-                        pinMode = if (hasPin) "clear" else "set"
-                    },
-                )
+                if (selected != null) {
+                    val selectedRequester = requester(selected.id)
+                    SgButton(
+                        label = Str.editProfileButton(selected.name),
+                        onClick = { requestEdit(selected.id) },
+                        a11y = Str.editProfileA11y(selected.name),
+                        focusRequester = editActionFocus,
+                        upFocus = selectedRequester,
+                    )
+                    if (Profiles.canDelete(selected.id, activeId)) {
+                        SgButton(
+                            label = Str.deleteProfileButton(selected.name),
+                            onClick = { requestDelete(selected.id) },
+                            a11y = Str.deleteProfileA11y(selected.name),
+                            upFocus = selectedRequester,
+                        )
+                    }
+                    SgButton(
+                        label = Str.newProfileButton,
+                        onClick = { openEditor(null) },
+                        upFocus = selectedRequester,
+                    )
+                    SgButton(
+                        label = if (hasPin) Str.pinOn else Str.pinOff,
+                        go = hasPin,
+                        selectedState = hasPin,
+                        upFocus = selectedRequester,
+                        onClick = {
+                            pinEntry = ""
+                            pinError = null
+                            pinMode = if (hasPin) "clear" else "set"
+                        },
+                    )
+                }
                 SgLabel(
                     if (hasPin) Str.pinHintOn else Str.pinHintOff,
                     size = ST.micro,
                 )
+                // At 200% text the extra hint line pushes the footnote below the TV viewport;
+                // the contextual EDIT/DELETE labels already name the highlighted profile.
+                if (fontScale <= 1.25f) SgLabel(Str.profilesActionHint, size = ST.micro)
                 SgLabel(Str.profilesFooterHint, size = ST.micro)
             }
             Spacer(Modifier.height(14.dp))
@@ -316,7 +480,10 @@ internal fun ProfilesScreen(
 private fun ProfileCard(
     profile: Profiles.Profile,
     active: Boolean,
+    selected: Boolean,
     focusRequester: FocusRequester,
+    downFocus: FocusRequester,
+    onFocused: () -> Unit,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -324,11 +491,15 @@ private fun ProfileCard(
     // Wider at large text scale so "ADULT · NO CAP" and the status line stay on one line
     // instead of ellipsizing inside the fixed 158 dp card (measured G7 font_scale 2.0).
     val cardWidth = if (fontScale <= 1.15f) 158.dp
-        else 158.dp * (fontScale.coerceAtMost(2f) * 0.75f).coerceAtLeast(1f)
+        else 158.dp * (fontScale.coerceAtMost(2f) * 0.9f).coerceAtLeast(1f)
     Box(
         Modifier.width(cardWidth)
-            .border(2.dp, if (focused) SG.signal else Color.Transparent)
-            .onFocusChanged { focused = it.isFocused }
+            .border(2.dp, if (focused) SG.signal else if (selected) SG.muted else Color.Transparent)
+            .onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused) onFocused()
+            }
+            .focusProperties { down = downFocus }
             .focusRequester(focusRequester)
             .clickable(onClick = onClick)
             .sgClearA11y(
@@ -341,7 +512,7 @@ private fun ProfileCard(
     ) {
         Column(
             Modifier.fillMaxWidth()
-                .border(1.dp, if (focused) SG.signal else SG.line)
+                .border(1.dp, if (focused) SG.signal else if (selected) SG.muted else SG.line)
                 .background(if (focused) SG.panel else SG.bg)
                 .padding(14.dp),
         ) {
@@ -381,21 +552,26 @@ private fun ProfileCard(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ProfileEditor(
+    title: String,
     name: String,
     onName: (String) -> Unit,
     avatar: Int,
     onAvatarCycle: () -> Unit,
     kids: Boolean,
     onKidsToggle: () -> Unit,
+    kidsLocked: Boolean,
     nameFocus: FocusRequester,
     avatarFocus: FocusRequester,
     kidsFocus: FocusRequester,
     saveFocus: FocusRequester,
     cancelFocus: FocusRequester,
+    saveLabel: String,
     onSave: () -> Unit,
     onCancel: () -> Unit,
+    onDelete: (() -> Unit)?,
 ) {
     val focusManager = LocalFocusManager.current
+    val deleteFocus = remember { FocusRequester() }
     val fontScale = LocalDensity.current.fontScale
     // At large system font scales the editor wraps into rows and the name field widens instead
     // of crushing its text against the fixed 340 dp column (measured font_scale 2.0, G7).
@@ -405,7 +581,7 @@ private fun ProfileEditor(
         Row(verticalAlignment = Alignment.CenterVertically) {
             SgLabel("\u25b8", color = SG.signal, size = 12, modifier = Modifier.sgDecorative())
             Spacer(Modifier.width(6.dp))
-            SgLabel(Str.newProfile, color = SG.ink, size = ST.section)
+            SgLabel(title, color = SG.ink, size = ST.section)
             Spacer(Modifier.weight(1f))
             SgLabel(Str.backCancel, size = ST.micro)
         }
@@ -423,7 +599,7 @@ private fun ProfileEditor(
                         .onFocusChanged { avatarFocused = it.isFocused }
                         .focusProperties {
                             right = nameFocus
-                            down = kidsFocus
+                            down = if (kidsLocked) saveFocus else kidsFocus
                         }
                         .focusRequester(avatarFocus)
                         .clickable(onClick = onAvatarCycle)
@@ -462,8 +638,8 @@ private fun ProfileEditor(
                         modifier = Modifier.fillMaxWidth()
                             .focusProperties {
                                 left = avatarFocus
-                                right = kidsFocus
-                                down = kidsFocus
+                                right = if (kidsLocked) saveFocus else kidsFocus
+                                down = if (kidsLocked) saveFocus else kidsFocus
                             }
                             .focusRequester(nameFocus)
                             .onFocusChanged { nameFocused = it.isFocused }
@@ -471,43 +647,124 @@ private fun ProfileEditor(
                     )
                 }
                 Spacer(Modifier.height(10.dp))
-                var kidsFocused by remember { mutableStateOf(false) }
-                Row(
-                    Modifier.border(1.dp, if (kidsFocused) SG.signal else SG.line)
-                        .background(if (kids) SG.panel else Color.Transparent)
-                        .onFocusChanged { kidsFocused = it.isFocused }
-                        .focusProperties {
-                            left = nameFocus
-                            up = nameFocus
-                            right = saveFocus
-                            down = saveFocus
-                        }
-                        .focusRequester(kidsFocus)
-                        .clickable(onClick = onKidsToggle)
-                        .sgClearA11y(
-                            Str.kidsToggleA11y(kids),
-                            role = Role.Switch,
-                            selectedState = kids,
-                            click = onKidsToggle,
+                if (kidsLocked) {
+                    // Main profile stays adult/no-cap (it is the device anchor and cannot be deleted).
+                    Row(
+                        Modifier.border(1.dp, SG.line).padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SgLabel(Str.mainProfileNoCap, color = SG.muted, size = ST.micro, maxLines = 2)
+                    }
+                } else {
+                    var kidsFocused by remember { mutableStateOf(false) }
+                    Row(
+                        Modifier.border(1.dp, if (kidsFocused) SG.signal else SG.line)
+                            .background(if (kids) SG.panel else Color.Transparent)
+                            .onFocusChanged { kidsFocused = it.isFocused }
+                            .focusProperties {
+                                left = nameFocus
+                                up = nameFocus
+                                right = saveFocus
+                                down = saveFocus
+                            }
+                            .focusRequester(kidsFocus)
+                            .clickable(onClick = onKidsToggle)
+                            .sgClearA11y(
+                                Str.kidsToggleA11y(kids),
+                                role = Role.Switch,
+                                selectedState = kids,
+                                click = onKidsToggle,
+                            )
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SgLabel(Str.kidsProfile, color = if (kids) SG.amber else SG.ink, size = ST.meta)
+                        Spacer(Modifier.width(12.dp))
+                        SgLabel(
+                            if (kids) Str.kidsOn else Str.kidsOff,
+                            color = if (kids) SG.amber else SG.muted,
+                            size = ST.micro,
+                            maxLines = 2,
                         )
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    SgLabel(Str.kidsProfile, color = if (kids) SG.amber else SG.ink, size = ST.meta)
-                    Spacer(Modifier.width(12.dp))
-                    SgLabel(
-                        if (kids) Str.kidsOn else Str.kidsOff,
-                        color = if (kids) SG.amber else SG.muted,
-                        size = ST.micro,
-                        maxLines = 2,
-                    )
+                    }
                 }
             }
             Column {
-                SgPrimaryButton(label = Str.saveProfile, onClick = onSave, focusRequester = saveFocus)
+                SgPrimaryButton(label = saveLabel, onClick = onSave, focusRequester = saveFocus)
                 Spacer(Modifier.height(8.dp))
-                SgButton(Str.cancel, onClick = onCancel, focusRequester = cancelFocus)
+                SgButton(
+                    Str.cancel,
+                    onClick = onCancel,
+                    focusRequester = cancelFocus,
+                    downFocus = if (onDelete != null) deleteFocus else null,
+                )
+                if (onDelete != null) {
+                    Spacer(Modifier.height(8.dp))
+                    SgButton(
+                        Str.deleteProfile,
+                        onClick = onDelete,
+                        focusRequester = deleteFocus,
+                        upFocus = cancelFocus,
+                        a11y = Str.deleteProfile,
+                    )
+                }
             }
+        }
+        if (onDelete != null) {
+            // At 200% text the hint below DELETE PROFILE falls past the TV viewport; the delete
+            // confirmation still states the same consequence before anything is removed.
+            if (fontScale <= 1.25f) {
+                Spacer(Modifier.height(8.dp))
+                SgLabel(Str.deleteHint, color = SG.amber, size = ST.micro, maxLines = 2)
+            }
+        } else if (kidsLocked) {
+            Spacer(Modifier.height(8.dp))
+            SgLabel(Str.mainProfileNote, size = ST.micro, maxLines = 2)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DeleteConfirm(
+    profileName: String,
+    cancelFocus: FocusRequester,
+    confirmFocus: FocusRequester,
+    onCancel: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    Column(Modifier.widthIn(max = 620.dp).border(1.dp, SG.amber).background(SG.panel).padding(14.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SgLabel("\u25b8", color = SG.amber, size = 12, modifier = Modifier.sgDecorative())
+            Spacer(Modifier.width(6.dp))
+            SgLabel(
+                Str.deleteConfirmTitle(profileName),
+                color = SG.ink,
+                size = ST.section,
+                maxLines = 2,
+                modifier = Modifier.sgLiveRegion(),
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        SgLabel(Str.deleteWarning, color = SG.amber, size = ST.meta, maxLines = 4)
+        Spacer(Modifier.height(12.dp))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            SgButton(
+                label = Str.cancel,
+                onClick = onCancel,
+                focusRequester = cancelFocus,
+                a11y = "Cancel delete",
+            )
+            SgButton(
+                label = Str.deleteProfile,
+                onClick = onConfirm,
+                focusRequester = confirmFocus,
+                a11y = "Delete profile $profileName. Permanent.",
+            )
+            SgLabel(Str.backCancel, size = ST.micro)
         }
     }
 }

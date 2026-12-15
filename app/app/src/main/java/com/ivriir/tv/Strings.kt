@@ -361,6 +361,20 @@ internal object Str {
         (if (kids) "Kids profile " else "Profile ") + name +
             if (active) ", active" else "" + ". Press OK to switch."
     const val newProfile = "NEW PROFILE"
+    const val editProfile = "EDIT PROFILE"
+    const val deleteProfile = "DELETE PROFILE"
+    const val saveChanges = "SAVE CHANGES"
+    fun editProfileButton(name: String): String = "EDIT \u00b7 ${name.uppercase()}"
+    fun deleteProfileButton(name: String): String = "DELETE \u00b7 ${name.uppercase()}"
+    fun editProfileA11y(name: String): String = "Edit profile $name"
+    fun deleteProfileA11y(name: String): String = "Delete profile $name"
+    fun deleteConfirmTitle(name: String): String = "DELETE ${name.uppercase()}?"
+    const val deleteWarning =
+        "THIS PERMANENTLY REMOVES THE PROFILE AND ITS CONTINUE WATCHING, MY LIST AND SAVED QUALITY FROM THIS DEVICE."
+    const val deleteHint = "PERMANENT \u00b7 REMOVES THIS PROFILE'S DATA"
+    const val mainProfileNoCap = "MAIN PROFILE \u00b7 NO CAP"
+    const val mainProfileNote = "MAIN PROFILE CANNOT BE DELETED OR SET TO KIDS"
+    const val profilesActionHint = "HIGHLIGHT A PROFILE TO EDIT OR DELETE IT BELOW"
     const val backCancel = "BACK = CANCEL"
     const val avatarHint = "AVATAR \u00b7 OK = NEXT"
     const val avatarA11y = "Avatar. Press OK to choose the next avatar."
@@ -376,6 +390,7 @@ internal object Str {
     const val pinNewTitle = "SET A NEW 4-DIGIT PIN"
     const val pinClearTitle = "ENTER PIN TO TURN THE PIN OFF"
     fun pinSwitchTitle(name: String): String = "ENTER PIN TO SWITCH TO ${name.uppercase()}"
+    fun pinEditTitle(name: String): String = "ENTER PIN TO EDIT ${name.uppercase()}"
     const val wrongPin = "WRONG PIN"
     const val pinDigitsHint = "4 DIGITS"
     fun pinEntryA11y(title: String, entered: Int, error: String?): String =

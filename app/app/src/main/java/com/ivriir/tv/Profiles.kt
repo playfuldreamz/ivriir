@@ -24,6 +24,8 @@ object Profiles {
 
     private const val PREFS = "ivriir_profiles"
     private const val KEY_STATE = "state"
+    // SharedPreferences files whose per-profile keys carry the "__<profileId>" suffix.
+    private val SCOPED_PREFS = listOf("ivriir_continue", "ivriir_mylist", "ivriir_player")
 
     data class Profile(
         val id: String,
@@ -122,12 +124,54 @@ object Profiles {
         return profile
     }
 
-    /** Deletes a non-main, non-active profile. Returns true when removed. */
+    /**
+     * Updates an existing profile's name/avatar/kids flag. Returns the saved profile or null.
+     * The main profile stays uncapped: it is the device's anchor profile and keeps the legacy
+     * (unsuffixed) Continue Watching / My List / quality keys.
+     */
+    fun update(ctx: Context, id: String, name: String, avatar: Int, kids: Boolean): Profile? {
+        val st = readState(ctx)
+        val existing = st.profiles.firstOrNull { it.id == id } ?: return null
+        val finalName = name.trim().take(20).ifBlank { existing.name }
+        val updated = existing.copy(
+            name = finalName,
+            avatar = avatar.coerceIn(0, AVATARS.size - 1),
+            kids = if (id == MAIN_ID) false else kids,
+        )
+        writeState(ctx, st.copy(profiles = st.profiles.map { if (it.id == id) updated else it }))
+        return updated
+    }
+
+    /** True when [id] can be deleted right now: never the main or the active profile. */
+    fun canDelete(id: String, activeId: String): Boolean = id != MAIN_ID && id != activeId
+
+    /**
+     * Deletes a non-main, non-active profile and purges its scoped Continue Watching / My List /
+     * saved-quality keys. Returns true when removed.
+     */
     fun delete(ctx: Context, id: String): Boolean {
         val st = readState(ctx)
         if (id == MAIN_ID || st.profiles.size <= 1 || id == st.active) return false
         writeState(ctx, st.copy(profiles = st.profiles.filterNot { it.id == id }))
+        val removed = purgeScopedData(ctx, id)
+        android.util.Log.i("IvriirDiag", "profile purge id=$id keys=$removed")
         return true
+    }
+
+    /** Removes every "<base>__<profileId>" key left behind by a deleted profile. */
+    private fun purgeScopedData(ctx: Context, id: String): Int {
+        val suffix = "__$id"
+        var removed = 0
+        for (name in SCOPED_PREFS) {
+            val p = ctx.applicationContext.getSharedPreferences(name, Context.MODE_PRIVATE)
+            val stale = p.all.keys.filter { it.endsWith(suffix) }
+            if (stale.isEmpty()) continue
+            val edit = p.edit()
+            stale.forEach { edit.remove(it) }
+            edit.apply()
+            removed += stale.size
+        }
+        return removed
     }
 
     fun hasPin(ctx: Context): Boolean = readState(ctx).pinHash != null

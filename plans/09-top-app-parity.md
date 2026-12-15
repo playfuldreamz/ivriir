@@ -117,7 +117,8 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   Watching in KIDS across restart, PIN set/wrong/correct, main never sees Bluey's Continue
   Watching across restart, KIDS Continue intact after PIN switch + restart; 0 FATAL. Evidence
   `qa/runs/g4-*.png`; reports `design/polish-2026-12-14-profiles-kids.md`,
-  `design/visual-proof-2026-12-14-profiles-kids.md` (validated). Emulator-only; TV not run.
+  `design/visual-proof-2026-12-14-profiles-kids.md` (validated). Emulator-only at G4; full TV
+  hardware flow + profile edit/delete UI added 2026-12-15 (see G4 follow-up below).
 - G5: **done** (2026-12-15). `MainActivity.kt` (PlayerScreen): loads the IntroDB **recap**
   segment already returned by `/v1/intro` (`recapSeg`, logged in the `intro tmdb=…` line), passes it
   to the native player, and shows the existing screen popup as **SKIP RECAP** while the playhead is
@@ -415,7 +416,45 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
 - Oracle cleanup done (2026-12-15): after user sign-in, `ivriir-queue` was terminated with its
   attached boot volume via Oracle console (state Terminated; TCP/22/HTTP unreachable; boot volume
   state Terminated); `vite-react-app` remains Running untouched. Worker `3e14fac7` Browser Run +
-  GitHub queue path remains active (`QUEUE_DAEMON="0"`). Next queue: G4 kids/PIN hardware flow
-  (requires user permission to leave a test profile or a profile-delete UI); G7 TalkBack remains
-  unavailable on Fire OS; optional A1/PAYG retry only if faster queue than ~8 s wanted. No code
+  GitHub queue path remains active (`QUEUE_DAEMON="0"`). See G4 follow-up below for the TV
+  hardware flow + profile edit/delete UI; remaining optional gaps are documented there. No code
   changes in this cleanup.
+
+- G4 follow-up - profile edit/delete UI + TV hardware flow (2026-12-15): `Profiles.kt` adds
+  `update()` (trim/20-char cap, main stays uncapped), `canDelete(id, activeId)` (never main or
+  active), and scoped-key purge in `delete()` across `ivriir_continue`, `ivriir_mylist`,
+  `ivriir_player` (`profile purge id=... keys=N`). `ProfileScreens.kt` keeps cards as single
+  focus stops, shows contextual `EDIT ? <NAME>` / `DELETE ? <NAME>` for the highlighted card
+  (cards DOWN -> EDIT; action UP -> selected card), reuses `ProfileEditor` for edit
+  (`EDIT PROFILE`, `SAVE CHANGES`, static `MAIN PROFILE ? NO CAP` + `MAIN PROFILE CANNOT BE
+  DELETED OR SET TO KIDS` on main, `DELETE PROFILE` in the right button column under CANCEL),
+  gates edit/delete behind the PIN pad when a PIN is set (`ENTER PIN TO EDIT <NAME>`; mode
+  `edit`), and adds an amber `DELETE <NAME>?` confirmation with full consequence copy and CANCEL
+  focused by default. Delete only target non-main/non-active profiles. Card width scales 0.9x at
+  font_scale >1.15 (KIDS metadata full at 2.0); action/delete hints omitted above 1.25 scale so
+  footnote/editor fit 1080. `MainActivity.kt`: `SgButton` gained `upFocus`; `onProfileEdited`
+  clears Search cache on active-profile edits. **Emulator-5554:** fresh clear -> create KIDS,
+  edit avatar + SAVE CHANGES (`profile edit ... avatar=2 active=false`), set PIN 1111, wrong PIN
+  retry, PIN-gated edit (`profile edit request ... pin=true`), delete cancel -> editor ->
+  confirm (`profile delete ... remaining=1`, purge keys=0), main editor locked, PIN clear, all
+  at font_scale 1.0 and 2.0; no FATAL. **TV AFTMM hardware G4 flow (final build installed -r,
+  living-room data preserved, no pm clear):** created KIDS + PIN 1111 in-app; PIN switch to KIDS
+  -> `profile switch ... kids=true cap=pg`, `home profile=... cap=pg rows=Top 10 for kids:10,
+  Kids movies:12, Kids series:12, Family top rated:11`; Search "game of thrones" NO RESULTS,
+  Search "bluey" 7 RESULTS, Bluey Detail tmdb 82728 cert=TV-Y -> PLAY S1E1 real flow
+  (`player attempt=0 backend=vixsrc-direct ... state=3 rend=1280x720`, pos 47 s) -> app
+  exit/relaunch persisted KIDS Continue `Bluey S1E1 11% 6:29` + `BECAUSE YOU WATCHED BLUEY`;
+  PIN switch back to main -> original living-room Continue unchanged (Wheel of Time 26%, GoT 0%,
+  Only Murders 7%, Witcher 16%, Bad Day 94%), no Bluey, My List 0; highlight KIDS -> DOWN
+  EDIT ? KIDS -> PIN 1111 -> EDIT PROFILE -> DOWN4 DELETE PROFILE -> `DELETE KIDS?` (CANCEL
+  default) -> RIGHT DELETE PROFILE -> `profile purge id=... keys=1`, `profile delete ... ok=true
+  remaining=1`; cleared PIN 1111 -> only YOU + `PIN ? OFF`; BACK Home main YOU, 5 Continue
+  entries identical, My List 0; 0 FATAL/ANR. Evidence `qa/runs/tv-g14-*.png`, `qa/runs/g14-*.png`;
+  reports `design/polish-2026-12-15-profile-edit-delete.md`,
+  `design/visual-proof-2026-12-15-profile-edit-delete.md` (validated). Remaining optional gaps:
+  PG-13 tier still not exposed in Profile UI (engine supports pg13), PIN not asked when creating
+  a profile (switching still PIN-gated), TV edit-save exercised on emulator only, 20-char name
+  action-button width not screenshot-exercised, per-profile My List/quality not exercised on TV
+  live, G7 TalkBack unavailable on Fire OS, G5 AD/SDH role flags absent at sources and subtitle
+  choice not re-applied across source failover, separate subtitle-sync plan 10 Phase 0 not
+  started, earlier low-priority playback/analytics items.
