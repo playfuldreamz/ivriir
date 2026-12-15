@@ -13,6 +13,7 @@
 # Usage:
 #   python probe.py --dry-run
 #   python probe.py --ingest-url https://<worker>/v1/ingest --token <secret>
+#   python probe.py --queue-loop --poll-seconds 5  # standalone queue worker (free cloud VM)
 #
 # Requires: pip install curl_cffi
 
@@ -759,6 +760,24 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="drain /v1/queue and ingest, then exit (on-demand workflow)",
     )
+    # Standalone queue worker for a free always-on VM: poll /v1/queue and resolve each batch
+    # without a GitHub workflow dispatch, so queued titles start within the poll interval.
+    parser.add_argument(
+        "--queue-loop",
+        action="store_true",
+        help="poll /v1/queue forever and resolve/ingest each batch (cloud queue worker)",
+    )
+    parser.add_argument(
+        "--poll-seconds",
+        type=float,
+        default=float(os.environ.get("IVRIIR_QUEUE_POLL", "5")),
+        help="idle sleep between /v1/queue polls for --queue-loop (default 5)",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="with --queue-loop: poll one batch and exit (smoke test / one-shot cron)",
+    )
     # Total wall clock allowed for the probe phases. The CI job has a hard 10-minute timeout and
     # a cancelled run ingests nothing, so each optional phase is skipped once this is spent.
     # Setup/tests/ingest need ~2.5 min of the job, hence 420 s here.
@@ -771,6 +790,16 @@ def main(argv: list[str]) -> int:
 
     if args.queue_only and not (args.ingest_url and args.token):
         print("queue-only needs --ingest-url and --token (or IVRIIR_INGEST_URL/TOKEN)")
+        return 2
+    if args.queue_loop:
+        if not (args.ingest_url and args.token):
+            print("queue-loop needs --ingest-url and --token (or IVRIIR_INGEST_URL/TOKEN)")
+            return 2
+        if args.poll_seconds <= 0:
+            print("--poll-seconds must be greater than 0")
+            return 2
+    elif args.once:
+        print("--once requires --queue-loop")
         return 2
 
     streams: list[StreamUrl] = []
@@ -787,6 +816,33 @@ def main(argv: list[str]) -> int:
             return False
         print(f"--- {name} (budget left {left:.0f}s) ---")
         return True
+
+    # Standalone queue worker: keeps the Python/curl_cffi/Node/Chrome environment warm on a
+    # small always-on VM and reacts to /v1/queue within one poll interval. Each batch uses the
+    # same 120 s cap as the on-demand workflow, so a dead title cannot starve the loop forever.
+    if args.queue_loop:
+        print(
+            f"--- queue-loop (runner=queue-worker poll={args.poll_seconds}s) ---",
+            flush=True,
+        )
+        while True:
+            pending = fetch_queue(args.ingest_url, args.token, limit=10)
+            if pending:
+                print(f"--- queue ({len(pending)}) ---", flush=True)
+                queued_streams = run_queue(pending, budget_seconds=120)
+                if queued_streams and not args.dry_run:
+                    post_ingest(
+                        args.ingest_url,
+                        args.token,
+                        {"runner": "queue-worker", "streams": stream_payload(queued_streams)},
+                    )
+                print(
+                    f"--- queue-loop: {len(queued_streams)} stream(s) from {len(pending)} queued ---",
+                    flush=True,
+                )
+            if args.once:
+                return 0
+            time.sleep(args.poll_seconds)
 
     # Queue FIRST and publish immediately: these are episodes/titles a real user is waiting on.
     # The full payload is only posted at the end of the run, so anything resolved late would sit

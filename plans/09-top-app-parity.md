@@ -329,7 +329,32 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   `design/polish-2026-12-15-remove-web-fallback.md`,
   `design/visual-proof-2026-12-15-remove-web-fallback.md` (strict validator PASS). Emulator-only;
   TV AFTMM still gk107 (not touched; install gk109 on next TV pass). Build `assembleRelease` exit 0.
-- Next queue: G6 follow-ups (self-hosted runner / `requestTitle` on search, parked WebView
-  memory/release policy, vixsrc token reuse). Remaining TV-only gaps: G4 kids/PIN flows re-run on
-  hardware (clean data), G5 subtitle/audio menu depth on TV, G7 TalkBack on a device that has it;
-  install gk109 on next TV pass.
+- G6 follow-ups (2026-12-15, gk110 emulator, search queue + standalone runner prep; no engine
+  deploy): Search warm-on-search now also queues the top uncached result via `EngineApi.requestTitle`
+  (only when `/v1/play` has `hlsUrl == null && candidates.isEmpty()`; deduped in `SearchState.lastWarmQueuedKey`
+  across compositions; launched in the screen scope so an unreachable engine cannot delay the
+  on-device vidfast mint). Verified emulator-5554 gk110 (`assembleRelease` exit 0): fresh Search
+  "pulp fiction" -> `warm-search tmdb=680 ... target=1080p knownTop=0p`, `warm-search queue
+  tmdb=680 type=movie ep=1/1` once across 22 s; engine `/v1/play?id=680` went from hls=false /
+  candidates=0 before to hls=true / candidates=1 cinesrc after; rerunning the search with the
+  cached result logged `warm-search` but zero `warm-search queue`; normal real flow Search ->
+  Detail 1399 -> PLAY -> `player attempt=0 backend=vidfast-direct ... state=3 ... rend=1920x1080`.
+  Runner research: repo `playfuldreamz/ivriir` is public, so GitHub-hosted standard runners are
+  free/unlimited (official docs) — cost is not the restriction, but hosted jobs are fresh VMs (no
+  warm browser/deps; measured `probe-queue` job total 92-222 s: ~2-3 s start wait normally (one
+  57 s outlier), ~19 s setup, queue step 146-154 s; full probe 390-422 s) and GitHub's security
+  docs warn **against self-hosted runners on public repositories** (use a standalone poller
+  instead). Added `probe.py --queue-loop [--poll-seconds] [--once]` (batch limit 10 / 120 s budget,
+  ingest runner `queue-worker`) + offline tests (58 passed, 1 skipped) + real local HTTP fetch
+  smoke (`REAL_FETCH_RC 0`), `tools/probe/queue-worker.service`, and `tools/probe/README.md` with
+  free-cloud comparison (Oracle Always Free A1 2 OCPU/12 GB top pick, idle-reclaim/capacity
+  caveats; Google Cloud Always Free e2-micro 1 GB RAM/1 GB egress fallback, no idle reclaim;
+  Cloudflare Browser Run free 10 min/day or Workers Paid $5/mo 10 h included; Render/Koyeb/Fly
+  unsuitable for always-on worker). VM provisioning/deploy is pending user account choice; no
+  engine Worker change; Worker still tries Browser Run then kicks `probe-queue.yml`, so after a
+  VM is live add the Worker switch to prefer the daemon. Engine `README.md` links the guide.
+- Next queue: deploy standalone queue worker on chosen free-cloud VM (Oracle Always Free A1
+  recommended / GCP e2-micro fallback) + Worker flag to skip Browser Run/GitHub dispatch; then
+  parked WebView memory/release policy, vixsrc token reuse. Remaining TV-only gaps: G4 kids/PIN
+  flows re-run on hardware (clean data), G5 subtitle/audio menu depth on TV, G7 TalkBack on a
+  device that has it; install gk110 on next TV pass.

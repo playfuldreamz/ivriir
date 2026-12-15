@@ -94,3 +94,79 @@ def test_queue_budget_stops_before_touching_more_titles(monkeypatch):
 
     assert got == []
     assert cinesrc.calls == 0, "a spent budget must not start another title"
+
+
+def test_queue_loop_once_polls_and_exits(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        probe,
+        "fetch_queue",
+        lambda url, token, limit=20: calls.append((url, token, limit)) or [],
+    )
+    monkeypatch.setattr(
+        probe.time,
+        "sleep",
+        lambda _s: (_ for _ in ()).throw(AssertionError("--once must not sleep")),
+    )
+
+    rc = probe.main(
+        [
+            "--queue-loop",
+            "--once",
+            "--ingest-url",
+            "https://example.test/v1/ingest",
+            "--token",
+            "secret",
+        ]
+    )
+
+    assert rc == 0
+    assert calls == [("https://example.test/v1/ingest", "secret", 10)]
+
+
+def test_queue_loop_once_ingests_with_worker_label(monkeypatch):
+    posted = []
+    monkeypatch.setattr(
+        probe,
+        "fetch_queue",
+        lambda *_a, **_k: [{"tmdbId": 603, "type": "movie"}],
+    )
+    monkeypatch.setattr(
+        probe,
+        "run_queue",
+        lambda _q, budget_seconds=120: [
+            probe.StreamUrl(
+                603,
+                "movie",
+                "cinesrc",
+                "https://cdn.example/master.m3u8",
+                "https://cinesrc.st/embed/movie/603",
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        probe,
+        "post_ingest",
+        lambda url, token, payload: posted.append((url, token, payload)) or True,
+    )
+    monkeypatch.setattr(
+        probe.time,
+        "sleep",
+        lambda _s: (_ for _ in ()).throw(AssertionError("--once must not sleep")),
+    )
+
+    rc = probe.main(
+        [
+            "--queue-loop",
+            "--once",
+            "--ingest-url",
+            "https://example.test/v1/ingest",
+            "--token",
+            "secret",
+        ]
+    )
+
+    assert rc == 0
+    assert len(posted) == 1
+    assert posted[0][2]["runner"] == "queue-worker"
+    assert posted[0][2]["streams"][0]["url"] == "https://cdn.example/master.m3u8"

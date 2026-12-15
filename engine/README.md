@@ -60,6 +60,12 @@ The Worker can't fake a browser TLS fingerprint, so stream-level checks run in
 cron (`*/30`) and on pushes to `tools/probe/**`, posting to
 `/v1/ingest`. Repo secrets: `IVRIIR_INGEST_URL`, `IVRIIR_INGEST_TOKEN`.
 
+The on-demand user queue is split into `.github/workflows/probe-queue.yml` (`--queue-only`).
+For an always-on free-cloud VM, `tools/probe/probe.py --queue-loop` polls `/v1/queue`
+continuously without a self-hosted GitHub runner (do not attach self-hosted runners to this
+public repo); free-cloud options, measured GitHub timings and the systemd unit are documented in
+[`tools/probe/README.md`](../tools/probe/README.md).
+
 Verified loop (2026-12-02): Actions → `L1 found 438631`, `L2+ stream ok (8 sources)` → ingest
 200 → D1 → registry green. **Total cost: $0.**
 

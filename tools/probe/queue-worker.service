@@ -1,0 +1,22 @@
+[Unit]
+Description=Ivriir queue worker (standalone probe.py --queue-loop)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ivriir
+Group=ivriir
+WorkingDirectory=/opt/ivriir/tools/probe
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=/etc/ivriir-queue.env
+ExecStart=/opt/ivriir/venv/bin/python probe.py --queue-loop --poll-seconds 5
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

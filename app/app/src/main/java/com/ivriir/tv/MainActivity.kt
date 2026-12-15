@@ -469,6 +469,8 @@ private class SearchState {
     var error by mutableStateOf<String?>(null)
     var queuedHint by mutableStateOf<String?>(null)
     var loaded by mutableStateOf(false)
+    /** Last top-result title/episode queued by warm-on-search in this app run (plain field). */
+    var lastWarmQueuedKey: String? = null
 }
 
 @Composable
@@ -3336,6 +3338,24 @@ private fun SearchScreen(
             "warm-search tmdb=${top.tmdbId} type=${top.type} ep=$season/$episode " +
                 "target=${target}p knownTop=${knownTop}p q=\"$q\"",
         )
+        // G6 follow-up: also ask the engine queue to resolve the top uncached result in the
+        // background, so the portable stream can be cached before the user presses PLAY. Only
+        // when the engine has no live stream/candidates; keyed on the SearchState (not just this
+        // composition) so returning to Search never resets a dead title's queue attempts. Run in
+        // the screen scope so an unreachable engine can never delay the on-device vidfast mint.
+        val queueKey = "${top.tmdbId}|${top.type}|$season|$episode"
+        if (pb.hlsUrl == null && pb.candidates.isEmpty() && state.lastWarmQueuedKey != queueKey) {
+            state.lastWarmQueuedKey = queueKey
+            scope.launch {
+                withContext(Dispatchers.IO) {
+                    EngineApi.requestTitle(top.tmdbId, top.type, top.title, season, episode)
+                }
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "warm-search queue tmdb=${top.tmdbId} type=${top.type} ep=$season/$episode",
+                )
+            }
+        }
         WebViewPrewarm.warm(activity)
         VidfastMintCache.warm(activity, top.tmdbId, top.type, season, episode, target)
     }
