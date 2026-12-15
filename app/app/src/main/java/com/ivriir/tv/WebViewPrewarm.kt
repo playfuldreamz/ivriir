@@ -21,9 +21,19 @@ object WebViewPrewarm {
         VidfastDirect.warm(activity)
     }
 
-    /** Only for tests/teardown; normal playback keeps the warm instance for the next mint. */
+    /** Destroy the parked WebView now (tests/teardown/Activity.onDestroy). */
     fun release() {
         VidfastDirect.release()
+    }
+
+    /** Release on lifecycle/memory-trim if no mint is actively using the parked WebView. */
+    fun releaseIfIdle(reason: String) {
+        VidfastDirect.releaseIfIdle(reason)
+    }
+
+    /** QA-only idle-timeout override (`--ei webviewIdleMs`); production uses 30 min. */
+    fun setIdleReleaseMsForQa(ms: Long) {
+        VidfastDirect.setIdleReleaseMsForQa(ms)
     }
 
     /** Small helper so call sites read as intent rather than as a magic number. */

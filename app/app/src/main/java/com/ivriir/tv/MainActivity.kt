@@ -166,7 +166,7 @@ class MainActivity : ComponentActivity() {
             if (qaHls != null) add("hls")
             if (qaStartMs > 0) add("startAt=$qaStartMs")
             for (k in listOf("vidfastPlay", "vidfastProbe", "qualityAfterMs", "swapAfterMs",
-                             "forceFallback", "setQuality")) {
+                             "forceFallback", "setQuality", "webviewIdleMs")) {
                 if (intent?.hasExtra(k) == true) add(k)
             }
         }
@@ -220,11 +220,17 @@ class MainActivity : ComponentActivity() {
         // instead of the QA shortcut that builds a Player directly. Needed to test the DEFAULT
         // unpinned flow on hardware without D-pad-walking the home rows.
         val qaDetail = (intent?.getIntExtra("detail", 0) ?: 0) > 0
+        // --ei webviewIdleMs <ms>: QA-only override of the parked WebView idle-release timeout.
+        val qaWebviewIdleMs = intent?.getIntExtra("webviewIdleMs", 0) ?: 0
         // --es title <label>: the OSD title for a --es hls stream (visual QA of the player chrome).
         val qaTitle = intent?.getStringExtra("title")
         if (qaVidfastPlay > 0) {
             runVidfastPlay(qaVidfastPlay, qaType, qaSeason, qaEpisode)
             return
+        }
+        if (qaWebviewIdleMs > 0) {
+            WebViewPrewarm.setIdleReleaseMsForQa(qaWebviewIdleMs.toLong())
+            android.util.Log.i("IvriirDiag", "qa: vidfast idle release set to ${qaWebviewIdleMs}ms")
         }
         // Once per process: what this box can really decode (4K is codec-dependent here).
         DeviceCapabilities.log()
@@ -244,6 +250,30 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    /** UI hidden/backgrounded: free the ~55 MB parked WebView unless a mint is using it. */
+    override fun onStop() {
+        super.onStop()
+        WebViewPrewarm.releaseIfIdle("ui_stopped")
+    }
+
+    /** System memory pressure: destroy the idle parked WebView; defer if a mint is active. */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
+            WebViewPrewarm.releaseIfIdle("trim_memory_$level")
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        WebViewPrewarm.releaseIfIdle("low_memory")
+    }
+
+    override fun onDestroy() {
+        WebViewPrewarm.release()
+        super.onDestroy()
     }
 
     /**

@@ -10,6 +10,7 @@ import org.json.JSONObject
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import okhttp3.OkHttpClient
@@ -51,20 +52,42 @@ object VidfastDirect {
      * inside an already-initialised renderer. The page is parked 1x1 INVISIBLE on the current
      * Activity's content root; after a capture its video elements are paused and unloaded so it
      * holds no decoder/stream while parked.
+     *
+     * Release policy (2026-12-15): the parked WebView costs ~55 MB PSS, so it is destroyed when
+     * the UI stops/backgrounds, on any system trim-memory/low-memory callback, on activity
+     * destroy, or after [DEFAULT_IDLE_RELEASE_MS] with no mint. A lifecycle/trim release requested
+     * while a mint is in flight is deferred until that mint's cleanup so the active capture is
+     * never broken.
      */
+    private const val DEFAULT_IDLE_RELEASE_MS = 30 * 60_000L
     private val mainHandler = Handler(Looper.getMainLooper())
     private var warmView: WebView? = null
+    private val activeMints = AtomicInteger(0)
+    @Volatile
+    private var idleReleaseMs = DEFAULT_IDLE_RELEASE_MS
+    private var pendingReleaseReason: String? = null
+    private val idleReleaseRunnable = Runnable {
+        // Main thread; never destroy under an active resolveAttempt.
+        if (activeMints.get() == 0) releaseNow("idle_timeout")
+        else pendingReleaseReason = "idle_timeout"
+    }
 
-    /** True once the parked WebView exists in this process (QA asserts Auto never warms). */
+    /** True while the parked WebView exists in this process (QA asserts Auto never warms). */
     @Volatile
     var warmed: Boolean = false
         private set
+
+    /** QA-only: shorten the idle timeout via `--ei webviewIdleMs` so the branch is testable fast. */
+    fun setIdleReleaseMsForQa(ms: Long) {
+        idleReleaseMs = ms.coerceAtLeast(1_000L)
+    }
 
     /** Create the parked WebView ahead of the first mint (called on Detail when a mint is needed). */
     fun warm(context: android.content.Context) {
         mainHandler.post {
             try {
                 ensureView(context)
+                scheduleIdleRelease()
                 android.util.Log.i(TAG, "vidfast warm: webview ready (reused by the next mint)")
             } catch (e: Exception) {
                 android.util.Log.w(TAG, "vidfast warm failed: ${e.javaClass.simpleName}: ${e.message}")
@@ -72,18 +95,52 @@ object VidfastDirect {
         }
     }
 
-    /** Destroy the parked WebView (tests/teardown); normal play leaves it warm for the next mint. */
+    /** Destroy the parked WebView now (tests/teardown/activity destroy). */
     fun release() {
         mainHandler.post {
-            val wv = warmView ?: return@post
-            warmView = null
-            try {
-                (wv.parent as? android.view.ViewGroup)?.removeView(wv)
-                wv.stopLoading()
-                wv.destroy()
-            } catch (_: Exception) {
-            }
+            pendingReleaseReason = null
+            releaseNow("explicit")
         }
+    }
+
+    /**
+     * Release the parked WebView unless a mint is actively using it; called from lifecycle and
+     * memory-trim callbacks. A deferred release runs when the active mint finishes its cleanup.
+     */
+    fun releaseIfIdle(reason: String) {
+        mainHandler.post {
+            if (activeMints.get() > 0) {
+                pendingReleaseReason = reason
+                android.util.Log.i(
+                    TAG,
+                    "vidfast release deferred reason=$reason active=${activeMints.get()}",
+                )
+                return@post
+            }
+            releaseNow(reason)
+        }
+    }
+
+    /** Main thread only. */
+    private fun scheduleIdleRelease() {
+        mainHandler.removeCallbacks(idleReleaseRunnable)
+        if (warmView != null) mainHandler.postDelayed(idleReleaseRunnable, idleReleaseMs)
+    }
+
+    /** Main thread only. */
+    private fun releaseNow(reason: String) {
+        mainHandler.removeCallbacks(idleReleaseRunnable)
+        pendingReleaseReason = null
+        val wv = warmView ?: return
+        warmView = null
+        warmed = false
+        try {
+            (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+            wv.stopLoading()
+            wv.destroy()
+        } catch (_: Exception) {
+        }
+        android.util.Log.i(TAG, "vidfast release reason=$reason (parked WebView destroyed)")
     }
 
     /** Main thread only: return the parked WebView, creating/configuring/re-attaching it if needed. */
@@ -250,9 +307,11 @@ object VidfastDirect {
             return (timeoutMs - spent).coerceAtLeast(0L)
         }
 
+        activeMints.incrementAndGet()
         // Drive the parked (reused) WebView on the main thread.
         main.post {
             try {
+                mainHandler.removeCallbacks(idleReleaseRunnable)
                 val wv = ensureView(context)
                 webRef.set(wv)
                 // Stop anything still running from the previous mint before swapping the client.
@@ -354,13 +413,24 @@ object VidfastDirect {
         // already-warmed Chromium process/network cache. UNLOAD the page though: leaving it loaded
         // let the site's player keep streaming video in the background (measured 2026-12-15: a
         // previous mint kept fetching seg-79..88 every 6 s). about:blank stops JS/media while the
-        // WebView instance (and its HTTP cache) stays warm for the next mint.
+        // WebView instance (and its HTTP cache) stays warm for the next mint. A lifecycle/trim
+        // release that arrived during this mint runs here, after the capture is finished.
         main.post {
             try {
-                val wv = webRef.get() ?: return@post
-                try { wv.stopLoading() } catch (_: Exception) { }
-                try { wv.loadUrl("about:blank") } catch (_: Exception) { }
-            } catch (_: Exception) { }
+                val wv = webRef.get()
+                if (wv != null && pendingReleaseReason == null) {
+                    try { wv.stopLoading() } catch (_: Exception) { }
+                    try { wv.loadUrl("about:blank") } catch (_: Exception) { }
+                }
+            } catch (_: Exception) {
+            } finally {
+                val remaining = activeMints.decrementAndGet()
+                if (remaining <= 0) {
+                    val pending = pendingReleaseReason
+                    if (pending != null) releaseNow(pending)
+                    else if (warmView != null) scheduleIdleRelease()
+                }
+            }
         }
 
         if (cancelled) {
