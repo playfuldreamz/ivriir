@@ -99,4 +99,23 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   after relaunch. Evidence `qa/runs/mylist-*.png`; reports
   `design/polish-2026-12-14-mylist.md`, `design/visual-proof-2026-12-14-mylist.md` (validated).
   Emulator-only; TV not run.
-- G4–G7: pending. Next: **G4 Profiles + Kids mode**.
+- G4: **done** (2026-12-15). Engine `440d8a49-bd46-443d-b8ad-b92b2e82ba66`: `cap=pg|pg13` on
+  `/v1/rows` (exact-certification TMDB discover rows `Top 10 for kids` / `Kids movies` /
+  `Kids series` / `Family top rated`, every returned item verified fail-closed against US
+  certification; measured 668 ms cold / 55–122 ms warm, all items G/PG or TV-Y/TV-Y7/TV-G/TV-PG),
+  `/v1/search` (cert-filtered candidates; "game of thrones" → 0, "bluey" → 7, "the dark knight"
+  pg → 0 / pg13 → 7), `/v1/detail` (similar filtered) and `/v1/for-you` (recs filtered). Client:
+  `Profiles.kt` (local profiles, 6 avatar glyphs, optional SHA-256 PIN, `scopedKey`, `certAllowed`);
+  `ProfileScreens.kt` (rail `Profiles` entry → `WHO'S WATCHING` cards, `+ NEW PROFILE` editor with
+  name/avatar/KIDS toggle showing `MOVIES ≤ PG · SERIES ≤ TV-PG`, PIN pad for set/clear/switch);
+  rail footer shows active profile; `Screen.Profiles`; switching clears Search cache + reloads Home;
+  Home/Search pass cap; kids rows mapped for rail jumps; Detail fails closed with amber
+  `BLOCKED IN KIDS PROFILE` box and never resolves/queues/mints; Continue Watching / My List /
+  PlayerPrefs quality keys scoped per profile (main keeps legacy keys). Emulator-5554 verified:
+  created KIDS profile (`profile add … kids=true`), kids Home rows, kids search restriction + allowed
+  Bluey, blocked GoT Detail (`detail blocked … cert=TV-MA`, no resolve/mint), Bluey Continue
+  Watching in KIDS across restart, PIN set/wrong/correct, main never sees Bluey's Continue
+  Watching across restart, KIDS Continue intact after PIN switch + restart; 0 FATAL. Evidence
+  `qa/runs/g4-*.png`; reports `design/polish-2026-12-14-profiles-kids.md`,
+  `design/visual-proof-2026-12-14-profiles-kids.md` (validated). Emulator-only; TV not run.
+- G5–G7: pending. Next: **G5 Skip Recap + subtitle/audio depth**.

@@ -607,6 +607,90 @@ const ROW_SPECS = [
 const NEW_WINDOW_MS = 60 * 24 * 60 * 60 * 1000
 
 /**
+ * Maturity caps for kids/teen profiles (TMDB certification). Only titles whose US certification
+ * is in the list are allowed; an unknown certification is NOT allowed (fail closed).
+ */
+type CapRule = { movie: string[]; tv: string[] }
+const CAPS: Record<string, CapRule> = {
+  pg: { movie: ['G', 'PG'], tv: ['TV-Y', 'TV-Y7', 'TV-Y7-FV', 'TV-G', 'TV-PG'] },
+  pg13: {
+    movie: ['G', 'PG', 'PG-13'],
+    tv: ['TV-Y', 'TV-Y7', 'TV-Y7-FV', 'TV-G', 'TV-PG', 'TV-14'],
+  },
+}
+function capRule(cap: string | null | undefined): CapRule | null {
+  if (!cap) return null
+  return CAPS[cap.toLowerCase()] ?? null
+}
+
+// Certifications barely change; cache them per isolate so search/rows/recs do not refetch.
+const certCache = new Map<string, { at: number; cert: string | null }>()
+const CERT_TTL_MS = 6 * 60 * 60_000
+
+function parseMovieCert(body: Record<string, unknown>): string | null {
+  type ReleaseDateEntry = { iso_3166_1?: string; release_dates?: Array<{ certification?: string }> }
+  const rd = ((body.release_dates as { results?: ReleaseDateEntry[] } | undefined)?.results) ?? []
+  const pick = (x: ReleaseDateEntry | undefined) =>
+    (x?.release_dates ?? []).map((d) => (d.certification ?? '').trim()).find((c) => c.length > 0) ?? null
+  return pick(rd.find((x) => x.iso_3166_1 === 'US')) ?? rd.map(pick).find((c) => !!c) ?? null
+}
+function parseTvCert(body: Record<string, unknown>): string | null {
+  const cr =
+    ((body.content_ratings as { results?: Array<{ iso_3166_1?: string; rating?: string }> } | undefined)
+      ?.results) ?? []
+  const us = cr.find((x) => x.iso_3166_1 === 'US' && (x.rating ?? '').trim().length > 0)
+  const any = cr.find((x) => (x.rating ?? '').trim().length > 0)
+  return (us?.rating ?? any?.rating ?? '').trim().toUpperCase() || null
+}
+async function fetchCert(key: string, type: string, tmdbId: number): Promise<string | null> {
+  const t = type === 'tv' ? 'tv' : 'movie'
+  const ck = `${t}:${tmdbId}`
+  const hit = certCache.get(ck)
+  if (hit && Date.now() - hit.at < CERT_TTL_MS) return hit.cert
+  try {
+    const url =
+      t === 'tv'
+        ? `https://api.themoviedb.org/3/tv/${tmdbId}/content_ratings?api_key=${key}`
+        : `https://api.themoviedb.org/3/movie/${tmdbId}/release_dates?api_key=${key}`
+    const res = await fetch(url, { signal: AbortSignal.timeout(6000) })
+    if (!res.ok) return null
+    const body = (await res.json()) as Record<string, unknown>
+    // Standalone /release_dates and /content_ratings return { results } at the top level; the
+    // append_to_response parsers expect the wrapped key, so wrap it here.
+    const cert = t === 'tv' ? parseTvCert({ content_ratings: body }) : parseMovieCert({ release_dates: body })
+    certCache.set(ck, { at: Date.now(), cert })
+    return cert
+  } catch {
+    return null
+  }
+}
+function certAllowed(cert: string | null, type: string, rule: CapRule): boolean {
+  if (!cert) return false
+  const list = type === 'tv' ? rule.tv : rule.movie
+  return list.includes(cert.toUpperCase())
+}
+/** Keep only titles allowed by the cap, in order, batched so the Worker stays within subrequest limits. */
+async function filterByCap<T extends { tmdbId: number; type: string }>(
+  key: string,
+  rule: CapRule,
+  items: T[],
+  max: number,
+): Promise<T[]> {
+  const out: T[] = []
+  for (let i = 0; i < items.length && out.length < max; i += 16) {
+    const batch = items.slice(i, i + 16)
+    const checked = await Promise.all(
+      batch.map(async (it) => ({ it, cert: await fetchCert(key, it.type, it.tmdbId) })),
+    )
+    for (const { it, cert } of checked) {
+      if (out.length >= max) break
+      if (certAllowed(cert, it.type, rule)) out.push(it)
+    }
+  }
+  return out
+}
+
+/**
  * One TMDB catalogue row item → the app's RowItem shape. `isNew` is honest: release/first-air
  * date within the last 60 days (a future or old title is never badged NEW).
  */
@@ -1180,6 +1264,113 @@ export default {
       if (!key) return json({ error: 'TMDB_API_KEY not configured' }, 500)
       // Top 10 carries rank 1..10; New releases are current theatrical releases and carry the
       // NEW badge; the other rows badge NEW only for genuinely recent release dates.
+      // With ?cap=pg|pg13 (kids/teen profile) the rows are rebuilt from TMDB discover filtered
+      // by US certification, so restricted titles never reach the device.
+      const capName = new URL(request.url).searchParams.get('cap')?.toLowerCase() ?? null
+      const rule = capRule(capName)
+      if (rule) {
+        // Kids/teen rows. TMDB's certification.lte treats NR as <= PG (measured: Tagesschau NR,
+        // 12 Angry Men NR slipped into ?cap=pg), so each list is built from EXACT certification
+        // discover queries (8 subrequests total) — NR/unrated can never appear.
+        const movieCerts = capName === 'pg13' ? ['G', 'PG', 'PG-13'] : ['G', 'PG']
+        const tvCerts =
+          capName === 'pg13'
+            ? ['TV-Y', 'TV-Y7', 'TV-G', 'TV-PG', 'TV-14']
+            : ['TV-Y', 'TV-Y7', 'TV-G', 'TV-PG']
+        type DiscEntry = { item: ReturnType<typeof mapTmdbItem>; popularity: number; rating: number }
+        const discover = async (kind: 'movie' | 'tv', params: string): Promise<DiscEntry[]> => {
+          try {
+            const res = await fetch(
+              `https://api.themoviedb.org/3/discover/${kind}?api_key=${key}&language=en-US&page=1&include_adult=false&${params}`,
+              { signal: AbortSignal.timeout(8000) },
+            )
+            if (!res.ok) return []
+            const body = (await res.json()) as { results?: Array<Record<string, unknown>> }
+            return (body.results ?? [])
+              .map((r) => ({
+                item: mapTmdbItem(r, kind),
+                popularity: typeof r.popularity === 'number' ? r.popularity : 0,
+                rating: typeof r.vote_average === 'number' ? r.vote_average : 0,
+              }))
+              .filter((x) => x.item.tmdbId > 0 && x.item.title.length > 0)
+          } catch {
+            return []
+          }
+        }
+        const mergeEntries = (lists: DiscEntry[][], limit: number, byRating = false): DiscEntry[] => {
+          const seen = new Set<number>()
+          return lists
+            .flat()
+            .sort((a, b) => (byRating ? b.rating - a.rating || b.popularity - a.popularity : b.popularity - a.popularity))
+            .filter((x) => {
+              if (seen.has(x.item.tmdbId)) return false
+              seen.add(x.item.tmdbId)
+              return true
+            })
+            .slice(0, limit)
+        }
+        const [popMovies, topMovies, tvLists] = await Promise.all([
+          Promise.all(
+            movieCerts.map((c) =>
+              discover(
+                'movie',
+                `sort_by=popularity.desc&certification_country=US&certification=${encodeURIComponent(c)}&vote_count.gte=50`,
+              ),
+            ),
+          ),
+          Promise.all(
+            movieCerts.map((c) =>
+              discover(
+                'movie',
+                `sort_by=vote_average.desc&certification_country=US&certification=${encodeURIComponent(c)}&vote_count.gte=500`,
+              ),
+            ),
+          ),
+          Promise.all(
+            tvCerts.map((c) =>
+              discover(
+                'tv',
+                `sort_by=popularity.desc&certification_country=US&certification=${encodeURIComponent(c)}&vote_count.gte=20`,
+              ),
+            ),
+          ),
+        ])
+        const popCandidates = mergeEntries(popMovies, 14)
+        const topRatedCandidates = mergeEntries(topMovies, 12, true)
+        const tvCandidates = mergeEntries(tvLists, 12)
+        // Verify each candidate with the same fail-closed US-cert rule the client uses: TMDB's
+        // discover exact-cert index can disagree with the title's primary US cert (measured:
+        // Grave of the Fireflies / tmdb 12477 came back from certification=PG but is NR in
+        // release_dates). 8-10 discover + <=38 cert calls stays under the Worker subrequest limit.
+        const verified = new Map<string, boolean>()
+        const uniqueCandidates = new Map<string, DiscEntry>()
+        for (const e of [...popCandidates, ...topRatedCandidates, ...tvCandidates]) {
+          uniqueCandidates.set(`${e.item.type}:${e.item.tmdbId}`, e)
+        }
+        const candList = [...uniqueCandidates.entries()].slice(0, 38)
+        for (let i = 0; i < candList.length; i += 16) {
+          const batch = candList.slice(i, i + 16)
+          await Promise.all(
+            batch.map(async ([k, e]) => {
+              const cert = await fetchCert(key, e.item.type, e.item.tmdbId)
+              verified.set(k, certAllowed(cert, e.item.type, rule))
+            }),
+          )
+        }
+        const keep = (e: DiscEntry) => verified.get(`${e.item.type}:${e.item.tmdbId}`) === true
+        const popularMovies = popCandidates.filter(keep).slice(0, 12).map((x) => x.item)
+        const rows = [
+          {
+            id: 'top10',
+            title: 'Top 10 for kids',
+            items: popularMovies.slice(0, 10).map((it, idx) => ({ ...it, rank: idx + 1 })),
+          },
+          { id: 'kids-movies', title: 'Kids movies', items: popularMovies },
+          { id: 'kids-series', title: 'Kids series', items: tvCandidates.filter(keep).map((x) => x.item) },
+          { id: 'family-top-rated', title: 'Family top rated', items: topRatedCandidates.filter(keep).map((x) => x.item) },
+        ]
+        return json({ rows: rows.filter((r) => r.items.length > 0) })
+      }
       const rowsSpec = [
         { id: 'top10', title: 'Top 10 this week', path: '/trending/all/week' },
         { id: 'new-releases', title: 'New releases', path: '/movie/now_playing' },
@@ -1539,7 +1730,12 @@ export default {
           }
           if (similar.length >= 12) break
         }
-        return json({ tmdbId: id, type, genres, certification, runtime, cast, trailer, similar })
+        // Kids/teen profile: "More like this" must not surface titles above the cap.
+        const capRuleDetail = capRule(params.get('cap'))
+        const similarOut = capRuleDetail
+          ? await filterByCap(key, capRuleDetail, similar, 12)
+          : similar
+        return json({ tmdbId: id, type, genres, certification, runtime, cast, trailer, similar: similarOut })
       } catch (err) {
         return json({ error: String(err).slice(0, 120) }, 502)
       }
@@ -1579,8 +1775,10 @@ export default {
           }
           if (items.length >= 16) break
         }
-        if (!seedTitle || items.length === 0) return json({ row: null })
-        return json({ row: { id: 'for-you', title: `Because you watched ${seedTitle}`, items } })
+        const capRuleRecs = capRule(params.get('cap'))
+        const itemsOut = capRuleRecs ? await filterByCap(key, capRuleRecs, items, 12) : items
+        if (!seedTitle || itemsOut.length === 0) return json({ row: null })
+        return json({ row: { id: 'for-you', title: `Because you watched ${seedTitle}`, items: itemsOut } })
       } catch (err) {
         return json({ error: String(err).slice(0, 120) }, 502)
       }
@@ -1588,7 +1786,9 @@ export default {
 
     // Search: proxy the provider search that works from Workers (7movies).
     if (pathname === '/v1/search') {
-      const q = new URL(request.url).searchParams.get('q')?.trim() ?? ''
+      const searchParams = new URL(request.url).searchParams
+      const q = searchParams.get('q')?.trim() ?? ''
+      const capRuleSearch = capRule(searchParams.get('cap'))
       if (q.length < 2) return json({ error: 'q required (min 2 chars)' }, 400)
       try {
         type SearchItem = {
@@ -1686,7 +1886,7 @@ export default {
           if (nt.includes(nq)) return 2
           return 3
         }
-        const items = [...merged.values()]
+        const sorted = [...merged.values()]
           .sort((a, b) => {
             const ta = tierOf(a)
             const tb = tierOf(b)
@@ -1700,6 +1900,12 @@ export default {
             return String(b.year ?? '').localeCompare(String(a.year ?? ''))
           })
           .slice(0, 40)
+        // Kids/teen profile: keep only titles whose TMDB certification is inside the cap. Check
+        // at most 28 candidates (1 search + 1 upstream + 28 cert calls stays under the Worker
+        // subrequest limit) and return up to 20 allowed results.
+        const items = capRuleSearch
+          ? await filterByCap(key ?? '', capRuleSearch, sorted.slice(0, 28), 20)
+          : sorted
         return json({ query: q, count: items.length, items })
       } catch (err) {
         return json({ error: String(err).slice(0, 120) }, 502)

@@ -439,6 +439,7 @@ private data class PlayRequest(
 private sealed interface Screen {
     data object Home : Screen
     data object Search : Screen
+    data object Profiles : Screen
     data class Detail(
         val item: EngineApi.RowItem,
         val initialSeason: Int = 1,
@@ -628,6 +629,7 @@ private fun App(
     val railPage = when (screen) {
         Screen.Home -> "HOME"
         Screen.Search -> "SEARCH"
+        Screen.Profiles -> "PROFILES"
         is Screen.Detail -> "DETAIL"
         is Screen.Player -> ""
     }
@@ -715,6 +717,21 @@ private fun App(
                     onBack = { railActive = "home"; screen = Screen.Home },
                     railFocus = railEntryFocus,
                 )
+                Screen.Profiles -> ProfilesScreen(
+                    onProfileSwitched = {
+                        // A profile switch changes every per-profile surface: drop the cached
+                        // Search results (never leak another profile's results) and reload Home
+                        // for the new cap/list/continue state.
+                        search.query = ""
+                        search.results = emptyList()
+                        search.loading = false
+                        search.error = null
+                        search.loaded = false
+                        railActive = "home"
+                        homeTarget = "top"
+                        screen = Screen.Home
+                    },
+                )
                 is Screen.Detail -> {
                     // One breadcrumb per transition: 'how did we get to the player' must be answerable
                     // from the log instead of inferred (a Search tap once landed in playback with no
@@ -779,6 +796,7 @@ private fun App(
                 activeId = when (screen) {
                     Screen.Search -> "search"
                     Screen.Home -> railActive
+                    Screen.Profiles -> "profiles"
                     else -> null
                 },
                 onToggle = { railCollapsed = !railCollapsed },
@@ -795,6 +813,7 @@ private fun App(
                         when (item.id) {
                             "home" -> { homeTarget = "top"; screen = Screen.Home }
                             "search" -> { homeTarget = null; screen = Screen.Search }
+                            "profiles" -> { homeTarget = null; screen = Screen.Profiles }
                             else -> { homeTarget = item.target; screen = Screen.Home }
                         }
                     }
@@ -853,13 +872,15 @@ private fun HomeScreen(
         val resumeOffset = if (resume.isNotEmpty()) 1 else 0
         val myListOffset = if (ml) 1 else 0
         val forYouOffset = if (fy != null) 1 else 0
+        val kidsProfile = Profiles.active(context).kids
+        val rowTarget = railTargetTitle(target, kidsProfile)
         val index = when {
             target == "continue" -> if (resume.isNotEmpty()) heroOffset else -1
             ml && target.equals("My List", ignoreCase = true) -> heroOffset + resumeOffset
             fy != null && target.equals(fy.title, ignoreCase = true) ->
                 heroOffset + resumeOffset + myListOffset
             else -> {
-                val rowIndex = rows.indexOfFirst { it.title.equals(target, ignoreCase = true) }
+                val rowIndex = rows.indexOfFirst { it.title.equals(rowTarget, ignoreCase = true) }
                 if (rowIndex >= 0) heroOffset + resumeOffset + myListOffset + forYouOffset + rowIndex else -1
             }
         }
@@ -944,11 +965,14 @@ private fun HomeScreen(
         // soon as the user backs out.
         resume = withContext(Dispatchers.IO) { ContinueWatching.list(context) }
         myList = withContext(Dispatchers.IO) { MyList.list(context).map { it.toRowItem() } }
+        val profile = Profiles.active(context)
+        val cap = profile.capParam
         try {
-            rows = withContext(Dispatchers.IO) { EngineApi.rows() }
+            rows = withContext(Dispatchers.IO) { EngineApi.rows(cap) }
             android.util.Log.i(
                 "IvriirDiag",
-                "home rows=" + rows.joinToString { "${it.title}:${it.items.size}" },
+                "home profile=${profile.id} kids=${profile.kids} cap=${cap ?: "none"} " +
+                    "rows=" + rows.joinToString { "${it.title}:${it.items.size}" },
             )
         } catch (e: Exception) {
             error = e.message
@@ -961,7 +985,7 @@ private fun HomeScreen(
         forYou = if (seed == null) null else runCatching {
             withContext(Dispatchers.IO) {
                 val exclude = resume.map { it.tmdbId }.toSet()
-                EngineApi.forYou(seed.type, seed.tmdbId)?.let { row ->
+                EngineApi.forYou(seed.type, seed.tmdbId, cap)?.let { row ->
                     val items = row.items.filter { it.tmdbId !in exclude }
                     if (items.isEmpty()) null else row.copy(items = items)
                 }
@@ -1199,6 +1223,19 @@ private fun HomeScreen(
                 }
             }
         }
+    }
+}
+
+/** Kids profiles get their own cap-filtered rows; rail jumps map to those titles. */
+private fun railTargetTitle(target: String, kids: Boolean): String = if (!kids) {
+    target
+} else {
+    when (target) {
+        "Top 10 this week" -> "Top 10 for kids"
+        "Popular movies" -> "Kids movies"
+        "Top rated" -> "Family top rated"
+        "Popular series" -> "Kids series"
+        else -> target
     }
 }
 
@@ -1517,6 +1554,12 @@ private fun DetailScreen(
     var trailerNote by remember(item.tmdbId) { mutableStateOf<String?>(null) }
     // My List membership for this title; toggled by the detail action and persisted on device.
     var inMyList by remember(item.tmdbId) { mutableStateOf(MyList.contains(ctx, item.type, item.tmdbId)) }
+    // Active profile + maturity cap. Kids profiles fail closed: without a known certification
+    // the title is blocked (no resolve, no playback) and the page explains why.
+    val activeProfile = remember { Profiles.active(ctx) }
+    val capParam = activeProfile.capParam
+    var blockedReason by remember(item.tmdbId) { mutableStateOf<String?>(null) }
+    var detailTried by remember(item.tmdbId) { mutableStateOf(false) }
     // Owned here so the initial focus settle can return the page to the top (see the focus effect).
     val detailScroll = rememberScrollState()
     var initialScrollSettled by remember(item.tmdbId) { mutableStateOf(false) }
@@ -1603,7 +1646,7 @@ private fun DetailScreen(
     // Enrichment is independent of playback resolution: it loads alongside tvInfo/the contract and
     // a failure just leaves the optional sections out (the page still plays).
     LaunchedEffect(item.tmdbId, item.type) {
-        runCatching { withContext(Dispatchers.IO) { EngineApi.detail(item.tmdbId, item.type) } }
+        runCatching { withContext(Dispatchers.IO) { EngineApi.detail(item.tmdbId, item.type, capParam) } }
             .onSuccess { info ->
                 detailInfo = info
                 android.util.Log.i(
@@ -1616,6 +1659,7 @@ private fun DetailScreen(
             .onFailure {
                 android.util.Log.w("IvriirDiag", "detail info failed tmdb=${item.tmdbId}: ${it.message}")
             }
+        detailTried = true
     }
 
     LaunchedEffect(item.tmdbId) {
@@ -1668,6 +1712,30 @@ private fun DetailScreen(
         hasPlayableStream = false
         contractRung = 0
         contractKbps = 0
+        blockedReason = null
+        // Kids/teen profile: wait for the enrichment certification, then fail closed when the
+        // rating is missing or above the cap. Nothing is resolved, queued or minted for a blocked title.
+        if (capParam != null) {
+            var waited = 0
+            while (!detailTried && waited < 4000) {
+                kotlinx.coroutines.delay(50)
+                waited += 50
+            }
+            val cert = detailInfo?.certification
+            if (cert == null || !Profiles.certAllowed(cert, item.type, capParam)) {
+                blockedReason = if (cert == null) {
+                    "RATING UNAVAILABLE \u2014 BLOCKED IN KIDS PROFILE"
+                } else {
+                    "$cert IS ABOVE THE KIDS PROFILE LIMIT (${Profiles.capLabel(capParam)})"
+                }
+                resolveState = 3
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "detail blocked tmdb=${item.tmdbId} profile=${activeProfile.id} cert=${cert ?: "-"}",
+                )
+                return@LaunchedEffect
+            }
+        }
         try {
             var current = withContext(Dispatchers.IO) {
                 EngineApi.playback(item.tmdbId, item.type, seasonNumber, episodeNumber)
@@ -1925,6 +1993,7 @@ private fun DetailScreen(
     }
 
     fun start(epOverride: Int? = null) {
+        if (blockedReason != null) return
         startingPlayback = true
         val seasonNumber = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
         val episodeNumber = if (isTv) (epOverride ?: episode) else 1
@@ -2214,13 +2283,14 @@ private fun DetailScreen(
                     if (!hasPlayableStream) {
                         ReadinessPill(
                             text = when {
+                                blockedReason != null -> "BLOCKED"
                                 resolveState == 2 -> "NO CACHED SOURCE"
                                 resolveState == 1 ->
                                     "RESOLVING SOURCE" + if (resolveElapsed > 0) "  \u00b7  ${resolveElapsed}s" else ""
                                 else -> "CHECKING SOURCE"
                             },
                             color = SG.amber,
-                            busy = resolveState != 2,
+                            busy = resolveState != 2 && blockedReason == null,
                         )
                     } else {
                         // One pill per quality, each driven by evidence, not a guess: the engine's
@@ -2334,7 +2404,22 @@ private fun DetailScreen(
                     Spacer(Modifier.height(10.dp))
                 }
                 val playSeason = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                if (blockedReason != null) {
+                    Column(
+                        Modifier.fillMaxWidth().border(1.dp, SG.amber).padding(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        SgLabel(
+                            "BLOCKED IN ${activeProfile.name.uppercase()} PROFILE",
+                            color = SG.amber,
+                            size = ST.section,
+                            weight = FontWeight.Bold,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        SgLabel(blockedReason ?: "", color = SG.ink, size = ST.meta)
+                        Spacer(Modifier.height(4.dp))
+                        SgLabel("SWITCH PROFILE FROM THE RAIL TO WATCH", size = ST.micro)
+                    }
+                } else Row(verticalAlignment = Alignment.CenterVertically) {
                     SgPrimaryButton(
                         label = when {
                             resolveState == 1 -> "\u2026 RESOLVING SOURCE"
@@ -2400,7 +2485,7 @@ private fun DetailScreen(
             CastStrip(cast)
         }
 
-        if (isTv) {
+        if (isTv && blockedReason == null) {
             val seasons = tvInfo?.seasons ?: emptyList()
             val season = seasons.getOrNull(seasonIdx)
             if (season != null) {
@@ -2426,7 +2511,7 @@ private fun DetailScreen(
         }
         // "More like this": TMDB recommendations first, then similar titles (deduped by the
         // engine). Poster cards reuse Home's PosterCard; OK opens that title's Detail.
-        detailInfo?.similar?.takeIf { it.isNotEmpty() }?.let { similar ->
+        detailInfo?.similar?.takeIf { blockedReason == null && it.isNotEmpty() }?.let { similar ->
             Spacer(Modifier.height(10.dp))
             Column(Modifier.fillMaxWidth()) {
                 Row(
@@ -2801,6 +2886,9 @@ private fun SearchScreen(
 ) {
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
+    // Active profile read at search time: a kids profile passes its maturity cap so the engine
+    // returns only titles inside it.
+    val appCtx = LocalContext.current
     var query by remember { mutableStateOf(state.query) }
     var results by remember { mutableStateOf(state.results) }
     var loading by remember { mutableStateOf(state.loading) }
@@ -2832,7 +2920,8 @@ private fun SearchScreen(
             error = null
             queuedHint = null
             try {
-                val found = withContext(Dispatchers.IO) { EngineApi.search(q) }
+                val profile = Profiles.active(appCtx)
+                val found = withContext(Dispatchers.IO) { EngineApi.search(q, profile.capParam) }
                 // A slow response must not overwrite the screen after the user has already
                 // cleared the field: an empty query shows Recent, never stale results.
                 if (query.trim() == q) {
@@ -4633,11 +4722,14 @@ internal fun SgButton(
     rightFocus: FocusRequester? = null,
     /** Where DOWN goes from this button (e.g. the search field). */
     downFocus: FocusRequester? = null,
+    /** Optional direct focus target (profile editor's Cancel button). */
+    focusRequester: FocusRequester? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
     Box(
         Modifier.height(ST.controlSmall)
             .onFocusChanged { focused = it.isFocused }
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .then(
                 if (rightFocus != null || downFocus != null) {
                     Modifier.focusProperties {
@@ -4682,6 +4774,7 @@ private val RAIL_ITEMS = listOf(
     RailItem("popular", "Popular", "\u25a4", "Popular movies"),
     RailItem("toprated", "Top rated", "\u2605", "Top rated"),
     RailItem("series", "Series", "\u25a6", "Popular series"),
+    RailItem("profiles", "Profiles", "\u25c9"),
 )
 
 /** Page B — Labelled Rail: 150dp expanded, 50dp collapsed, right side, 0 radius. */
@@ -4725,6 +4818,29 @@ private fun SgRail(
             }
             Spacer(Modifier.weight(1f))
             if (!collapsed) {
+                // Active profile is visible on every page: who is watching is never a guess.
+                val profile = Profiles.active(context)
+                Box(Modifier.fillMaxWidth().height(1.dp).background(SG.line))
+                Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                    SgLabel("PROFILE", size = ST.micro)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            profile.avatarGlyph,
+                            color = if (profile.kids) SG.amber else SG.signal,
+                            fontSize = 12.sp,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        SgLabel(profile.name.uppercase(), color = SG.ink, size = ST.meta, maxLines = 1)
+                    }
+                    if (profile.kids) {
+                        Spacer(Modifier.height(2.dp))
+                        SgLabel(
+                            "KIDS \u00b7 " + Profiles.capLabel(Profiles.CAP_PG),
+                            color = SG.amber,
+                            size = ST.micro,
+                        )
+                    }
+                }
                 Box(Modifier.fillMaxWidth().height(1.dp).background(SG.line))
                 SgLabel(
                     "v$version",

@@ -26,16 +26,17 @@ object PlayerPrefs {
         // Highest quality first: with no explicit choice yet, ask for 4K. The measured contract
         // caps it where the ladder is lower, and the vidfast 4K path covers titles whose cached
         // ladder stops at 1080p. An explicit Auto (0 + chosen flag) is respected afterwards.
+        // Saved quality is per profile (main keeps the legacy keys).
         val p = prefs(context)
-        if (!p.getBoolean(KEY_QUALITY_SET, false)) return 2160
-        val v = p.getInt(KEY_QUALITY, 0)
+        if (!p.getBoolean(Profiles.scopedKey(context, KEY_QUALITY_SET), false)) return 2160
+        val v = p.getInt(Profiles.scopedKey(context, KEY_QUALITY), 0)
         return if (v > 0) v else null
     }
 
     fun setQuality(context: Context, height: Int?) {
         prefs(context).edit()
-            .putInt(KEY_QUALITY, height ?: 0)
-            .putBoolean(KEY_QUALITY_SET, true)
+            .putInt(Profiles.scopedKey(context, KEY_QUALITY), height ?: 0)
+            .putBoolean(Profiles.scopedKey(context, KEY_QUALITY_SET), true)
             .apply()
     }
 

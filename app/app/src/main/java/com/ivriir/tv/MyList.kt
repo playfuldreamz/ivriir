@@ -71,8 +71,11 @@ object MyList {
         }
     }
 
+    /** Per-profile key: the main profile keeps the legacy key, other profiles are namespaced. */
+    private fun key(context: Context): String = Profiles.scopedKey(context, KEY_ENTRIES)
+
     fun list(context: Context): List<Entry> {
-        val raw = prefs(context).getString(KEY_ENTRIES, null) ?: return emptyList()
+        val raw = prefs(context).getString(key(context), null) ?: return emptyList()
         return try {
             val arr = JSONArray(raw)
             (0 until arr.length())
@@ -117,7 +120,7 @@ object MyList {
     private fun write(context: Context, entries: List<Entry>) {
         val arr = JSONArray()
         entries.forEach { arr.put(it.toJson()) }
-        prefs(context).edit().putString(KEY_ENTRIES, arr.toString()).apply()
+        prefs(context).edit().putString(key(context), arr.toString()).apply()
     }
 
     private fun prefs(context: Context) =

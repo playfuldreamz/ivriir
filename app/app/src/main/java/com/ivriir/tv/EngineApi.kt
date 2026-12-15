@@ -130,8 +130,9 @@ object EngineApi {
     }
 
     /** Catalog rows for the home screen (TMDB stays server-side). */
-    fun rows(): List<Row> {
-        val json = getJson("/v1/rows")
+    fun rows(cap: String? = null): List<Row> {
+        val suffix = cap?.let { "?cap=" + java.net.URLEncoder.encode(it, "UTF-8") } ?: ""
+        val json = getJson("/v1/rows$suffix")
         val arr = json.optJSONArray("rows") ?: return emptyList()
         val out = ArrayList<Row>(arr.length())
         for (i in 0 until arr.length()) {
@@ -146,9 +147,10 @@ object EngineApi {
      * "Because you watched <seed>" from TMDB recommendations for the device's most recent
      * Continue Watching title. Null when TMDB has none (the client then hides the row).
      */
-    fun forYou(type: String, tmdbId: Int): Row? {
+    fun forYou(type: String, tmdbId: Int, cap: String? = null): Row? {
         val t = java.net.URLEncoder.encode(type, "UTF-8")
-        val json = getJson("/v1/for-you?id=$tmdbId&type=$t")
+        val suffix = cap?.let { "&cap=" + java.net.URLEncoder.encode(it, "UTF-8") } ?: ""
+        val json = getJson("/v1/for-you?id=$tmdbId&type=$t$suffix")
         val row = json.optJSONObject("row") ?: return null
         val items = parseRowItems(row.optJSONArray("items") ?: return null)
         if (items.isEmpty()) return null
@@ -171,9 +173,10 @@ object EngineApi {
         val similar: List<RowItem> = emptyList(),
     )
 
-    fun detail(tmdbId: Int, type: String): DetailInfo {
+    fun detail(tmdbId: Int, type: String, cap: String? = null): DetailInfo {
         val t = java.net.URLEncoder.encode(type, "UTF-8")
-        val json = getJson("/v1/detail?id=$tmdbId&type=$t")
+        val suffix = cap?.let { "&cap=" + java.net.URLEncoder.encode(it, "UTF-8") } ?: ""
+        val json = getJson("/v1/detail?id=$tmdbId&type=$t$suffix")
         val genres = ArrayList<String>()
         json.optJSONArray("genres")?.let { ga ->
             for (i in 0 until ga.length()) ga.optString(i).takeIf { it.isNotBlank() }?.let { genres.add(it) }
@@ -376,7 +379,9 @@ object EngineApi {
         )
 
     /** Full-text search across the engine's provider set. */
-    fun search(query: String): List<Item> {        val json = getJson("/v1/search?q=" + java.net.URLEncoder.encode(query, "UTF-8"))
+    fun search(query: String, cap: String? = null): List<Item> {
+        val capSuffix = cap?.let { "&cap=" + java.net.URLEncoder.encode(it, "UTF-8") } ?: ""
+        val json = getJson("/v1/search?q=" + java.net.URLEncoder.encode(query, "UTF-8") + capSuffix)
         val arr = json.optJSONArray("items") ?: return emptyList()
         val out = ArrayList<Item>(arr.length())
         for (i in 0 until arr.length()) {
