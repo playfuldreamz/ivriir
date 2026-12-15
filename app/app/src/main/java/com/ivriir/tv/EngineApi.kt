@@ -98,9 +98,36 @@ object EngineApi {
         val poster: String?,
         val backdrop: String?,
         val description: String?,
+        /** Top 10 position (1..10) from the engine; null on every other row/card. */
+        val rank: Int? = null,
+        /** True only when the engine proved a recent release date (or a "New releases" row). */
+        val isNew: Boolean = false,
     )
 
     data class Row(val id: String, val title: String, val items: List<RowItem>)
+
+    private fun parseRowItem(o: JSONObject): RowItem = RowItem(
+        tmdbId = o.optInt("tmdbId"),
+        title = o.optString("title"),
+        year = if (o.isNull("year")) null else o.optString("year"),
+        type = o.optString("type", "movie"),
+        rating = if (o.isNull("rating")) null else o.optDouble("rating"),
+        poster = if (o.isNull("poster")) null else o.optString("poster"),
+        backdrop = if (o.isNull("backdrop")) null else o.optString("backdrop"),
+        description = if (o.isNull("description")) null else o.optString("description"),
+        rank = if (o.isNull("rank")) null else o.optInt("rank").takeIf { it > 0 },
+        // JSON key from the engine is `isNew` (mapTmdbItem); keep one name end to end.
+        isNew = o.optBoolean("isNew", false),
+    )
+
+    private fun parseRowItems(arr: org.json.JSONArray): List<RowItem> {
+        val items = ArrayList<RowItem>(arr.length())
+        for (j in 0 until arr.length()) {
+            val o = arr.optJSONObject(j) ?: continue
+            items.add(parseRowItem(o))
+        }
+        return items
+    }
 
     /** Catalog rows for the home screen (TMDB stays server-side). */
     fun rows(): List<Row> {
@@ -110,25 +137,76 @@ object EngineApi {
         for (i in 0 until arr.length()) {
             val r = arr.optJSONObject(i) ?: continue
             val itemsArr = r.optJSONArray("items") ?: continue
-            val items = ArrayList<RowItem>(itemsArr.length())
-            for (j in 0 until itemsArr.length()) {
-                val o = itemsArr.optJSONObject(j) ?: continue
-                items.add(
-                    RowItem(
-                        tmdbId = o.optInt("tmdbId"),
-                        title = o.optString("title"),
-                        year = if (o.isNull("year")) null else o.optString("year"),
-                        type = o.optString("type", "movie"),
-                        rating = if (o.isNull("rating")) null else o.optDouble("rating"),
-                        poster = if (o.isNull("poster")) null else o.optString("poster"),
-                        backdrop = if (o.isNull("backdrop")) null else o.optString("backdrop"),
-                        description = if (o.isNull("description")) null else o.optString("description"),
-                    )
-                )
-            }
-            out.add(Row(r.optString("id"), r.optString("title"), items))
+            out.add(Row(r.optString("id"), r.optString("title"), parseRowItems(itemsArr)))
         }
         return out
+    }
+
+    /**
+     * "Because you watched <seed>" from TMDB recommendations for the device's most recent
+     * Continue Watching title. Null when TMDB has none (the client then hides the row).
+     */
+    fun forYou(type: String, tmdbId: Int): Row? {
+        val t = java.net.URLEncoder.encode(type, "UTF-8")
+        val json = getJson("/v1/for-you?id=$tmdbId&type=$t")
+        val row = json.optJSONObject("row") ?: return null
+        val items = parseRowItems(row.optJSONArray("items") ?: return null)
+        if (items.isEmpty()) return null
+        return Row(row.optString("id", "for-you"), row.optString("title"), items)
+    }
+
+    /** One cast member from TMDB credits; profile may be null when TMDB has no headshot. */
+    data class CastMember(val name: String, val character: String, val profile: String?)
+
+    /** A YouTube trailer entry (key is the video id; opened externally, never embedded). */
+    data class Trailer(val key: String, val name: String)
+
+    /** TMDB enrichment for the Detail page (one engine call, one upstream request). */
+    data class DetailInfo(
+        val genres: List<String> = emptyList(),
+        val certification: String? = null,
+        val runtime: Int? = null,
+        val cast: List<CastMember> = emptyList(),
+        val trailer: Trailer? = null,
+        val similar: List<RowItem> = emptyList(),
+    )
+
+    fun detail(tmdbId: Int, type: String): DetailInfo {
+        val t = java.net.URLEncoder.encode(type, "UTF-8")
+        val json = getJson("/v1/detail?id=$tmdbId&type=$t")
+        val genres = ArrayList<String>()
+        json.optJSONArray("genres")?.let { ga ->
+            for (i in 0 until ga.length()) ga.optString(i).takeIf { it.isNotBlank() }?.let { genres.add(it) }
+        }
+        val cast = ArrayList<CastMember>()
+        json.optJSONArray("cast")?.let { ca ->
+            for (i in 0 until ca.length()) {
+                val c = ca.optJSONObject(i) ?: continue
+                val name = c.optString("name")
+                if (name.isBlank()) continue
+                cast.add(
+                    CastMember(
+                        name = name,
+                        character = c.optString("character"),
+                        profile = if (c.isNull("profile")) null else c.optString("profile").ifEmpty { null },
+                    ),
+                )
+            }
+        }
+        val trailer = json.optJSONObject("trailer")?.let { tr ->
+            val key = tr.optString("key")
+            if (key.isBlank()) null else Trailer(key, tr.optString("name", "Trailer"))
+        }
+        val similar = json.optJSONArray("similar")?.let { parseRowItems(it) } ?: emptyList()
+        return DetailInfo(
+            genres = genres,
+            certification = if (json.isNull("certification")) null
+                else json.optString("certification").ifEmpty { null },
+            runtime = if (json.isNull("runtime")) null else json.optInt("runtime").takeIf { it > 0 },
+            cast = cast,
+            trailer = trailer,
+            similar = similar,
+        )
     }
 
 /**

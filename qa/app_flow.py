@@ -170,7 +170,7 @@ def result_rows(xml: str) -> list[tuple[str, int | None, int, int]]:
         bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
         if tm and bm and tm.group(1).strip():
             nodes.append((int(bm.group(2)), int(bm.group(1)), int(bm.group(3)), tm.group(1).strip()))
-    side_menu = {"HOME", "SEARCH", "CONTINUE", "TRENDING", "POPULAR", "TOP RATED", "SERIES"}
+    side_menu = {"HOME", "SEARCH", "CONTINUE", "TOP 10", "TRENDING", "POPULAR", "TOP RATED", "SERIES"}
     cards: list[tuple[int, int, int, str, int | None]] = []
     for y, x, x2, text in nodes:
         meta = re.match(r"^(\d{4})\s*[\u00b7*]", text)

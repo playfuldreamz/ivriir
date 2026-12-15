@@ -603,6 +603,32 @@ const ROW_SPECS = [
   { id: 'popular-tv', title: 'Popular series', path: '/tv/popular' },
 ]
 
+/** Recently released/updated window for the NEW badge on catalogue rows. */
+const NEW_WINDOW_MS = 60 * 24 * 60 * 60 * 1000
+
+/**
+ * One TMDB catalogue row item → the app's RowItem shape. `isNew` is honest: release/first-air
+ * date within the last 60 days (a future or old title is never badged NEW).
+ */
+function mapTmdbItem(r: Record<string, unknown>, defaultType: string, nowMs = Date.now()) {
+  const dateStr = String(r.release_date ?? r.first_air_date ?? '')
+  const dateMs = dateStr ? Date.parse(dateStr) : NaN
+  const isNew = Number.isFinite(dateMs) && dateMs <= nowMs && nowMs - dateMs <= NEW_WINDOW_MS
+  const mediaType =
+    r.media_type === 'movie' || r.media_type === 'tv' ? (r.media_type as string) : defaultType
+  return {
+    tmdbId: Number(r.id),
+    title: String(r.title ?? r.name ?? ''),
+    year: dateStr.slice(0, 4) || null,
+    type: mediaType,
+    rating: typeof r.vote_average === 'number' ? Math.round(r.vote_average * 10) / 10 : null,
+    poster: r.poster_path ? `https://image.tmdb.org/t/p/w342${r.poster_path}` : null,
+    backdrop: r.backdrop_path ? `https://image.tmdb.org/t/p/w780${r.backdrop_path}` : null,
+    description: (r.overview as string) || null,
+    isNew,
+  }
+}
+
 interface CatalogTitle {
   tmdbId: number
   type: string
@@ -1152,8 +1178,11 @@ export default {
     if (pathname === '/v1/rows') {
       const key = env.TMDB_API_KEY
       if (!key) return json({ error: 'TMDB_API_KEY not configured' }, 500)
+      // Top 10 carries rank 1..10; New releases are current theatrical releases and carry the
+      // NEW badge; the other rows badge NEW only for genuinely recent release dates.
       const rowsSpec = [
-        { id: 'trending', title: 'Trending this week', path: '/trending/all/week' },
+        { id: 'top10', title: 'Top 10 this week', path: '/trending/all/week' },
+        { id: 'new-releases', title: 'New releases', path: '/movie/now_playing' },
         { id: 'popular-movies', title: 'Popular movies', path: '/movie/popular' },
         { id: 'top-rated', title: 'Top rated', path: '/movie/top_rated' },
         { id: 'popular-tv', title: 'Popular series', path: '/tv/popular' },
@@ -1167,18 +1196,17 @@ export default {
             )
             if (!res.ok) return { id: spec.id, title: spec.title, items: [] }
             const body = (await res.json()) as { results?: Array<Record<string, unknown>> }
+            const limit = spec.id === 'top10' ? 10 : 20
+            const defaultType = spec.path.includes('/tv/') ? 'tv' : 'movie'
             const items = (body.results ?? [])
-              .filter((r) => r && (r.media_type ?? 'movie') !== 'person')
-              .slice(0, 20)
-              .map((r) => ({
-                tmdbId: r.id,
-                title: r.title ?? r.name ?? '',
-                year: String(r.release_date ?? r.first_air_date ?? '').slice(0, 4) || null,
-                type: (r.media_type as string) ?? (spec.path.includes('/tv/') ? 'tv' : 'movie'),
-                rating: typeof r.vote_average === 'number' ? Math.round(r.vote_average * 10) / 10 : null,
-                poster: r.poster_path ? `https://image.tmdb.org/t/p/w342${r.poster_path}` : null,
-                backdrop: r.backdrop_path ? `https://image.tmdb.org/t/p/w780${r.backdrop_path}` : null,
-                description: (r.overview as string) ?? null,
+              .filter((r) => r && r.media_type !== 'person')
+              .map((r) => mapTmdbItem(r, defaultType))
+              .filter((it) => it.tmdbId > 0 && it.title.length > 0)
+              .slice(0, limit)
+              .map((it, idx) => ({
+                ...it,
+                ...(spec.id === 'top10' ? { rank: idx + 1 } : {}),
+                ...(spec.id === 'new-releases' ? { isNew: true } : {}),
               }))
             return { id: spec.id, title: spec.title, items }
           } catch {
@@ -1414,6 +1442,145 @@ export default {
             still: e.still_path ? `https://image.tmdb.org/t/p/w300${e.still_path}` : null,
           }))
         return json({ tmdbId: id, season, name: body.name ?? '', episodes })
+      } catch (err) {
+        return json({ error: String(err).slice(0, 120) }, 502)
+      }
+    }
+
+    // Detail enrichment: cast, genres, certification, runtime, trailer and "More like this" in
+    // ONE TMDB request via append_to_response. Nothing here is invented — TMDB data only, and
+    // the client omits empty sections instead of rendering placeholder rows.
+    if (pathname === '/v1/detail') {
+      const key = env.TMDB_API_KEY
+      if (!key) return json({ error: 'TMDB_API_KEY not configured' }, 500)
+      const params = new URL(request.url).searchParams
+      const id = Number(params.get('id'))
+      const type = params.get('type') === 'tv' ? 'tv' : 'movie'
+      if (!Number.isFinite(id) || id <= 0) return json({ error: 'id required' }, 400)
+      try {
+        const append =
+          type === 'movie'
+            ? 'credits,videos,recommendations,similar,release_dates'
+            : 'credits,videos,recommendations,similar,content_ratings'
+        const res = await fetch(
+          `https://api.themoviedb.org/3/${type}/${id}?api_key=${key}&language=en-US&append_to_response=${append}`,
+          { signal: AbortSignal.timeout(9000) },
+        )
+        if (!res.ok) return json({ error: `tmdb ${res.status}` }, 502)
+        const body = (await res.json()) as Record<string, unknown>
+
+        const genres = Array.isArray(body.genres)
+          ? (body.genres as Array<{ name?: string }>)
+              .map((g) => g.name)
+              .filter((n): n is string => typeof n === 'string' && n.length > 0)
+              .slice(0, 4)
+          : []
+
+        let certification: string | null = null
+        if (type === 'movie') {
+          type ReleaseDateEntry = { iso_3166_1?: string; release_dates?: Array<{ certification?: string }> }
+          const rd = ((body.release_dates as { results?: ReleaseDateEntry[] } | undefined)?.results) ?? []
+          const pick = (x: ReleaseDateEntry | undefined) =>
+            (x?.release_dates ?? []).map((d) => (d.certification ?? '').trim()).find((c) => c.length > 0) ?? null
+          certification = pick(rd.find((x) => x.iso_3166_1 === 'US')) ?? rd.map(pick).find((c) => !!c) ?? null
+        } else {
+          type ContentRatings = { results?: Array<{ iso_3166_1?: string; rating?: string }> }
+          const cr = (body.content_ratings as ContentRatings | undefined)?.results ?? []
+          const us = cr.find((x) => x.iso_3166_1 === 'US' && (x.rating ?? '').trim().length > 0)
+          const any = cr.find((x) => (x.rating ?? '').trim().length > 0)
+          certification = (us?.rating ?? any?.rating ?? '').trim() || null
+        }
+
+        const runtime =
+          type === 'movie'
+            ? typeof body.runtime === 'number' && body.runtime > 0
+              ? body.runtime
+              : null
+            : Array.isArray(body.episode_run_time) && typeof body.episode_run_time[0] === 'number'
+              ? (body.episode_run_time[0] as number)
+              : null
+
+        type CastRaw = { cast?: Array<Record<string, unknown>> }
+        const cast = (((body.credits as CastRaw | undefined)?.cast) ?? [])
+          .slice(0, 8)
+          .map((c) => ({
+            name: String(c.name ?? ''),
+            character: String(c.character ?? ''),
+            profile: c.profile_path ? `https://image.tmdb.org/t/p/w185${c.profile_path}` : null,
+          }))
+          .filter((c) => c.name.length > 0)
+
+        type VideosRaw = { results?: Array<Record<string, unknown>> }
+        const yt = (((body.videos as VideosRaw | undefined)?.results) ?? []).filter(
+          (v) => v.site === 'YouTube' && typeof v.key === 'string',
+        )
+        const pickVideo =
+          yt.find((v) => v.type === 'Trailer' && v.official === true) ??
+          yt.find((v) => v.type === 'Trailer') ??
+          yt.find((v) => v.type === 'Teaser') ??
+          null
+        const trailer = pickVideo
+          ? { key: String(pickVideo.key), name: String(pickVideo.name ?? 'Trailer') }
+          : null
+
+        type ListRaw = { results?: Array<Record<string, unknown>> }
+        const seen = new Set<number>([id])
+        const similar: Array<ReturnType<typeof mapTmdbItem>> = []
+        for (const list of [
+          (body.recommendations as ListRaw | undefined)?.results ?? [],
+          (body.similar as ListRaw | undefined)?.results ?? [],
+        ]) {
+          for (const r of list) {
+            const rid = Number(r.id)
+            if (!Number.isFinite(rid) || rid <= 0 || seen.has(rid) || !r.poster_path) continue
+            seen.add(rid)
+            similar.push(mapTmdbItem(r, type))
+            if (similar.length >= 12) break
+          }
+          if (similar.length >= 12) break
+        }
+        return json({ tmdbId: id, type, genres, certification, runtime, cast, trailer, similar })
+      } catch (err) {
+        return json({ error: String(err).slice(0, 120) }, 502)
+      }
+    }
+
+    // "Because you watched X": recommendations for the device's most recent Continue Watching
+    // title. The device sends only type + tmdb id (no history, no identity); the row is omitted
+    // when TMDB has no recommendations, so Home never shows an empty placeholder.
+    if (pathname === '/v1/for-you') {
+      const key = env.TMDB_API_KEY
+      if (!key) return json({ error: 'TMDB_API_KEY not configured' }, 500)
+      const params = new URL(request.url).searchParams
+      const id = Number(params.get('id'))
+      const type = params.get('type') === 'tv' ? 'tv' : 'movie'
+      if (!Number.isFinite(id) || id <= 0) return json({ error: 'id required' }, 400)
+      try {
+        const res = await fetch(
+          `https://api.themoviedb.org/3/${type}/${id}?api_key=${key}&language=en-US&append_to_response=recommendations,similar`,
+          { signal: AbortSignal.timeout(8000) },
+        )
+        if (!res.ok) return json({ error: `tmdb ${res.status}` }, 502)
+        const body = (await res.json()) as Record<string, unknown>
+        const seedTitle = String(body.title ?? body.name ?? '').trim()
+        type ListRaw = { results?: Array<Record<string, unknown>> }
+        const seen = new Set<number>([id])
+        const items: Array<ReturnType<typeof mapTmdbItem>> = []
+        for (const list of [
+          (body.recommendations as ListRaw | undefined)?.results ?? [],
+          (body.similar as ListRaw | undefined)?.results ?? [],
+        ]) {
+          for (const r of list) {
+            const rid = Number(r.id)
+            if (!Number.isFinite(rid) || rid <= 0 || seen.has(rid) || !r.poster_path) continue
+            seen.add(rid)
+            items.push(mapTmdbItem(r, type))
+            if (items.length >= 16) break
+          }
+          if (items.length >= 16) break
+        }
+        if (!seedTitle || items.length === 0) return json({ row: null })
+        return json({ row: { id: 'for-you', title: `Because you watched ${seedTitle}`, items } })
       } catch (err) {
         return json({ error: String(err).slice(0, 120) }, 502)
       }

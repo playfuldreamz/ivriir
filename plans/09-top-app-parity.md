@@ -68,4 +68,20 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
     `design/polish-2026-12-14-search-recents.md`,
     `design/visual-proof-2026-12-14-search-recents.md` (validated). Commit in Ivriir with
     `Design-Study: ivriir-search`.
-- G2–G7: pending. Next: **G2 discovery + Detail enrichment**.
+- G2: **done** (2026-12-15). Engine `9a24599f-c52b-4693-ad66-023fea6114db`: `/v1/rows` adds
+  `Top 10 this week` (rank 1..10) and `New releases`, plus `isNew` from release/first-air dates
+  (60-day window); new `/v1/detail` (TMDB `append_to_response`: credits, videos, recommendations,
+  similar, release_dates/content_ratings) and `/v1/for-you` (recommendations for the device's most
+  recent Continue Watching title; `{row:null}` when none). Live: detail TV 1399 430 ms (3 genres,
+  TV-MA, 8 cast, trailer KPLWWIOCOOQ, 12 similar); detail movie 155 72 ms (PG-13, 152 min, 8 cast,
+  12 similar); for-you 1399 103 ms (16 items); rows: top10 10 ranked (7 new), new-releases 20
+  (all new), popular-movies 20 (13 new). Client: Home shows the ranked Top 10 with signal `#1..#10`
+  tags + amber `NEW` tags, `New releases`, and `Because you watched <seed>` under Continue (hidden
+  when no history / no recommendations — no placeholders); Detail adds certification box, genres,
+  runtime, `▶ TRAILER` (external Intent; amber note when no handler), `CAST` strip (8 real TMDB
+  headshots), episode 16:9 stills + one-line overviews, and `MORE LIKE THIS` poster row opening
+  that title's Detail; rail item renamed Top 10; Detail opens at scroll 0 with pills visible (focus
+  bring-into-view auto-scroll fixed). Evidence: emulator `qa/runs/g2-*.png`; reports
+  `design/polish-2026-12-14-discovery-detail.md`,
+  `design/visual-proof-2026-12-14-discovery-detail.md` (validated). Emulator-only; TV not run.
+- G3–G7: pending. Next: **G3 My List**.

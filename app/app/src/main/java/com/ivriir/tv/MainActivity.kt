@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import coil.compose.AsyncImage
 import androidx.compose.ui.layout.ContentScale
@@ -737,6 +738,12 @@ private fun App(
                             android.util.Log.i("IvriirDiag", "nav play tmdb=${request.tmdbId} from=detail")
                             screen = Screen.Player(request)
                         },
+                        onOpenTitle = { next ->
+                            // "More like this" opens that title's Detail. Same rail guard as every
+                            // other transition: the ENTER that opened it must not leak to the rail.
+                            railGuardUntil = System.currentTimeMillis() + 1000
+                            screen = Screen.Detail(next)
+                        },
                     )
                 }
                 is Screen.Player -> PlayerScreen(
@@ -817,6 +824,9 @@ private fun HomeScreen(
     val context = LocalContext.current
     var rows by remember { mutableStateOf<List<EngineApi.Row>>(emptyList()) }
     var resume by remember { mutableStateOf<List<ContinueWatching.Entry>>(emptyList()) }
+    // "Because you watched X": personalised row from the most recent Continue Watching title.
+    // Null (hidden) when there is no history or TMDB has no recommendations — never a placeholder.
+    var forYou by remember { mutableStateOf<EngineApi.Row?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     val firstCard = remember { FocusRequester() }
@@ -826,21 +836,27 @@ private fun HomeScreen(
     // Rail section jumps. "top" returns to the hero; "continue" to the timetable; anything else
     // matches a catalogue row title. The target is cleared once consumed so recomposition does
     // not keep re-scrolling.
-    LaunchedEffect(scrollTarget, rows, resume) {
+    LaunchedEffect(scrollTarget, rows, resume, forYou) {
         val target = scrollTarget ?: return@LaunchedEffect
         if (target == "top") {
             runCatching { listState.animateScrollToItem(0) }
             onScrollDone()
             return@LaunchedEffect
         }
-        if (rows.isEmpty()) return@LaunchedEffect
+        val fy = forYou
+        if (rows.isEmpty() && fy == null) return@LaunchedEffect
         val hasHero = rows.firstOrNull()?.items?.isNullOrEmpty() == false
-        val base = (if (hasHero) 1 else 0) + (if (resume.isNotEmpty()) 1 else 0)
-        val index = if (target == "continue") {
-            if (resume.isNotEmpty()) (if (hasHero) 1 else 0) else -1
-        } else {
-            val rowIndex = rows.indexOfFirst { it.title.equals(target, ignoreCase = true) }
-            if (rowIndex >= 0) base + rowIndex else -1
+        val heroOffset = if (hasHero) 1 else 0
+        val resumeOffset = if (resume.isNotEmpty()) 1 else 0
+        val forYouOffset = if (fy != null) 1 else 0
+        val index = when {
+            target == "continue" -> if (resume.isNotEmpty()) heroOffset else -1
+            fy != null && target.equals(fy.title, ignoreCase = true) ->
+                heroOffset + resumeOffset
+            else -> {
+                val rowIndex = rows.indexOfFirst { it.title.equals(target, ignoreCase = true) }
+                if (rowIndex >= 0) heroOffset + resumeOffset + forYouOffset + rowIndex else -1
+            }
         }
         if (index >= 0) runCatching { listState.animateScrollToItem(index) }
         onScrollDone()
@@ -925,6 +941,23 @@ private fun HomeScreen(
         } finally {
             loading = false
         }
+        // "Because you watched X": seeded by the most recent Continue Watching entry only.
+        // Hidden when there is no history or the engine returns no recommendations.
+        val seed = resume.firstOrNull()
+        forYou = if (seed == null) null else runCatching {
+            withContext(Dispatchers.IO) {
+                val exclude = resume.map { it.tmdbId }.toSet()
+                EngineApi.forYou(seed.type, seed.tmdbId)?.let { row ->
+                    val items = row.items.filter { it.tmdbId !in exclude }
+                    if (items.isEmpty()) null else row.copy(items = items)
+                }
+            }
+        }.getOrNull()
+        android.util.Log.i(
+            "IvriirDiag",
+            "home forYou seed=${seed?.type}:${seed?.tmdbId} " +
+                "row=${forYou?.title ?: "none"} items=${forYou?.items?.size ?: 0}",
+        )
     }
 
     // Grant the FIRST focus exactly once per Home entry.
@@ -1097,69 +1130,30 @@ private fun HomeScreen(
                 }
             }
 
+            // The hero is item 0 and the Continue table (when present) item 1; the personalised
+            // "Because you watched" shelf (when present) follows, then the catalogue rows.
+            val hasHero = rows.firstOrNull()?.items?.isNullOrEmpty() == false
+            val prefix = (if (hasHero) 1 else 0) + (if (resume.isNotEmpty()) 1 else 0)
+            forYou?.let { row ->
+                item(key = "forYou") {
+                    HomeCatalogueRow(
+                        row = row,
+                        listIndex = prefix,
+                        focusGranted = focusGranted,
+                        listState = listState,
+                        onOpen = onOpen,
+                    )
+                }
+            }
+            val rowsOffset = prefix + (if (forYou != null) 1 else 0)
             itemsIndexed(rows) { rowIndex, row ->
-                // Scroll the whole row into view when focus enters it.
-                //
-                // WHY: a LazyColumn only keeps the FOCUSED ITEM visible, and the focused item here
-                // is a card inside a LazyRow - so a row could hold focus while its poster bottom and
-                // its own label sat off-screen (measured: the "Popular series" label clipped and
-                // Breaking Bad's title cut off at the bottom edge). animateScrollToItem is used
-                // rather than bring-into-view because it addresses the ROW (label included) by
-                // index, which is exactly the unit that must fit.
-                var rowFocused by remember { mutableStateOf(false) }
-                LaunchedEffect(rowFocused) {
-                    // Only after entry focus has settled: the first focus must not yank the list
-                    // away from the hero before the user has moved.
-                    if (rowFocused && focusGranted) {
-                        // -1 accounts for the optional Continue-watching entries above the rows, so
-                        // the index matches what the LazyColumn actually holds.
-                        // The hero is item 0 and the Continue table item 1, so the row index must
-                        // account for both before pointing at the first catalogue row.
-                        val hasHero = rows.firstOrNull()?.items?.isNullOrEmpty() == false
-                        val offset = (if (hasHero) 1 else 0) + (if (resume.isNotEmpty()) 1 else 0)
-                        // scrollOffset must leave room for the fixed header (title + Search), or
-                        // aligning to the top tucks the row's own label underneath it. Measured:
-                        // "Popular series" was clipped at the top with offset 0. 96 px is the
-                        // header block plus a small breathing gap.
-                        runCatching { listState.animateScrollToItem(rowIndex + offset, scrollOffset = -96) }
-                    }
-                }
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onFocusChanged { rowFocused = it.hasFocus },
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        SgLabel("\u25B8", color = SG.signal, size = 12)
-                        Spacer(Modifier.width(6.dp))
-                        SgLabel(row.title.uppercase(), color = SG.ink, size = ST.section)
-                        Spacer(Modifier.width(8.dp))
-                        Box(Modifier.border(1.dp, SG.line).padding(horizontal = 5.dp)) {
-                            SgLabel(row.items.size.toString(), size = 10)
-                        }
-                    }
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        // Vertical inset so a focused card's scale-up does not paint over the row
-                        // label. tv-material3 scales a focused Card by 1.1, so the card grows ~5%
-                        // beyond its layout bounds on every side: on a ~341 dp card that is ~17 dp.
-                        // Measured before this: "Popular series" was fully on screen (uiautomator
-                        // y=278..322) yet looked clipped, because the focused poster was drawn on
-                        // top of it. This padding gives the scale somewhere to go.
-                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
-                    ) {
-                        itemsIndexed(row.items) { itemIndex, item ->
-                            PosterCard(
-                                item = item,
-                                focusRequester = null,
-                                onClick = { onOpen(item) },
-                            )
-                        }
-                    }
-                }
+                HomeCatalogueRow(
+                    row = row,
+                    listIndex = rowsOffset + rowIndex,
+                    focusGranted = focusGranted,
+                    listState = listState,
+                    onOpen = onOpen,
+                )
             }
             if (!loading && rows.isEmpty()) {
                 item(key = "empty") {
@@ -1170,6 +1164,66 @@ private fun HomeScreen(
                         SgLabel("NO CATALOG ROWS - THE ENGINE RETURNED NOTHING", size = 11)
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * One catalogue shelf on Home: signal caret + title + count, then a horizontal LazyRow of poster
+ * cards. Scrolls the whole shelf into view when focus enters it.
+ *
+ * WHY: a LazyColumn only keeps the FOCUSED ITEM visible, and the focused item here is a card
+ * inside a LazyRow - so a row could hold focus while its poster bottom and its own label sat
+ * off-screen (measured: the "Popular series" label clipped and Breaking Bad's title cut off at the
+ * bottom edge). animateScrollToItem addresses the ROW (label included) by index; scrollOffset -96
+ * leaves room for the fixed header (title + Search), or aligning to the top tucks the row's own
+ * label underneath it.
+ */
+@Composable
+private fun HomeCatalogueRow(
+    row: EngineApi.Row,
+    listIndex: Int,
+    focusGranted: Boolean,
+    listState: LazyListState,
+    onOpen: (EngineApi.RowItem) -> Unit,
+) {
+    var rowFocused by remember(row.id) { mutableStateOf(false) }
+    LaunchedEffect(rowFocused, listIndex) {
+        // Only after entry focus has settled: the first focus must not yank the list away from
+        // the hero before the user has moved.
+        if (rowFocused && focusGranted) {
+            runCatching { listState.animateScrollToItem(listIndex, scrollOffset = -96) }
+        }
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .onFocusChanged { rowFocused = it.hasFocus },
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SgLabel("\u25B8", color = SG.signal, size = 12)
+            Spacer(Modifier.width(6.dp))
+            SgLabel(row.title.uppercase(), color = SG.ink, size = ST.section)
+            Spacer(Modifier.width(8.dp))
+            Box(Modifier.border(1.dp, SG.line).padding(horizontal = 5.dp)) {
+                SgLabel(row.items.size.toString(), size = 10)
+            }
+        }
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            // Vertical inset so a focused card's scale-up does not paint over the row label.
+            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+        ) {
+            itemsIndexed(row.items) { _, item ->
+                PosterCard(
+                    item = item,
+                    focusRequester = null,
+                    onClick = { onOpen(item) },
+                )
             }
         }
     }
@@ -1333,12 +1387,33 @@ private fun PosterCard(
             // header and Continue watching above it that overflowed the 540 dp screen by 174 dp,
             // so the bottom of every card - including its title - was permanently cut off.
             // aspectRatio keeps the poster correct at any card width instead of hard-coding one.
-            AsyncImage(
-                model = item.poster,
-                contentDescription = item.title,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxWidth().aspectRatio(2f / 3f),
-            )
+            Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f)) {
+                AsyncImage(
+                    model = item.poster,
+                    contentDescription = item.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                // Top 10 rank badge: solid signal tag, dark mono numeral (#1..#10).
+                item.rank?.let { rank ->
+                    Box(
+                        Modifier.align(Alignment.TopStart).padding(4.dp)
+                            .background(SG.signal).padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        SgLabel("#$rank", color = SG.signalInk, size = ST.label, weight = FontWeight.Bold)
+                    }
+                }
+                // NEW badge: only when the engine proved a recent release date (or the row is
+                // "New releases"); never shown on an old title.
+                if (item.isNew) {
+                    Box(
+                        Modifier.align(Alignment.TopEnd).padding(4.dp)
+                            .background(SG.amber).padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        SgLabel("NEW", color = SG.bg, size = ST.micro, weight = FontWeight.Bold)
+                    }
+                }
+            }
             Column(Modifier.padding(horizontal = 6.dp, vertical = 5.dp)) {
                 Text(
                     item.title,
@@ -1374,9 +1449,19 @@ private fun DetailScreen(
     autoStart: Boolean = false,
     qaQualityAfterMs: Int = 0,
     onPlay: (PlayRequest) -> Unit,
+    onOpenTitle: (EngineApi.RowItem) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
+    // TMDB enrichment for this Detail (genres, certification, cast, trailer, More like this).
+    // One engine call; sections render only when their data is real, never as placeholders.
+    var detailInfo by remember(item.tmdbId) { mutableStateOf<EngineApi.DetailInfo?>(null) }
+    // Honest trailer fallback: a device with neither YouTube nor a browser cannot open the
+    // external trailer URL, so say so instead of leaving OK as a dead button.
+    var trailerNote by remember(item.tmdbId) { mutableStateOf<String?>(null) }
+    // Owned here so the initial focus settle can return the page to the top (see the focus effect).
+    val detailScroll = rememberScrollState()
+    var initialScrollSettled by remember(item.tmdbId) { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var queued by remember { mutableStateOf<String?>(null) }
@@ -1455,6 +1540,24 @@ private fun DetailScreen(
         else if (historyEntry.durationMs > 0) {
             (historyEntry.positionMs.toFloat() / historyEntry.durationMs).coerceIn(0f, 1f)
         } else 0f
+    }
+
+    // Enrichment is independent of playback resolution: it loads alongside tvInfo/the contract and
+    // a failure just leaves the optional sections out (the page still plays).
+    LaunchedEffect(item.tmdbId, item.type) {
+        runCatching { withContext(Dispatchers.IO) { EngineApi.detail(item.tmdbId, item.type) } }
+            .onSuccess { info ->
+                detailInfo = info
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "detail info tmdb=${item.tmdbId} genres=${info.genres.size} " +
+                        "cert=${info.certification ?: "-"} cast=${info.cast.size} " +
+                        "trailer=${info.trailer?.key ?: "-"} similar=${info.similar.size}",
+                )
+            }
+            .onFailure {
+                android.util.Log.w("IvriirDiag", "detail info failed tmdb=${item.tmdbId}: ${it.message}")
+            }
     }
 
     LaunchedEffect(item.tmdbId) {
@@ -1709,6 +1812,15 @@ private fun DetailScreen(
             runCatching { playFocus.requestFocus() }
             kotlinx.coroutines.delay(120)
             runCatching { playFocus.requestFocus() }
+            // Compose's focus bring-into-view scrolled the page ~192 px on open, hiding the
+            // meta line and the quality pills above the title (measured 2026-12-15 with the
+            // enrichment sections present). Once the initial PLAY focus settles, return to the
+            // top so the page opens showing the pills; later focus moves scroll normally.
+            if (!initialScrollSettled) {
+                initialScrollSettled = true
+                kotlinx.coroutines.delay(150)
+                runCatching { detailScroll.scrollTo(0) }
+            }
         } else if (!canRetry) {
             runCatching { detailFocus.requestFocus() }
         }
@@ -1977,8 +2089,12 @@ private fun DetailScreen(
     // Signal Guide (language C) Detail - "A Poster + Spec": artwork anchored left, the spec
     // column beside it, season/episode steppers under the description, PLAY as the one
     // signal-coloured action, and the season shelf beneath with real episode names.
-    Column(
-        Modifier.fillMaxSize().background(SG.bg).verticalScroll(rememberScrollState())
+    // Focus/key root stays OUTSIDE the scrolling Column: a focusable root whose bounds were the
+    // whole scrollable content got "brought into view" when it took focus, scrolling the page
+    // ~90px on open and hiding the quality pills. Viewport-sized root + inner scroller = no
+    // scroll on focus; key handlers still receive everything bubbled from the content.
+    Box(
+        Modifier.fillMaxSize().background(SG.bg)
             .focusRequester(detailFocus)
             .focusable()
             .onPreviewKeyEvent { event ->
@@ -1999,6 +2115,7 @@ private fun DetailScreen(
                 } else false
             },
     ) {
+        Column(Modifier.fillMaxSize().verticalScroll(detailScroll)) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 20.dp),
             verticalAlignment = Alignment.Top,
@@ -2020,7 +2137,12 @@ private fun DetailScreen(
             Spacer(Modifier.width(24.dp))
             Column(Modifier.weight(1f)) {
                 SgLabel(
-                    listOfNotNull(item.year, item.type.uppercase(), item.rating?.let { "\u2605 $it" }).joinToString("   \u00b7   "),
+                    listOfNotNull(
+                        item.year,
+                        item.type.uppercase(),
+                        item.rating?.let { "\u2605 $it" },
+                        detailInfo?.runtime?.takeIf { it > 0 }?.let { "${it}M" },
+                    ).joinToString("   \u00b7   "),
                     color = SG.signal,
                     size = ST.meta,
                 )
@@ -2117,6 +2239,31 @@ private fun DetailScreen(
                         modifier = Modifier.fillMaxWidth(0.92f),
                     )
                 }
+                // Genres + certification from TMDB: amber boxed rating (e.g. TV-MA / PG-13) and
+                // muted mono genres. Rendered only when the enrichment returned them.
+                detailInfo?.let { info ->
+                    if (info.certification != null || info.genres.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            info.certification?.let { cert ->
+                                Box(Modifier.border(1.dp, SG.amber).padding(horizontal = 6.dp, vertical = 2.dp)) {
+                                    SgLabel(cert.uppercase(), color = SG.amber, size = ST.meta, weight = FontWeight.Bold)
+                                }
+                            }
+                            if (info.genres.isNotEmpty()) {
+                                SgLabel(
+                                    info.genres.joinToString("  \u00b7  ").uppercase(),
+                                    color = SG.muted,
+                                    size = ST.meta,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.height(14.dp))
                 // The stepper boxes used to carry this state; keep it as a line so a failed TV
                 // metadata fetch is still visible (the shelf cannot render without seasons).
@@ -2151,12 +2298,37 @@ private fun DetailScreen(
                         enabled = (qualitiesReady && playArmed) || canRetry,
                         busy = resolveState == 1,
                     )
+                    // Trailer entry: opens the TMDB YouTube trailer externally (Fire TV YouTube app
+                    // or browser). No embedded player, no extra WebView.
+                    detailInfo?.trailer?.let { trailer ->
+                        Spacer(Modifier.width(8.dp))
+                        SgButton("\u25b6 TRAILER", onClick = {
+                            android.util.Log.i("IvriirDiag", "detail trailer tmdb=${item.tmdbId} key=${trailer.key}")
+                            trailerNote = null
+                            val intent = android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                Uri.parse("https://www.youtube.com/watch?v=${trailer.key}"),
+                            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                            runCatching { ctx.startActivity(intent) }
+                                .onFailure {
+                                    android.util.Log.w("IvriirDiag", "trailer launch failed: ${it.message}")
+                                    trailerNote = "NO YOUTUBE OR BROWSER ON THIS DEVICE FOR THE TRAILER"
+                                }
+                        })
+                    }
                     Spacer(Modifier.width(16.dp))
                     SgLabel(if (isTv) "DOWN = EPISODES   \u00b7   BACK = HOME" else "BACK = HOME", size = 10)
                 }
+                trailerNote?.let { Spacer(Modifier.height(8.dp)); SgLabel(it, color = SG.amber, size = ST.meta) }
                 error?.let { Spacer(Modifier.height(12.dp)); SgLabel("ENGINE: $it", color = SG.amber, size = 11) }
                 queued?.let { Spacer(Modifier.height(12.dp)); SgLabel(it.uppercase(), color = SG.signal, size = 11) }
             }
+        }
+
+        // Cast strip: real TMDB headshots + names + characters; skipped when TMDB has no cast.
+        detailInfo?.cast?.takeIf { it.isNotEmpty() }?.let { cast ->
+            Spacer(Modifier.height(4.dp))
+            CastStrip(cast)
         }
 
         if (isTv) {
@@ -2183,7 +2355,98 @@ private fun DetailScreen(
                 )
             }
         }
+        // "More like this": TMDB recommendations first, then similar titles (deduped by the
+        // engine). Poster cards reuse Home's PosterCard; OK opens that title's Detail.
+        detailInfo?.similar?.takeIf { it.isNotEmpty() }?.let { similar ->
+            Spacer(Modifier.height(10.dp))
+            Column(Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier.padding(horizontal = 22.dp).padding(top = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SgLabel("\u25b8", color = SG.signal, size = 12)
+                    Spacer(Modifier.width(6.dp))
+                    SgLabel("MORE LIKE THIS", color = SG.ink, size = ST.section)
+                    Spacer(Modifier.width(8.dp))
+                    Box(Modifier.border(1.dp, SG.line).padding(horizontal = 5.dp)) {
+                        SgLabel(similar.size.toString(), size = 10)
+                    }
+                }
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(horizontal = 22.dp, vertical = 10.dp),
+                ) {
+                    itemsIndexed(similar) { _, title ->
+                        PosterCard(
+                            item = title,
+                            focusRequester = null,
+                            onClick = { onOpenTitle(title) },
+                        )
+                    }
+                }
+            }
+        }
         Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+/** Cast strip on Detail: 2:3 headshots from TMDB (initial tile when TMDB has no photo), actor
+ *  name and character in the mono label voice. Non-focusable info; D-pad scrolls past it. */
+@Composable
+private fun CastStrip(cast: List<EngineApi.CastMember>) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SgLabel("\u25B8", color = SG.signal, size = 12)
+            Spacer(Modifier.width(6.dp))
+            SgLabel("CAST", color = SG.ink, size = ST.section)
+            Spacer(Modifier.width(8.dp))
+            Box(Modifier.border(1.dp, SG.line).padding(horizontal = 5.dp)) {
+                SgLabel(cast.size.toString(), size = 10)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        // 8 members fit one row of the content column (8 x 92 + 7 x 10 = 806 dp inside 841 dp):
+        // a plain Row, not a horizontal scroller, so no nested scroll container competes with the
+        // page's vertical scroll/focus.
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            cast.take(8).forEach { member ->
+                Column(Modifier.width(92.dp)) {
+                    Box(
+                        Modifier.width(56.dp).aspectRatio(2f / 3f)
+                            .border(1.dp, SG.line).background(SG.panel),
+                    ) {
+                        if (member.profile != null) {
+                            AsyncImage(
+                                model = member.profile,
+                                contentDescription = member.name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                SgLabel(member.name.take(1).uppercase(), color = SG.signal, size = 18)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(5.dp))
+                    Text(
+                        member.name,
+                        color = SG.ink,
+                        fontSize = ST.label.sp,
+                        lineHeight = 13.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (member.character.isNotBlank()) {
+                        SgLabel(member.character.uppercase(), size = ST.micro, maxLines = 1)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2364,7 +2627,8 @@ private fun SeasonCell(
     }
 }
 
-/** One episode row: number, name, progress, runtime, state. OK plays that episode. */
+/** One episode row: number, TMDB still, name + one-line overview, progress, runtime, state.
+ *  OK plays that episode. The still and overview come from /v1/season (already fetched). */
 @Composable
 private fun EpisodeRow(
     ep: EngineApi.Episode,
@@ -2377,17 +2641,17 @@ private fun EpisodeRow(
     var focused by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth()) {
         Row(
-            Modifier.fillMaxWidth().height(ST.row)
+            Modifier.fillMaxWidth()
                 .onFocusChanged { focused = it.isFocused }
                 .clickable(onClick = onClick)
                 .background(if (focused) SG.panel else Color.Transparent)
                 // Constant 2dp ring: focus never reflows the shelf.
                 .border(2.dp, if (focused) SG.signal else Color.Transparent)
-                .padding(horizontal = 8.dp),
+                .padding(horizontal = 8.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
-                Modifier.width(2.dp).height(16.dp)
+                Modifier.width(2.dp).height(30.dp)
                     .background(if (selected) SG.signal else Color.Transparent),
             )
             Spacer(Modifier.width(8.dp))
@@ -2397,14 +2661,41 @@ private fun EpisodeRow(
                 size = ST.meta,
                 modifier = Modifier.width(30.dp),
             )
-            Text(
-                ep.name.ifBlank { "Episode ${ep.number}" },
-                color = if (watched) SG.muted else SG.ink,
-                fontSize = ST.body.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
+            // 16:9 still (or an empty framed slot when TMDB has none — never fake art).
+            Box(
+                Modifier.width(88.dp).aspectRatio(16f / 9f)
+                    .border(1.dp, SG.line).background(SG.panel),
+            ) {
+                ep.still?.let { still ->
+                    AsyncImage(
+                        model = still,
+                        contentDescription = ep.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    ep.name.ifBlank { "Episode ${ep.number}" },
+                    color = if (watched) SG.muted else SG.ink,
+                    fontSize = ST.body.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (ep.overview.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        ep.overview,
+                        color = SG.muted,
+                        fontSize = 11.sp,
+                        lineHeight = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
             if (progress > 0f) {
                 Box(Modifier.width(72.dp).height(4.dp).background(SG.line)) {
                     Box(
@@ -4318,7 +4609,7 @@ private val RAIL_ITEMS = listOf(
     RailItem("home", "Home", "\u2302"),
     RailItem("search", "Search", "\u2315"),
     RailItem("continue", "Continue", "\u25b6", "continue"),
-    RailItem("trending", "Trending", "\u2197", "Trending this week"),
+    RailItem("trending", "Top 10", "\u2197", "Top 10 this week"),
     RailItem("popular", "Popular", "\u25a4", "Popular movies"),
     RailItem("toprated", "Top rated", "\u2605", "Top rated"),
     RailItem("series", "Series", "\u25a6", "Popular series"),
