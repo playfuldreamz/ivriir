@@ -14,12 +14,14 @@ import java.security.MessageDigest
  * unsuffixed keys for that profile, so nothing is lost when profiles arrive. Other profiles get
  * their own keys via [scopedKey].
  *
- * A kids profile has cap "pg": movies up to PG, series up to TV-PG (TMDB US certification, the
- * same rule the engine applies to rows/search/recommendations; unknown ratings are blocked).
+ * A profile has an optional maturity cap: "pg" (kids: movies up to PG, series up to TV-PG) or
+ * "pg13" (teen: movies up to PG-13, series up to TV-14), using TMDB US certification - the same
+ * rule the engine applies to rows/search/recommendations; unknown ratings are blocked.
  */
 object Profiles {
     const val MAIN_ID = "main"
     const val CAP_PG = "pg"
+    const val CAP_PG13 = "pg13"
     val AVATARS = listOf("\u25C9", "\u25B2", "\u25C6", "\u25A0", "\u25CF", "\u2605")
 
     private const val PREFS = "ivriir_profiles"
@@ -27,31 +29,47 @@ object Profiles {
     // SharedPreferences files whose per-profile keys carry the "__<profileId>" suffix.
     private val SCOPED_PREFS = listOf("ivriir_continue", "ivriir_mylist", "ivriir_player")
 
+    private fun safeCap(cap: String?): String? {
+        val c = cap?.trim()?.lowercase() ?: return null
+        return if (c == CAP_PG || c == CAP_PG13) c else null
+    }
+
     data class Profile(
         val id: String,
         val name: String,
         val avatar: Int = 0,
-        val kids: Boolean = false,
+        val cap: String? = null,
     ) {
         /** Engine maturity-cap parameter for this profile; null = no cap. */
-        val capParam: String? get() = if (kids) CAP_PG else null
+        val capParam: String? get() = cap
+        val kids: Boolean get() = cap == CAP_PG
+        val teen: Boolean get() = cap == CAP_PG13
         val avatarGlyph: String get() = AVATARS[avatar.coerceIn(0, AVATARS.size - 1)]
 
         fun toJson(): JSONObject = JSONObject()
             .put("id", id)
             .put("name", name)
             .put("avatar", avatar)
+            .put("cap", cap ?: JSONObject.NULL)
+            // Kept for rollback: an older build only understands the kids boolean.
             .put("kids", kids)
 
         companion object {
             fun fromJson(o: JSONObject): Profile? {
                 val id = o.optString("id")
                 if (id.isEmpty()) return null
+                val cap = if (o.has("cap")) {
+                    if (o.isNull("cap")) null else safeCap(o.optString("cap"))
+                } else if (o.optBoolean("kids", false)) {
+                    CAP_PG
+                } else {
+                    null
+                }
                 return Profile(
                     id = id,
                     name = o.optString("name", "PROFILE").ifBlank { "PROFILE" },
                     avatar = o.optInt("avatar", 0).coerceIn(0, AVATARS.size - 1),
-                    kids = o.optBoolean("kids", false),
+                    cap = cap,
                 )
             }
         }
@@ -85,7 +103,7 @@ object Profiles {
             }
         }
         activeCache = MAIN_ID
-        return State(listOf(Profile(MAIN_ID, "YOU", 0, false)), MAIN_ID, null)
+        return State(listOf(Profile(MAIN_ID, "YOU", 0, null)), MAIN_ID, null)
     }
 
     private fun writeState(ctx: Context, st: State) {
@@ -113,30 +131,35 @@ object Profiles {
     }
 
     /** Adds a profile (does not switch to it) and returns it. Name is trimmed, max 20 chars. */
-    fun add(ctx: Context, name: String, avatar: Int, kids: Boolean): Profile {
+    fun add(ctx: Context, name: String, avatar: Int, cap: String?): Profile {
         val st = readState(ctx)
         val id = "p" + System.currentTimeMillis().toString(36)
+        val finalCap = safeCap(cap)
         val finalName = name.trim().take(20).ifBlank {
-            if (kids) "KIDS" else "PROFILE ${st.profiles.size + 1}"
+            when (finalCap) {
+                CAP_PG -> "KIDS"
+                CAP_PG13 -> "TEEN"
+                else -> "PROFILE ${st.profiles.size + 1}"
+            }
         }
-        val profile = Profile(id, finalName, avatar.coerceIn(0, AVATARS.size - 1), kids)
+        val profile = Profile(id, finalName, avatar.coerceIn(0, AVATARS.size - 1), finalCap)
         writeState(ctx, st.copy(profiles = st.profiles + profile))
         return profile
     }
 
     /**
-     * Updates an existing profile's name/avatar/kids flag. Returns the saved profile or null.
+     * Updates an existing profile's name/avatar/maturity cap. Returns the saved profile or null.
      * The main profile stays uncapped: it is the device's anchor profile and keeps the legacy
      * (unsuffixed) Continue Watching / My List / quality keys.
      */
-    fun update(ctx: Context, id: String, name: String, avatar: Int, kids: Boolean): Profile? {
+    fun update(ctx: Context, id: String, name: String, avatar: Int, cap: String?): Profile? {
         val st = readState(ctx)
         val existing = st.profiles.firstOrNull { it.id == id } ?: return null
         val finalName = name.trim().take(20).ifBlank { existing.name }
         val updated = existing.copy(
             name = finalName,
             avatar = avatar.coerceIn(0, AVATARS.size - 1),
-            kids = if (id == MAIN_ID) false else kids,
+            cap = if (id == MAIN_ID) null else safeCap(cap),
         )
         writeState(ctx, st.copy(profiles = st.profiles.map { if (it.id == id) updated else it }))
         return updated
@@ -210,16 +233,26 @@ object Profiles {
         if (cap == null) return true
         val c = cert?.trim()?.uppercase().orEmpty()
         if (c.isEmpty()) return false
-        return if (type == "tv") {
-            c in listOf("TV-Y", "TV-Y7", "TV-Y7-FV", "TV-G", "TV-PG")
-        } else if (type == "movie") {
-            c in listOf("G", "PG")
-        } else {
-            false
+        return when (safeCap(cap)) {
+            CAP_PG -> when (type) {
+                "tv" -> c in listOf("TV-Y", "TV-Y7", "TV-Y7-FV", "TV-G", "TV-PG")
+                "movie" -> c in listOf("G", "PG")
+                else -> false
+            }
+            CAP_PG13 -> when (type) {
+                "tv" -> c in listOf("TV-Y", "TV-Y7", "TV-Y7-FV", "TV-G", "TV-PG", "TV-14")
+                "movie" -> c in listOf("G", "PG", "PG-13")
+                else -> false
+            }
+            else -> false
         }
     }
 
-    fun capLabel(cap: String): String = if (cap == CAP_PG) "PG / TV-PG" else cap.uppercase()
+    fun capLabel(cap: String): String = when (safeCap(cap)) {
+        CAP_PG -> "PG / TV-PG"
+        CAP_PG13 -> "PG-13 / TV-14"
+        else -> cap.uppercase()
+    }
 
     private fun prefs(ctx: Context) =
         ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

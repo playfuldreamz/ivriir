@@ -451,10 +451,39 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   remaining=1`; cleared PIN 1111 -> only YOU + `PIN ? OFF`; BACK Home main YOU, 5 Continue
   entries identical, My List 0; 0 FATAL/ANR. Evidence `qa/runs/tv-g14-*.png`, `qa/runs/g14-*.png`;
   reports `design/polish-2026-12-15-profile-edit-delete.md`,
-  `design/visual-proof-2026-12-15-profile-edit-delete.md` (validated). Remaining optional gaps:
-  PG-13 tier still not exposed in Profile UI (engine supports pg13), PIN not asked when creating
-  a profile (switching still PIN-gated), TV edit-save exercised on emulator only, 20-char name
-  action-button width not screenshot-exercised, per-profile My List/quality not exercised on TV
-  live, G7 TalkBack unavailable on Fire OS, G5 AD/SDH role flags absent at sources and subtitle
-  choice not re-applied across source failover, separate subtitle-sync plan 10 Phase 0 not
-  started, earlier low-priority playback/analytics items.
+  `design/visual-proof-2026-12-15-profile-edit-delete.md` (validated). PG-13 tier UI, PIN gate on
+  create, live per-profile My List check and subtitle Off failover were then completed in the
+  next bullet; remaining optional gaps: per-profile saved-quality live check, TV TEEN switch/play,
+  20-char name width, G7 TalkBack unavailable on Fire OS, G5 AD/SDH role flags absent at sources,
+  separate subtitle-sync plan 10 Phase 0, earlier low-priority playback/analytics items.
+
+- G4 tier polish + G5 subtitle failover (2026-12-15, gk114): `Profiles.Profile` now carries
+  `cap` (`"pg"` / `"pg13"` / null) with JSON `cap` + legacy `kids` fallback and rollback mirror;
+  main stays uncapped. Engine already supported `cap=pg13` (movies G/PG/PG-13, TV up to TV-14);
+  `Profiles.certAllowed` mirrors it and `capLabel` shows `PG-13 / TV-14`. `ProfileScreens` editor
+  MATURITY row cycles ADULT -> KIDS (`MOVIES <= PG ? SERIES <= TV-PG`) -> TEEN (`MOVIES <= PG-13 ?
+  SERIES <= TV-14`) with auto names KIDS/TEEN; cards show amber tier line, base width 190 dp
+  (326 dp at 2.0) so `TEEN ? PG-13 / TV-14` never truncates; grid uses `profilesFootnoteShort`
+  above 1.25 scale; `+ NEW PROFILE` is PIN-gated when a PIN is set (`ENTER PIN TO CREATE A
+  PROFILE`, `"create"` PIN branch, wrong PIN resets); rail footer shows any-cap tier label and
+  rail jumps map capped rows. Emulator-5554: fresh clear -> create KIDS/TEEN, TEEN Home `cap=pg13`
+  rows (`Top 10 for kids:10, Kids movies:12, Kids series:12, Family top rated:11`), Search "the
+  dark knight" 7 RESULTS, Dark Knight Detail tmdb 155 cert=PG-13, MY LIST add -> TEEN Home
+  `home myList size=1 ids=movie:155`, main `home myList size=0`; PIN create gate wrong 2222
+  `WRONG PIN`, 1111 -> editor; font_scale 2.0 grid/editor clean; reset clean. TV AFTMM (final APK
+  -r, living data preserved): PIN 1111 + `+ NEW PROFILE` -> PIN pad create -> TEEN editor ->
+  `profile add id=pmxp6rqcj name=TEEN kids=false cap=pg13 avatar=1`; EDIT TEEN (PIN) ->
+  DELETE PROFILE -> `DELETE TEEN?` -> `profile purge ... keys=0`, `profile delete ... remaining=1`;
+  PIN cleared 1111 -> only YOU, `PIN ? OFF`; BACK Home main YOU with 5 living-room Continue
+  entries identical; 0 FATAL/ANR. G5 failover: `SubtitlePref` hoisted in NativePlayer (survives
+  attemptKey switch + standby adoption), `restoreSubtitlePref` re-applies explicit OFF / track
+  (exact raw label -> menu label -> same language+tags -> same language -> auto fallback),
+  idempotent on `onTracksChanged`/`STATE_READY`/adoption. Diagnostic launch Only Murders S3E1 on
+  vixsrc-direct (`subs off`), automatic standby switch to vidfast-direct 1080p: `standby commit`
+  -> `subs restore off` -> menu `subsmenu n=1 on=false ... sel=false`; explicit ENGLISH [CC]
+  selection on vixsrc carried `en` across switch (single side-loaded ENGLISH already selected).
+  Evidence `qa/runs/g15-*.png`, `qa/runs/tv-g15-*.png`, `qa/runs/g16-*.png`; reports
+  `design/polish-2026-12-15-profile-tiers.md`, `design/visual-proof-2026-12-15-profile-tiers.md`
+  (validated). Remaining gaps: per-profile quality live UI check, TEEN switch/play on TV, exact
+  embedded-label match on a second multi-track source, PixelCopy subtitle restore path re-run,
+  G7 TalkBack unavailable on Fire OS, G5 AD/SDH source-bound, plan 10 Phase 0.

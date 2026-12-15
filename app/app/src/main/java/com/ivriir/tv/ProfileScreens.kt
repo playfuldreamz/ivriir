@@ -60,10 +60,11 @@ import kotlinx.coroutines.delay
  *
  * Selecting a different profile switches immediately when no PIN is set, otherwise the 4-digit
  * PIN pad gates the switch. The action row below the cards reflects the highlighted card: EDIT
- * (name/avatar/kids, PIN-gated when a PIN is set) and DELETE (non-main, non-active profiles,
+ * (name/avatar/maturity, PIN-gated when a PIN is set) and DELETE (non-main, non-active profiles,
  * PIN-gated and confirmed; purges the profile's scoped data). The editor creates or updates
- * profiles; the kids toggle shows the exact maturity cap (movies <= PG, series <= TV-PG) before
- * saving. The main profile stays uncapped and cannot be deleted.
+ * profiles; the maturity row cycles ADULT (no cap) -> KIDS (movies <= PG, series <= TV-PG) ->
+ * TEEN (movies <= PG-13, series <= TV-14) and shows the exact cap before saving; creating a
+ * profile asks the PIN when one is set. The main profile stays uncapped and cannot be deleted.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -86,10 +87,10 @@ internal fun ProfilesScreen(
     var editName by remember { mutableStateOf("") }
     var nameCustom by remember { mutableStateOf(false) }
     var editAvatar by remember { mutableStateOf(0) }
-    var editKids by remember { mutableStateOf(false) }
+    var editCap by remember { mutableStateOf<String?>(null) }
     val nameFocus = remember { FocusRequester() }
     val avatarFocus = remember { FocusRequester() }
-    val kidsFocus = remember { FocusRequester() }
+    val tierFocus = remember { FocusRequester() }
     val saveFocus = remember { FocusRequester() }
     val cancelFocus = remember { FocusRequester() }
     val digitFocus = remember { FocusRequester() }
@@ -99,7 +100,7 @@ internal fun ProfilesScreen(
     var pendingFocusId by remember { mutableStateOf<String?>(null) }
 
     // PIN pad: "set" (create a PIN), "clear" (verify then turn it off), "switch" (verify then switch),
-    // "edit" (verify before editing/deleting a profile).
+    // "edit" (verify before editing/deleting a profile), "create" (verify before adding a profile).
     var pinMode by remember { mutableStateOf<String?>(null) }
     var pinEntry by remember { mutableStateOf("") }
     var pinError by remember { mutableStateOf<String?>(null) }
@@ -137,7 +138,7 @@ internal fun ProfilesScreen(
             editName = Str.defaultProfileName(profiles.size + 1)
             nameCustom = false
             editAvatar = profiles.size % Profiles.AVATARS.size
-            editKids = false
+            editCap = null
         } else {
             val p = profiles.firstOrNull { it.id == id } ?: return
             creating = false
@@ -145,7 +146,7 @@ internal fun ProfilesScreen(
             editName = p.name
             nameCustom = true
             editAvatar = p.avatar
-            editKids = p.kids
+            editCap = p.cap
         }
     }
 
@@ -160,6 +161,19 @@ internal fun ProfilesScreen(
         } else {
             android.util.Log.i("IvriirDiag", "profile edit request id=${target.id} pin=false")
             openEditor(target.id)
+        }
+    }
+
+    fun requestCreate() {
+        if (Profiles.hasPin(ctx)) {
+            pendingEditId = null
+            pinEntry = ""
+            pinError = null
+            pinMode = "create"
+            android.util.Log.i("IvriirDiag", "profile create request pin=true")
+        } else {
+            android.util.Log.i("IvriirDiag", "profile create request pin=false")
+            openEditor(null)
         }
     }
 
@@ -206,21 +220,21 @@ internal fun ProfilesScreen(
     }
 
     fun saveNew() {
-        val p = Profiles.add(ctx, editName, editAvatar, editKids)
+        val p = Profiles.add(ctx, editName, editAvatar, editCap)
         profiles = Profiles.list(ctx)
         selectedId = p.id
         creating = false
         pendingFocusId = p.id
         android.util.Log.i(
             "IvriirDiag",
-            "profile add id=${p.id} name=${p.name} kids=${p.kids} avatar=${p.avatar}",
+            "profile add id=${p.id} name=${p.name} kids=${p.kids} cap=${p.capParam ?: "none"} avatar=${p.avatar}",
         )
     }
 
     fun saveEdit() {
         val id = editingId ?: return
         val wasActive = id == activeId
-        val p = Profiles.update(ctx, id, editName, editAvatar, editKids) ?: return
+        val p = Profiles.update(ctx, id, editName, editAvatar, editCap) ?: return
         profiles = Profiles.list(ctx)
         selectedId = p.id
         editingId = null
@@ -228,7 +242,8 @@ internal fun ProfilesScreen(
         pendingFocusId = p.id
         android.util.Log.i(
             "IvriirDiag",
-            "profile edit id=${p.id} name=${p.name} kids=${p.kids} avatar=${p.avatar} active=$wasActive",
+            "profile edit id=${p.id} name=${p.name} kids=${p.kids} cap=${p.capParam ?: "none"} " +
+                "avatar=${p.avatar} active=$wasActive",
         )
         if (wasActive) onProfileEdited()
     }
@@ -305,6 +320,17 @@ internal fun ProfilesScreen(
                     pinEntry = ""
                 }
             }
+            "create" -> {
+                if (Profiles.checkPin(ctx, pinEntry)) {
+                    pinMode = null
+                    pinEntry = ""
+                    pendingEditId = null
+                    openEditor(null)
+                } else {
+                    pinError = Str.wrongPin
+                    pinEntry = ""
+                }
+            }
         }
     }
 
@@ -326,6 +352,7 @@ internal fun ProfilesScreen(
                             val target = profiles.firstOrNull { it.id == pendingEditId }
                             Str.pinEditTitle(target?.name ?: Str.railProfile)
                         }
+                        "create" -> Str.pinCreateTitle
                         else -> {
                             val target = profiles.firstOrNull { it.id == pendingSwitchId }
                             Str.pinSwitchTitle(target?.name ?: Str.railProfile)
@@ -365,16 +392,21 @@ internal fun ProfilesScreen(
                         },
                         avatar = editAvatar,
                         onAvatarCycle = { editAvatar = (editAvatar + 1) % Profiles.AVATARS.size },
-                        kids = editKids,
-                        onKidsToggle = {
-                            editKids = !editKids
+                        tier = editCap,
+                        onTierCycle = {
+                            // One OK from adult -> kids (preserves the one-press kids flow), then teen.
+                            editCap = when (editCap) {
+                                null -> Profiles.CAP_PG
+                                Profiles.CAP_PG -> Profiles.CAP_PG13
+                                else -> null
+                            }
                             if (!nameCustom && creating) editName =
-                                if (editKids) Str.defaultKidsName else Str.defaultProfileName(profiles.size + 1)
+                                Str.defaultProfileNameForTier(editCap, profiles.size + 1)
                         },
-                        kidsLocked = editingMain,
+                        tierLocked = editingMain,
                         nameFocus = nameFocus,
                         avatarFocus = avatarFocus,
-                        kidsFocus = kidsFocus,
+                        tierFocus = tierFocus,
                         saveFocus = saveFocus,
                         cancelFocus = cancelFocus,
                         saveLabel = if (creating) Str.saveProfile else Str.saveChanges,
@@ -442,7 +474,7 @@ internal fun ProfilesScreen(
                     }
                     SgButton(
                         label = Str.newProfileButton,
-                        onClick = { openEditor(null) },
+                        onClick = { requestCreate() },
                         upFocus = selectedRequester,
                     )
                     SgButton(
@@ -468,7 +500,9 @@ internal fun ProfilesScreen(
             }
             Spacer(Modifier.height(14.dp))
             SgLabel(
-                Str.profilesFootnote,
+                // The full tier sentence is 4 lines at 200% and runs past the TV viewport; the
+                // cards and editor already state each tier's exact cap.
+                if (fontScale <= 1.25f) Str.profilesFootnote else Str.profilesFootnoteShort,
                 size = ST.micro,
                 maxLines = 4,
             )
@@ -488,10 +522,10 @@ private fun ProfileCard(
 ) {
     var focused by remember { mutableStateOf(false) }
     val fontScale = LocalDensity.current.fontScale
-    // Wider at large text scale so "ADULT · NO CAP" and the status line stay on one line
-    // instead of ellipsizing inside the fixed 158 dp card (measured G7 font_scale 2.0).
-    val cardWidth = if (fontScale <= 1.15f) 158.dp
-        else 158.dp * (fontScale.coerceAtMost(2f) * 0.9f).coerceAtLeast(1f)
+    // 190 dp fits the longest tier line ("TEEN · PG-13 / TV-14") at 1.0; larger text scales
+    // widen the card (326 dp at 2.0) so metadata and the status line stay on one line (G7/G4).
+    val cardWidth = if (fontScale <= 1.15f) 190.dp
+        else 190.dp * (fontScale.coerceAtMost(2f) * 0.86f).coerceAtLeast(1f)
     Box(
         Modifier.width(cardWidth)
             .border(2.dp, if (focused) SG.signal else if (selected) SG.muted else Color.Transparent)
@@ -503,7 +537,7 @@ private fun ProfileCard(
             .focusRequester(focusRequester)
             .clickable(onClick = onClick)
             .sgClearA11y(
-                Str.profileCardA11y(profile.name, profile.kids, active),
+                Str.profileCardA11y(profile.name, profile.capParam, active),
                 selectedState = active,
                 testTagValue = "profile:${profile.id}",
                 click = onClick,
@@ -522,7 +556,7 @@ private fun ProfileCard(
             ) {
                 Text(
                     profile.avatarGlyph,
-                    color = if (profile.kids) SG.amber else SG.signal,
+                    color = if (profile.capParam != null) SG.amber else SG.signal,
                     fontSize = 26.sp,
                 )
             }
@@ -534,8 +568,14 @@ private fun ProfileCard(
                 maxLines = if (fontScale <= 1.15f) 1 else 2,
             )
             Spacer(Modifier.height(3.dp))
-            if (profile.kids) {
-                SgLabel(Str.kidsPrefix + Profiles.capLabel(Profiles.CAP_PG), color = SG.amber, size = ST.micro, maxLines = 1)
+            val cap = profile.capParam
+            if (cap != null) {
+                SgLabel(
+                    Str.tierPrefix(cap) + Profiles.capLabel(cap),
+                    color = SG.amber,
+                    size = ST.micro,
+                    maxLines = 1,
+                )
             } else {
                 SgLabel(Str.adultNoCap, color = SG.muted, size = ST.micro, maxLines = 1)
             }
@@ -557,12 +597,12 @@ private fun ProfileEditor(
     onName: (String) -> Unit,
     avatar: Int,
     onAvatarCycle: () -> Unit,
-    kids: Boolean,
-    onKidsToggle: () -> Unit,
-    kidsLocked: Boolean,
+    tier: String?,
+    onTierCycle: () -> Unit,
+    tierLocked: Boolean,
     nameFocus: FocusRequester,
     avatarFocus: FocusRequester,
-    kidsFocus: FocusRequester,
+    tierFocus: FocusRequester,
     saveFocus: FocusRequester,
     cancelFocus: FocusRequester,
     saveLabel: String,
@@ -599,7 +639,7 @@ private fun ProfileEditor(
                         .onFocusChanged { avatarFocused = it.isFocused }
                         .focusProperties {
                             right = nameFocus
-                            down = if (kidsLocked) saveFocus else kidsFocus
+                            down = if (tierLocked) saveFocus else tierFocus
                         }
                         .focusRequester(avatarFocus)
                         .clickable(onClick = onAvatarCycle)
@@ -638,8 +678,8 @@ private fun ProfileEditor(
                         modifier = Modifier.fillMaxWidth()
                             .focusProperties {
                                 left = avatarFocus
-                                right = if (kidsLocked) saveFocus else kidsFocus
-                                down = if (kidsLocked) saveFocus else kidsFocus
+                                right = if (tierLocked) saveFocus else tierFocus
+                                down = if (tierLocked) saveFocus else tierFocus
                             }
                             .focusRequester(nameFocus)
                             .onFocusChanged { nameFocused = it.isFocused }
@@ -647,7 +687,7 @@ private fun ProfileEditor(
                     )
                 }
                 Spacer(Modifier.height(10.dp))
-                if (kidsLocked) {
+                if (tierLocked) {
                     // Main profile stays adult/no-cap (it is the device anchor and cannot be deleted).
                     Row(
                         Modifier.border(1.dp, SG.line).padding(horizontal = 10.dp, vertical = 7.dp),
@@ -656,33 +696,37 @@ private fun ProfileEditor(
                         SgLabel(Str.mainProfileNoCap, color = SG.muted, size = ST.micro, maxLines = 2)
                     }
                 } else {
-                    var kidsFocused by remember { mutableStateOf(false) }
+                    var tierFocused by remember { mutableStateOf(false) }
                     Row(
-                        Modifier.border(1.dp, if (kidsFocused) SG.signal else SG.line)
-                            .background(if (kids) SG.panel else Color.Transparent)
-                            .onFocusChanged { kidsFocused = it.isFocused }
+                        Modifier.border(1.dp, if (tierFocused) SG.signal else SG.line)
+                            .background(if (tier != null) SG.panel else Color.Transparent)
+                            .onFocusChanged { tierFocused = it.isFocused }
                             .focusProperties {
                                 left = nameFocus
                                 up = nameFocus
                                 right = saveFocus
                                 down = saveFocus
                             }
-                            .focusRequester(kidsFocus)
-                            .clickable(onClick = onKidsToggle)
+                            .focusRequester(tierFocus)
+                            .clickable(onClick = onTierCycle)
                             .sgClearA11y(
-                                Str.kidsToggleA11y(kids),
+                                Str.tierToggleA11y(tier),
                                 role = Role.Switch,
-                                selectedState = kids,
-                                click = onKidsToggle,
+                                selectedState = tier != null,
+                                click = onTierCycle,
                             )
                             .padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        SgLabel(Str.kidsProfile, color = if (kids) SG.amber else SG.ink, size = ST.meta)
+                        SgLabel(
+                            Str.maturityProfile,
+                            color = if (tier != null) SG.amber else SG.ink,
+                            size = ST.meta,
+                        )
                         Spacer(Modifier.width(12.dp))
                         SgLabel(
-                            if (kids) Str.kidsOn else Str.kidsOff,
-                            color = if (kids) SG.amber else SG.muted,
+                            Str.tierText(tier),
+                            color = if (tier != null) SG.amber else SG.muted,
                             size = ST.micro,
                             maxLines = 2,
                         )
@@ -717,7 +761,7 @@ private fun ProfileEditor(
                 Spacer(Modifier.height(8.dp))
                 SgLabel(Str.deleteHint, color = SG.amber, size = ST.micro, maxLines = 2)
             }
-        } else if (kidsLocked) {
+        } else if (tierLocked) {
             Spacer(Modifier.height(8.dp))
             SgLabel(Str.mainProfileNote, size = ST.micro, maxLines = 2)
         }

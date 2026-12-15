@@ -350,16 +350,25 @@ internal object Str {
     const val whosWatching = "WHO'S WATCHING"
     const val profilesLocal = "PROFILES STAY ON THIS DEVICE"
     const val kidsPrefix = "KIDS \u00b7 "
+    const val teenPrefix = "TEEN \u00b7 "
+    fun tierPrefix(cap: String): String = if (cap == Profiles.CAP_PG13) teenPrefix else kidsPrefix
     const val adultNoCap = "ADULT \u00b7 NO CAP"
     const val activeDot = "\u25cf ACTIVE"
     const val okSwitch = "OK = SWITCH"
     const val kidsCapSummary = "MOVIES \u2264 PG \u00b7 SERIES \u2264 TV-PG"
+    const val teenCapSummary = "MOVIES \u2264 PG-13 \u00b7 SERIES \u2264 TV-14"
     const val profileCardName = "Name"
     const val profileCardKids = "KIDS"
+    const val profileCardTeen = "TEEN"
     const val profileCardAdult = "ADULT"
-    fun profileCardA11y(name: String, kids: Boolean, active: Boolean): String =
-        (if (kids) "Kids profile " else "Profile ") + name +
-            if (active) ", active" else "" + ". Press OK to switch."
+    fun profileCardA11y(name: String, cap: String?, active: Boolean): String {
+        val prefix = when (cap) {
+            Profiles.CAP_PG -> "Kids profile "
+            Profiles.CAP_PG13 -> "Teen profile "
+            else -> "Profile "
+        }
+        return prefix + name + (if (active) ", active" else "") + ". Press OK to switch."
+    }
     const val newProfile = "NEW PROFILE"
     const val editProfile = "EDIT PROFILE"
     const val deleteProfile = "DELETE PROFILE"
@@ -373,24 +382,36 @@ internal object Str {
         "THIS PERMANENTLY REMOVES THE PROFILE AND ITS CONTINUE WATCHING, MY LIST AND SAVED QUALITY FROM THIS DEVICE."
     const val deleteHint = "PERMANENT \u00b7 REMOVES THIS PROFILE'S DATA"
     const val mainProfileNoCap = "MAIN PROFILE \u00b7 NO CAP"
-    const val mainProfileNote = "MAIN PROFILE CANNOT BE DELETED OR SET TO KIDS"
+    const val mainProfileNote = "MAIN PROFILE CANNOT BE DELETED OR CAPPED"
     const val profilesActionHint = "HIGHLIGHT A PROFILE TO EDIT OR DELETE IT BELOW"
     const val backCancel = "BACK = CANCEL"
     const val avatarHint = "AVATAR \u00b7 OK = NEXT"
     const val avatarA11y = "Avatar. Press OK to choose the next avatar."
     const val nameLabel = "NAME"
     const val nameFieldA11y = "Profile name"
-    const val kidsProfile = "KIDS PROFILE"
-    const val kidsOn = "ON \u00b7 MOVIES \u2264 PG \u00b7 SERIES \u2264 TV-PG"
-    const val kidsOff = "OFF \u00b7 NO CAP"
-    fun kidsToggleA11y(on: Boolean): String =
-        "Kids profile, ${if (on) "on. Movies up to PG, series up to TV-PG" else "off, no maturity cap"}. Press OK to toggle."
+    const val maturityProfile = "MATURITY"
+    const val tierTeen = "TEEN \u00b7 MOVIES \u2264 PG-13 \u00b7 SERIES \u2264 TV-14"
+    const val tierKids = "KIDS \u00b7 MOVIES \u2264 PG \u00b7 SERIES \u2264 TV-PG"
+    fun tierText(cap: String?): String = when (cap) {
+        Profiles.CAP_PG -> tierKids
+        Profiles.CAP_PG13 -> tierTeen
+        else -> adultNoCap
+    }
+    fun tierToggleA11y(cap: String?): String {
+        val state = when (cap) {
+            Profiles.CAP_PG -> "Kids. Movies up to PG, series up to TV-PG"
+            Profiles.CAP_PG13 -> "Teen. Movies up to PG-13, series up to TV-14"
+            else -> "Adult, no maturity cap"
+        }
+        return "Maturity: $state. Press OK to change."
+    }
     const val saveProfile = "SAVE PROFILE"
     const val cancel = "CANCEL"
     const val pinNewTitle = "SET A NEW 4-DIGIT PIN"
     const val pinClearTitle = "ENTER PIN TO TURN THE PIN OFF"
     fun pinSwitchTitle(name: String): String = "ENTER PIN TO SWITCH TO ${name.uppercase()}"
     fun pinEditTitle(name: String): String = "ENTER PIN TO EDIT ${name.uppercase()}"
+    const val pinCreateTitle = "ENTER PIN TO CREATE A PROFILE"
     const val wrongPin = "WRONG PIN"
     const val pinDigitsHint = "4 DIGITS"
     fun pinEntryA11y(title: String, entered: Int, error: String?): String =
@@ -408,10 +429,18 @@ internal object Str {
     const val pinHintOff = "OK ON PIN = SET 4-DIGIT PIN"
     const val profilesFooterHint = "OK = SWITCH PROFILE   \u00b7   BACK = HOME"
     const val profilesFootnote =
-        "KIDS PROFILES ONLY SHOW MOVIES UP TO PG AND SERIES UP TO TV-PG; EACH PROFILE KEEPS ITS OWN " +
-            "CONTINUE WATCHING, MY LIST AND SAVED QUALITY."
+        "KIDS PROFILES SHOW MOVIES UP TO PG AND SERIES UP TO TV-PG; TEEN PROFILES UP TO PG-13 AND TV-14. " +
+            "EACH PROFILE KEEPS ITS OWN CONTINUE WATCHING, MY LIST AND SAVED QUALITY."
+    const val profilesFootnoteShort =
+        "EACH PROFILE KEEPS ITS OWN CONTINUE WATCHING, MY LIST AND SAVED QUALITY."
     fun defaultProfileName(index: Int): String = "PROFILE $index"
     const val defaultKidsName = "KIDS"
+    const val defaultTeenName = "TEEN"
+    fun defaultProfileNameForTier(cap: String?, index: Int): String = when (cap) {
+        Profiles.CAP_PG -> defaultKidsName
+        Profiles.CAP_PG13 -> defaultTeenName
+        else -> defaultProfileName(index)
+    }
 
     // ---- update -----------------------------------------------------------------------
     const val updateAvailable = "UPDATE AVAILABLE"

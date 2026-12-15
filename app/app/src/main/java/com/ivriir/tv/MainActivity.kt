@@ -917,8 +917,8 @@ private fun HomeScreen(
         val resumeOffset = if (resume.isNotEmpty()) 1 else 0
         val myListOffset = if (ml) 1 else 0
         val forYouOffset = if (fy != null) 1 else 0
-        val kidsProfile = Profiles.active(context).kids
-        val rowTarget = railTargetTitle(target, kidsProfile)
+        val cappedProfile = Profiles.active(context).capParam != null
+        val rowTarget = railTargetTitle(target, cappedProfile)
         val index = when {
             target == "continue" -> if (resume.isNotEmpty()) heroOffset else -1
             ml && target.equals("My List", ignoreCase = true) -> heroOffset + resumeOffset
@@ -1281,8 +1281,8 @@ private fun HomeScreen(
     }
 }
 
-/** Kids profiles get their own cap-filtered rows; rail jumps map to those titles. */
-private fun railTargetTitle(target: String, kids: Boolean): String = if (!kids) {
+/** Capped (kids/teen) profiles get the engine's cap-filtered rows; rail jumps map to those titles. */
+private fun railTargetTitle(target: String, capped: Boolean): String = if (!capped) {
     target
 } else {
     when (target) {
@@ -5267,17 +5267,17 @@ private fun SgRail(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             profile.avatarGlyph,
-                            color = if (profile.kids) SG.amber else SG.signal,
+                            color = if (profile.capParam != null) SG.amber else SG.signal,
                             fontSize = 12.sp,
                             modifier = Modifier.sgDecorative(),
                         )
                         Spacer(Modifier.width(6.dp))
                         SgLabel(profile.name.uppercase(), color = SG.ink, size = ST.meta, maxLines = 1)
                     }
-                    if (profile.kids) {
+                    profile.capParam?.let { cap ->
                         Spacer(Modifier.height(2.dp))
                         SgLabel(
-                            Str.kidsPrefix + Profiles.capLabel(Profiles.CAP_PG),
+                            Str.tierPrefix(cap) + Profiles.capLabel(cap),
                             color = SG.amber,
                             size = ST.micro,
                         )
@@ -5395,6 +5395,18 @@ private data class QualityChoice(
 
 /** One subtitle choice: a text track, indexable back into `Tracks.groups`. */
 private data class SubtitleChoice(val groupIndex: Int, val trackIndex: Int, val label: String, val selected: Boolean)
+
+/**
+ * Explicit subtitle choice for this playback, remembered across source/player failover.
+ * null = AUTO (never touched the SUBTITLES menu; default language selection applies).
+ */
+private data class SubtitlePref(
+    val off: Boolean = false,
+    val language: String? = null,
+    val rawLabel: String? = null,
+    val menuLabel: String? = null,
+    val tags: String = "",
+)
 
 /** One audio choice: an audio track, indexable back into `Tracks.groups`. */
 private data class AudioChoice(val groupIndex: Int, val trackIndex: Int, val label: String, val selected: Boolean)
@@ -5923,6 +5935,8 @@ private fun NativePlayer(
     }
     // Used to fetch/parse the master playlist when the quality menu opens.
     val scope = rememberCoroutineScope()
+    // Explicit subtitle choice survives source failover (attemptKey changes / standby adoption).
+    var subtitlePref by remember { mutableStateOf<SubtitlePref?>(null) }
     // Read once per player instance; changes go through applyQuality().
     // A QA pin wins for this playback only and is never persisted.
     val savedQuality = remember(attemptKey) { if (pinHeight > 0) pinHeight else PlayerPrefs.quality(context) }
@@ -6502,6 +6516,7 @@ private fun NativePlayer(
                                 .setForceLowestBitrate(false)
                                 .build()
                     }
+                    restoreSubtitlePref(exoPlayer, subtitlePref)
                 }
                 // STATE_ENDED = the episode reached its last frame (not a failure).
                 if (state == Player.STATE_ENDED) {
@@ -6510,10 +6525,19 @@ private fun NativePlayer(
                 }
             }
 
+            override fun onTracksChanged(tracks: Tracks) {
+                // Source switches create/adopt a new player whose TrackSelectionParameters start
+                // fresh; re-apply the user's explicit Off / track choice as soon as text tracks
+                // exist. Idempotent (no-op when the desired selection is already active).
+                restoreSubtitlePref(exoPlayer, subtitlePref)
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 onError(error.errorCodeName)
             }
         })
+        // Adopted standby players already have tracks when the listener is attached.
+        restoreSubtitlePref(exoPlayer, subtitlePref)
         if (adoptedPlayer == null) {
             // Adopted standby players already have their media source prepared and playing.
             exoPlayer.setMediaSource(sourceFactory.createMediaSource(buildMediaItem(hlsUrl, subtitles, mimeType)))
@@ -7278,10 +7302,21 @@ private fun NativePlayer(
     fun applySubtitle(choice: SubtitleChoice?) {
         val params = exoPlayer.trackSelectionParameters.buildUpon()
         if (choice == null) {
+            subtitlePref = SubtitlePref(off = true)
             params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
         } else {
-            params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             val group = exoPlayer.currentTracks.groups[choice.groupIndex]
+            val f = group.getTrackFormat(choice.trackIndex)
+            // Remember enough to find this track again on another source: language + raw label +
+            // the menu label/tags the user actually saw.
+            subtitlePref = SubtitlePref(
+                off = false,
+                language = f.language,
+                rawLabel = f.label,
+                menuLabel = choice.label,
+                tags = trackTags(f, true),
+            )
+            params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             // Media3 1.5 API: one override wins for a track type.
             params.clearOverridesOfType(C.TRACK_TYPE_TEXT)
             params.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, choice.trackIndex))
@@ -8234,6 +8269,79 @@ private fun currentSubtitlesOn(player: ExoPlayer): Boolean {
         }
     }
     return false
+}
+
+private fun normSubtitleText(s: String?): String =
+    s?.trim()?.lowercase(java.util.Locale.ROOT)?.replace(Regex("\\s+"), " ") ?: ""
+
+/**
+ * Re-apply an explicit subtitle choice to [player] once its text tracks are known.
+ * Matching ladder: exact raw label -> exact menu label -> same language + same tags -> same
+ * language -> fall back to the default selector (never keep a stale override from the old source
+ * and never leave text stuck off when an explicit language track simply is not offered here).
+ * Idempotent so the onTracksChanged fired by our own parameter write cannot loop or re-log.
+ */
+private fun restoreSubtitlePref(player: ExoPlayer, pref: SubtitlePref?) {
+    if (pref == null) return
+    val params = player.trackSelectionParameters
+    if (pref.off) {
+        if (params.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)) return
+        player.trackSelectionParameters = params.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            .build()
+        android.util.Log.i("IvriirDiag", "subs restore off")
+        return
+    }
+    data class Cand(val g: Int, val t: Int, val f: androidx.media3.common.Format, val menu: String)
+    val cands = ArrayList<Cand>()
+    val groups = player.currentTracks.groups
+    for ((g, group) in groups.withIndex()) {
+        if (group.type != C.TRACK_TYPE_TEXT) continue
+        for (i in 0 until group.length) {
+            val f = group.getTrackFormat(i)
+            cands.add(Cand(g, i, f, normSubtitleText(trackLabel(f, true, i))))
+        }
+    }
+    if (cands.isEmpty()) return
+    val wantRaw = normSubtitleText(pref.rawLabel)
+    val wantMenu = normSubtitleText(pref.menuLabel)
+    val wantLang = pref.language?.trim()?.lowercase(java.util.Locale.ROOT).orEmpty()
+    var target = cands.firstOrNull { wantRaw.isNotEmpty() && normSubtitleText(it.f.label) == wantRaw }
+    if (target == null) target = cands.firstOrNull { wantMenu.isNotEmpty() && it.menu == wantMenu }
+    if (target == null && wantLang.isNotEmpty()) {
+        val sameLang = cands.filter {
+            it.f.language?.trim()?.lowercase(java.util.Locale.ROOT) == wantLang
+        }
+        target = sameLang.firstOrNull { pref.tags.isNotEmpty() && trackTags(it.f, true) == pref.tags }
+            ?: sameLang.firstOrNull()
+    }
+    if (target == null) {
+        // Not offered on the new source: restore default selector selection.
+        if (!params.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)) {
+            val selectedAny = groups.any { g ->
+                g.type == C.TRACK_TYPE_TEXT && (0 until g.length).any { g.isTrackSelected(it) }
+            }
+            if (selectedAny) return
+        }
+        player.trackSelectionParameters = params.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .build()
+        android.util.Log.i("IvriirDiag", "subs restore unavailable lang=$wantLang -> auto")
+        return
+    }
+    val g = groups[target.g]
+    if (!params.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT) && g.isTrackSelected(target.t)) return
+    player.trackSelectionParameters = params.buildUpon()
+        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, target.t))
+        .build()
+    android.util.Log.i(
+        "IvriirDiag",
+        "subs restore label=${pref.menuLabel ?: wantRaw} -> g=${target.g} t=${target.t} " +
+            "lang=${target.f.language ?: "-"} sel=${target.menu}",
+    )
 }
 
 /** Which audio language the player actually selected (proof that we forced English). */
