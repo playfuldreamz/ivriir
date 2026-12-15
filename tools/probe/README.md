@@ -118,16 +118,18 @@ on-demand cache fill slower.
      `QUEUE_DAEMON="0"` in `wrangler.toml`; `ivriir-queue-worker.service` is **disabled and
      inactive** on the VM; `POST /v1/request` for Fight Club (550) now returns
      `queued:true dispatched:true delegated:false alreadyResolved:false` and `/v1/play` returned
-     `hls=true candidates=1` in **8.4 s** (Browser Run restored). The micro VM remains as a spare
-     (no queue consumer running) and existing `vite-react-app` is untouched.
+     `hls=true candidates=1` in **8.4 s** (Browser Run restored). The micro VM was then terminated
+     and its attached boot volume permanently deleted from the Oracle console on 2026-12-15
+     (instance `ivriir-queue` and boot volume state `Terminated`; `141.148.10.217` no longer
+     accepts TCP/22/HTTP); existing `vite-react-app` remains Running and untouched.
 3. Do not re-enable `QUEUE_DAEMON="1"` unless a replacement worker (e.g. Oracle A1 if capacity
    opens, or another always-on machine) is measured faster than the ~8 s Browser Run path. A1
    capacity is still unavailable; upgrading to PAYG is a user billing decision and avoids the
    Always Free idle-reclaim caveat. The VM setup below remains reproducible for that migration.
-4. If a daemon is ever enabled, failback is `QUEUE_DAEMON="0"` + `pnpm run deploy` (restores
-   Browser Run + GitHub `probe-queue.yml`). Check state with
-   `ssh -i ~/.ssh/ivriir-oracle ubuntu@141.148.10.217 'systemctl status ivriir-queue-worker'` and
-   verify `/v1/request` returns `delegated:false, dispatched:true`.
+4. If a daemon is ever enabled on a future VM, failback is `QUEUE_DAEMON="0"` + `pnpm run
+   deploy` (restores Browser Run + GitHub `probe-queue.yml`), and verify `/v1/request` returns
+   `delegated:false, dispatched:true`. The setup below remains reproducible for a future A1 or
+   other always-on host; the Oracle trial VM itself is gone.
 
 ### Standalone worker setup (reproducible)
 
