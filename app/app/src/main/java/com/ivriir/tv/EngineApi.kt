@@ -39,7 +39,6 @@ object EngineApi {
         val backend: String?,
         val state: String,
         val playable: Boolean,
-        val embedUrl: String,
         val hlsUrl: String?,
     )
 
@@ -449,7 +448,6 @@ object EngineApi {
         val options: List<PlayOption>,
         val hlsUrl: String?,
         val subtitles: List<Subtitle>,
-        val watchUrl: String?,
         val hlsReferer: String?,
         val hlsMimeType: String?,
         val candidates: List<Candidate>,
@@ -530,7 +528,7 @@ object EngineApi {
     /** Ranked play options for a title; the first playable one is what we auto-play. */
     fun playback(tmdbId: Int, type: String, season: Int = 1, episode: Int = 1): Playback {
         val json = getJson("/v1/play?id=$tmdbId&type=$type&season=$season&episode=$episode")
-        val arr = json.optJSONArray("options") ?: return Playback(emptyList(), null, emptyList(), null, null, null, emptyList())
+        val arr = json.optJSONArray("options") ?: return Playback(emptyList(), null, emptyList(), null, null, emptyList())
         val out = ArrayList<PlayOption>(arr.length())
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
@@ -540,7 +538,6 @@ object EngineApi {
                     backend = if (o.isNull("backend")) null else o.optString("backend"),
                     state = o.optString("state", "unknown"),
                     playable = o.optBoolean("playable", false),
-                    embedUrl = o.optString("embedUrl"),
                     hlsUrl = if (o.isNull("hlsUrl")) null else o.optString("hlsUrl").ifEmpty { null },
                 )
             )
@@ -596,7 +593,6 @@ object EngineApi {
             options = out,
             hlsUrl = if (json.isNull("hlsUrl")) null else json.optString("hlsUrl").ifEmpty { null },
             subtitles = liveSubs,
-            watchUrl = if (json.isNull("watchUrl")) null else json.optString("watchUrl").ifEmpty { null },
             hlsReferer = if (json.isNull("hlsReferer")) null else json.optString("hlsReferer").ifEmpty { null },
             hlsMimeType = if (json.isNull("hlsMimeType")) null else json.optString("hlsMimeType").ifEmpty { null },
             variants = variants,

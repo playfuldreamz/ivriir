@@ -299,8 +299,6 @@ class MainActivity : ComponentActivity() {
                                         episode = episode,
                                         poster = null,
                                         backdrop = null,
-                                        embedUrl = s.referer,
-                                        watchUrl = null,
                                         hlsUrl = s.url,
                                         hlsReferer = s.referer,
                                         hlsMimeType = "application/x-mpegURL",
@@ -396,8 +394,6 @@ private data class PlayRequest(
     val episode: Int,
     val poster: String?,
     val backdrop: String?,
-    val embedUrl: String,
-    val watchUrl: String?,
     val hlsUrl: String?,
     val hlsReferer: String?,
     val hlsMimeType: String?,
@@ -526,8 +522,6 @@ private fun App(
                     episode = qaEpisode,
                     poster = null,
                     backdrop = null,
-                    embedUrl = qaHls,
-                    watchUrl = null,
                     hlsUrl = qaHls,
                     hlsReferer = qaRef,
                     hlsMimeType = "application/x-mpegURL",
@@ -613,8 +607,6 @@ private fun App(
                                 episode = qaEpisode,
                                 poster = null,
                                 backdrop = null,
-                                embedUrl = best.embedUrl,
-                                watchUrl = pb.watchUrl,
                                 hlsUrl = pb.hlsUrl ?: best.hlsUrl,
                                 hlsReferer = pb.hlsReferer,
                                 hlsMimeType = pb.hlsMimeType,
@@ -2277,10 +2269,21 @@ private fun DetailScreen(
                         }
                         addAll(ranked)
                     }
-                    // For a series the fallback must be the embed (it carries the episode in its
-                    // query string); the provider's bare watch page would show S1E1 instead.
-                    val fallbackWatch = if (isTv) null else pb.watchUrl
                     val provider = if (direct != null) "vixsrc (device)" else (best?.provider ?: "source")
+                    // Native only: the old 7movies WebView fallback is dead (boot http 403) and is
+                    // removed from the app. If no native stream survived, stay on Detail with an
+                    // honest error instead of entering a zero-candidate Player screen.
+                    if (native == null && candidates.isEmpty()) {
+                        queued = null
+                        error = Str.noPlayableSource()
+                        startingPlayback = false
+                        android.util.Log.i(
+                            "IvriirDiag",
+                            "play unavailable tmdb=${item.tmdbId} type=${item.type} " +
+                                "season=$seasonNumber ep=$episodeNumber no native candidate",
+                        )
+                        return@launch
+                    }
                     onPlay(
                         PlayRequest(
                             tmdbId = item.tmdbId,
@@ -2291,8 +2294,6 @@ private fun DetailScreen(
                             episode = episodeNumber,
                             poster = item.poster,
                             backdrop = item.backdrop,
-                            embedUrl = best?.embedUrl ?: "",
-                            watchUrl = fallbackWatch,
                             hlsUrl = native,
                             hlsReferer = referer,
                             hlsMimeType = mime,
@@ -3209,6 +3210,10 @@ private fun SearchScreen(
                         }
                         addAll(opts.candidates)
                     }
+                    if (nativeUrl == null && candidates.isEmpty()) {
+                        error = Str.noPlayableSourceFor(item.title)
+                        return@launch
+                    }
                     onPlay(
                         PlayRequest(
                             tmdbId = item.tmdbId,
@@ -3219,8 +3224,6 @@ private fun SearchScreen(
                             episode = 1,
                             poster = item.poster,
                             backdrop = null,
-                            embedUrl = best.embedUrl,
-                            watchUrl = opts.watchUrl,
                             hlsUrl = nativeUrl,
                             hlsReferer = direct?.referer ?: opts.hlsReferer,
                             hlsMimeType = if (direct != null) "application/x-mpegURL" else opts.hlsMimeType,
@@ -3714,11 +3717,11 @@ private fun EngineApi.Item.asRowItem(): EngineApi.RowItem = EngineApi.RowItem(
     description = description,
 )
 
-@SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (EpisodeRef) -> Unit) {
-    // Native first (Media3 renders inside this activity - no external app, no Intent).
-    // Fall back to the vendor's WebView player only if the cached HLS URL fails.
+    // Native only (Media3 renders inside this activity - no external app, no Intent). The old
+    // 7movies WebView fallback is dead (boot http 403) and was removed; when no native candidate
+    // exists or every native attempt fails, an honest error panel replaces the player.
     // Fire TV's screensaver kicks in on inactivity and covers the video; hold the screen on
     // for as long as the player is composed.
     val view = LocalView.current
@@ -3794,7 +3797,9 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         }
     }
     var attempt by remember { mutableStateOf(0) }
-    var fallbackToWeb by remember { mutableStateOf(attempts.isEmpty()) }
+    // Non-null = no native source could play this request (initial empty candidates or every
+    // native rescue/attempt failed). Shown as an error panel; never routes to a WebView.
+    var playbackError by remember { mutableStateOf<String?>(null) }
     // Device-minted fallback (see onError): 0 = not tried, 1 = tried.
     var deviceTry by remember { mutableStateOf(0) }
     // vidfast is tried at most once per playback, and only when 4K is actually wanted: its mint
@@ -3958,7 +3963,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         return SwapPolicy.targetedIndex(attempts.size, extraCandidates.size)
     }
     var status by remember {
-        mutableStateOf(if (attempts.isEmpty()) Str.notCachedQueued else Str.buffering)
+        mutableStateOf(if (attempts.isEmpty()) Str.noPlayableSource() else Str.buffering)
     }
 
     /**
@@ -4448,34 +4453,11 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     }
 
     Column(Modifier.fillMaxSize().background(SG.bg)) {
-        // Native playback is full-bleed and the OSD owns all chrome. Only the WebView fallback
-        // keeps a strip, because the vendor page has no way back and no status of its own.
-        if (fallbackToWeb) {
-            Row(
-                modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp).background(SG.panel)
-                    .border(BorderStroke(1.dp, SG.line)).padding(horizontal = 18.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                SgLabel(Str.appName, color = SG.ink, size = 12, weight = FontWeight.Bold)
-                Spacer(Modifier.width(14.dp))
-                SgLabel(request.title, color = SG.ink, size = 10)
-                Spacer(Modifier.weight(1f))
-                SgLabel(status.uppercase(), size = 9, modifier = Modifier.sgLiveRegion())
-                Spacer(Modifier.width(14.dp))
-                SgLabel(
-                    // The provider shown must be the one ACTUALLY playing, so it is read from the
-                    // Candidate that is on screen right now.
-                    Str.via + " " + (allAttempts.getOrNull(attempt)?.backend ?: request.provider).uppercase(),
-                    size = 9,
-                )
-                Spacer(Modifier.width(14.dp))
-                SgLabel(Str.backExit, size = 9)
-            }
-        }
-
+        // Native playback is full-bleed and the OSD owns all chrome. With no native candidate or
+        // after every native attempt failed, the error panel below owns the screen.
         // The player fills the rest of the screen; the up-next card sits on top of it.
         Box(Modifier.weight(1f).fillMaxWidth()) {
-        if (!fallbackToWeb && attempt < allAttempts.size) {
+        if (playbackError == null && allAttempts.isNotEmpty() && attempt < allAttempts.size) {
             val current = allAttempts[attempt]
             NativePlayer(
                 hlsUrl = current.url,
@@ -4737,7 +4719,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                 status = Str.source4kFound((got.elapsedMs / 1000).toInt())
                             } else {
                                 status = Str.no4kAvailable(got.detail.take(60))
-                                fallbackToWeb = true
+                                playbackError = status
                             }
                         }
                     } else if (deviceTry == 0) {
@@ -4783,16 +4765,16 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                     status = Str.deviceSourceRetry
                                 } else {
                                     status = Str.nativeFailed(msg)
-                                    fallbackToWeb = true
+                                    playbackError = status
                                 }
                             } else {
                                 status = Str.nativeFailed(msg)
-                                fallbackToWeb = true
+                                playbackError = status
                             }
                         }
                     } else {
                         status = Str.nativeFailed(msg)
-                        fallbackToWeb = true
+                        playbackError = status
                     }
                 },
                 onEnded = {
@@ -4844,7 +4826,11 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 }
             }
         } else {
-            WebPlayer(request.watchUrl ?: request.embedUrl)
+            PlayerErrorPanel(
+                title = request.baseTitle,
+                subtitle = if (request.type == "tv") "S${request.season} E${request.episode}" else Str.film,
+                detail = playbackError ?: Str.noPlayableSource(),
+            )
         }
         }
     }
@@ -8201,29 +8187,41 @@ private fun currentAudioLanguage(player: ExoPlayer): String {
     return "?"
 }
 
-@SuppressLint("SetJavaScriptEnabled")
+/**
+ * Honest dead end for native-only playback: no dead 7movies WebView fallback. The old site's
+ * player is gone (boot http 403) and a WebView cannot offer our player chrome or exit. Shows the
+ * title, what failed and BACK = HOME (App's BackHandler returns to Home). A polite live region
+ * announces the failure once for TalkBack.
+ */
 @Composable
-private fun WebPlayer(embedUrl: String) {
-    AndroidView(
-        modifier = Modifier.fillMaxSize(),
-        factory = { ctx ->
-            WebView(ctx).apply {
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.databaseEnabled = true
-                settings.mediaPlaybackRequiresUserGesture = false
-                settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                settings.loadWithOverviewMode = true
-                settings.useWideViewPort = true
-                settings.userAgentString =
-                    "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) AppleWebKit/537.36 " +
-                    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                webViewClient = WebViewClient()
-                loadUrl(
-                    embedUrl,
-                    mapOf("Referer" to "https://7movies.ws/", "Origin" to "https://7movies.ws"),
-                )
+private fun PlayerErrorPanel(title: String, subtitle: String, detail: String) {
+    Box(
+        Modifier.fillMaxSize().background(SG.bg).padding(42.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            Modifier.widthIn(max = 860.dp).border(1.dp, SG.line).background(SG.panel)
+                .sgLive("Playback unavailable. $title. $detail")
+                .padding(horizontal = 30.dp, vertical = 24.dp),
+        ) {
+            SgLabel(Str.playbackUnavailable, color = SG.amber, size = ST.meta)
+            Spacer(Modifier.height(10.dp))
+            Text(
+                title,
+                color = SG.ink,
+                fontSize = ST.display.sp,
+                lineHeight = (ST.display + 2).sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (subtitle.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                SgLabel(subtitle, color = SG.muted, size = ST.micro)
             }
-        },
-    )
+            Spacer(Modifier.height(16.dp))
+            SgLabel(detail.uppercase(), color = SG.signal, size = ST.label, maxLines = 3)
+            Spacer(Modifier.height(18.dp))
+            SgLabel(Str.backHome, color = SG.muted, size = ST.micro)
+        }
+    }
 }

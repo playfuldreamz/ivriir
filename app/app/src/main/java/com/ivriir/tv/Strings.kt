@@ -324,12 +324,13 @@ internal object Str {
     const val codecHevcTag = " HEVC"
     const val codecAv1Tag = " AV1"
     const val codecAvcTag = " AVC"
-    // Player fallback statuses (WebView strip / logs).
+    // Player statuses (logs / error panel) - native only; the dead 7movies WebView fallback is gone.
+    const val playbackUnavailable = "PLAYBACK UNAVAILABLE"
     fun source4kFound(seconds: Int): String = "4K source found (${seconds}s) - playing..."
     const val cachedFailedResolving = "cached source failed - resolving on this device..."
     const val resolving4k = "Resolving 4K (~12s)..."
-    fun nativeFailed(message: String): String = "native failed ($message) - fallback player"
-    fun no4kAvailable(detail: String): String = "4K unavailable ($detail) - fallback player"
+    fun nativeFailed(message: String): String = "playback failed ($message)"
+    fun no4kAvailable(detail: String): String = "4K unavailable ($detail)"
     const val deviceSourceRetry = "device source found - retrying natively..."
     const val sourceFoundPlaying = "source found - playing..."
     fun sourceFoundSec(seconds: Int): String = "source found (${seconds}s) - playing..."
@@ -341,7 +342,7 @@ internal object Str {
     const val sourceFailedNext = "source failed - trying next backend..."
     fun settleUnavailable(playing: String, target: String): String =
         "Playing $playing - $target is not available on this source"
-    const val notCachedQueued = "not cached yet - queued - fallback player"
+    const val notCachedQueued = "not cached yet - queued"
     const val buffering = "buffering..."
     const val fallbackPlayer = "fallback player"
 

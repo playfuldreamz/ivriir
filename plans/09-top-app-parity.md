@@ -308,7 +308,28 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   5/5 OK; `py_compile` OK. Emulator-only + no UHD decoder (4K is TV sign-off evidence); TV
   AFTMM untouched on gk107. `qa/p6_breadth.py` + `qa/P6-BREADTH.md` tracked via .gitignore
   negations and qa/README section.
-- Next queue: 7movies fallback; G6 follow-ups (self-hosted runner / `requestTitle` on search,
-  parked WebView memory/release policy, vixsrc token reuse). Remaining TV-only gaps: G4 kids/PIN
-  flows re-run on hardware (clean data), G5 subtitle/audio menu depth on TV, G7 TalkBack on a
-  device that has it; install gk108 on next TV pass.
+- Dead 7movies WebView fallback removed (2026-12-15, gk109, emulator-5554): PlayerScreen no longer
+  renders `WebPlayer(request.watchUrl ?: request.embedUrl)` (7movies watch page boot http 403); the
+  `WebPlayer` composable, `fallbackToWeb` routing, `PlayRequest.embedUrl/watchUrl`, and client
+  `EngineApi.PlayOption.embedUrl` / `Playback.watchUrl` are gone (engine `/v1/play` still emits the
+  legacy fields for other clients, untouched/no deploy). New `PlayerErrorPanel` (Signal Guide card:
+  PLAYBACK UNAVAILABLE, title, kind, reason, BACK = HOME, polite `sgLive` description) shows when
+  `allAttempts` is empty or native onError/rescue exhausts all try/fallback paths; BACK returns Home.
+  Detail `start()` now guards `native == null && candidates.isEmpty()` after queue/retry, sets
+  `error = noPlayableSource`, `startingPlayback = false`, logs `play unavailable tmdb=... type=...
+  season=... ep=... no native candidate`, and stays on Detail (no `nav play`, no zero-candidate
+  Player); Search `play()` mirrors the guard. Strings drop "fallback player" from nativeFailed/
+  no4kAvailable; added `playbackUnavailable`. Verified emulator-5554 gk109: tmdb 680 zero-candidate
+  diagnostic -> error panel `Playback unavailable. tmdb:680. no playable source` + BACK -> Home, no
+  WebView/FATAL/7movies; unreachable qaHls URL -> native failure panel with reason + BACK -> Home;
+  tv 259166 Detail autoStart (`--ei detail 1 --ei startAt 1000`) -> `play tap`, `detail vixsrc
+  hit=false`, `resolve queued`, 20 s later `play unavailable ... no native candidate`, no `nav play`,
+  stays Detail; normal real flow Search -> Detail 1399 -> PLAY -> OSD shows PLAYING 1080P
+  VIDFAST-DIRECT BUF HEALTHY, `player attempt=0 ... state=3 rend=1920x1080`, no regression. Reports
+  `design/polish-2026-12-15-remove-web-fallback.md`,
+  `design/visual-proof-2026-12-15-remove-web-fallback.md` (strict validator PASS). Emulator-only;
+  TV AFTMM still gk107 (not touched; install gk109 on next TV pass). Build `assembleRelease` exit 0.
+- Next queue: G6 follow-ups (self-hosted runner / `requestTitle` on search, parked WebView
+  memory/release policy, vixsrc token reuse). Remaining TV-only gaps: G4 kids/PIN flows re-run on
+  hardware (clean data), G5 subtitle/audio menu depth on TV, G7 TalkBack on a device that has it;
+  install gk109 on next TV pass.
