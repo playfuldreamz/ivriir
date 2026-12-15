@@ -14,6 +14,12 @@ database_id = "4daa207a-9779-459f-a13e-6e4f9ee788a0"
 [browser]
 binding = "BROWSER"
 
+[vars]
+# "1" = the standalone Oracle queue worker (probe.py --queue-loop) polls /v1/queue every 5 s;
+# /v1/request skips Browser Run + GitHub dispatch so there is one queue consumer. Set "0" to fall
+# back to Browser Run + probe-queue.yml if the VM is offline.
+QUEUE_DAEMON = "1"
+
 [triggers]
 # Every 30 min. A run takes ~6.5 min, and the stream cache has a 12 h TTL, so 15-minute
 # refreshes just queued runs behind each other (the workflow's `probe` concurrency group

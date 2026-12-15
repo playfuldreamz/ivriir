@@ -519,8 +519,9 @@ BACKEND_CANARIES = [
 # outer cap KILLED valid browser resolves before the page could finish - the likely reason the
 # queue answered "no stream" from CI for a title the host resolves in 5 s (measured 2026-12-11,
 # tmdb 238). 40 s sits above the browser timeout plus media verification; the queue's own
-# 240 s budget still bounds a run.
-BACKEND_TIMEOUT_S = 40.0
+# 240 s budget still bounds a run. A slow free VM (Oracle E2.1.Micro) can override this with
+# IVRIIR_BACKEND_TIMEOUT=55; GitHub Actions keeps the 40 s default.
+BACKEND_TIMEOUT_S = float(os.environ.get("IVRIIR_BACKEND_TIMEOUT", "40.0"))
 
 
 def run_backends(

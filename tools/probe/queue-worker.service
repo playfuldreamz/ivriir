@@ -9,6 +9,12 @@ User=ivriir
 Group=ivriir
 WorkingDirectory=/opt/ivriir/tools/probe
 Environment=PYTHONDONTWRITEBYTECODE=1
+# ProtectHome hides the real home; Chrome needs a writable HOME for its temp profile.
+Environment=HOME=/tmp
+Environment=NODE_BIN=/usr/local/bin/node
+Environment=CHROME_PATH=/usr/bin/google-chrome-stable
+# E2.1.Micro's 1/8 OCPU baseline needs more headroom than a GitHub runner for the 1080p resolve.
+Environment=IVRIIR_BACKEND_TIMEOUT=55
 EnvironmentFile=/etc/ivriir-queue.env
 ExecStart=/opt/ivriir/venv/bin/python probe.py --queue-loop --poll-seconds 5
 Restart=always

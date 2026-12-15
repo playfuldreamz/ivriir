@@ -53,7 +53,9 @@ const NOT_MEDIA_RE = /\.vfm(\?|$)|\.vfs(\?|$)|\/_protection\//i;
   const browser = await puppeteer.launch({
     executablePath,
     headless: 'new',
-    args: ['--no-sandbox', '--disable-dev-shm-usage', '--mute-audio', '--autoplay-policy=no-user-gesture-required'],
+    // --disable-gpu: headless Chrome otherwise initialises SwiftShader software GL on CPU-only
+    // hosts (Oracle E2.1.Micro measured cinesrc 70s -> 24s; GitHub runners get the same saving).
+    args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--mute-audio', '--autoplay-policy=no-user-gesture-required'],
   });
 
   let result = null;

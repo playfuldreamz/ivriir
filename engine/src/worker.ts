@@ -18,6 +18,9 @@ interface Env {
   TMDB_API_KEY?: string
   /** GitHub token used to dispatch the probe workflow (set with `wrangler secret put GITHUB_TOKEN`). */
   GITHUB_TOKEN?: string
+  /** "1" when the standalone queue worker (`probe.py --queue-loop`) is online: `/v1/request`
+   * delegates new rows to `/v1/queue` polling instead of Browser Run + GitHub workflow dispatch. */
+  QUEUE_DAEMON?: string
   /** Cloudflare Browser Run binding (headless Chrome for on-demand resolution). */
   BROWSER: Fetcher
 }
@@ -2218,7 +2221,10 @@ export default {
         .run()
       // Browser Run first: a real Chromium on Cloudflare, no GitHub round trip. On a failed
       // launch/capture (quota, rate limit, provider block) fall back to the queue workflow.
-      if (!hasLiveStream) {
+      // With QUEUE_DAEMON=1 an always-on queue worker polls /v1/queue every 5 s, so skip both
+      // Browser Run and the GitHub dispatch to keep one consumer (no duplicate resolves/attempts).
+      const delegated = !hasLiveStream && env.QUEUE_DAEMON === '1'
+      if (!hasLiveStream && !delegated) {
         ctx.waitUntil(
           (async () => {
             const got = await resolveWithBrowser(env, tmdbId, type, season, episode)
@@ -2232,7 +2238,8 @@ export default {
       }
       return json({
         queued: true,
-        dispatched: !hasLiveStream,
+        dispatched: !hasLiveStream && !delegated,
+        delegated,
         season,
         episode,
         alreadyResolved: hasLiveStream,
