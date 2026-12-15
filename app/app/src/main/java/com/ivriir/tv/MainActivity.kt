@@ -4720,6 +4720,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                     val direct = withContext(Dispatchers.IO) {
                                         VixsrcDirect.resolve(
                                             request.tmdbId, request.type, request.season, request.episode,
+                                            force = true,
                                         )
                                     }
                                     if (direct != null) {
@@ -4783,6 +4784,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             val direct = withContext(Dispatchers.IO) {
                                 VixsrcDirect.resolve(
                                     request.tmdbId, request.type, request.season, request.episode,
+                                    force = true,
                                 )
                             }
                             if (direct != null) {

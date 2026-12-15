@@ -367,4 +367,25 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
     Micro VM remains a spare; do not re-enable delegation unless a worker beats ~8 s. A1 capacity
     still unavailable; PAYG upgrade is a user billing decision; Always Free idle-reclaim caveat.
 - Parked WebView memory/release policy (2026-12-15, gk111, emulator + AFTMM hardware check): `VidfastDirect` now destroys the parked vidfast WebView on Activity `onStop` (`ui_stopped`), on `onTrimMemory(level >= TRIM_MEMORY_RUNNING_MODERATE)` (`trim_memory_<level>`), on `onLowMemory`, on Activity `onDestroy` (`explicit`), and after a **30-minute idle timeout** with no mint (QA diagnostic `--ei webviewIdleMs` override, logged in diag extras; normal flow unaffected). `activeMints` tracks in-flight captures: a lifecycle/trim release during a mint is deferred (`vidfast release deferred reason=... active=N`) until that mint's cleanup so the capture is never broken; cleanup schedules the idle timer only when no mints remain; `warmed` becomes false after release and `WebViewPrewarm` exposes `releaseIfIdle`/QA override. Verified emulator-5554 gk111 (`assembleRelease` exit 0): Search "goodfellas" -> `premint done top=2160p dt=9319ms` -> 10 s QA idle -> `vidfast release reason=idle_timeout (parked WebView destroyed)`; same process new search "se7en" recreated WebView (`vidfast warm: webview ready`) -> `premint done top=2160p dt=6491ms`; Search "forrest gump" parked PSS app 88,788 KB + WebView sandbox 54,215 KB (~143 MB sum) -> `am send-trim-memory ... 10` -> `vidfast release reason=trim_memory_10`, sandbox process gone, app 89,890 KB (~53 MB process sum freed); trim during active mint -> `vidfast release deferred reason=trim_memory_10 active=1` then release and `premint done top=2160p dt=6536ms`; HOME background -> release `trim_memory_20` and sandbox gone; no FATAL. TV AFTMM (Fire OS 7.1.2/API25) gk111: normal Home launch/state preserved; targeted diagnostic Search with `webviewIdleMs=15000` -> `premint done tmdb=274 top=2160p dt=12039ms`, `vidfast release reason=idle_timeout` ~15 s after capture, no FATAL; TV restored to Home normal main profile. TV hardware PSS was noisy/not isolated (Home baseline 75,682 KB, parked app 102,956 KB, post-release Search app 113,916 KB incl. Search UI/image cache); emulator process-sum drop is the clean memory evidence, TV confirms Fire OS create/destroy lifecycle + no crash. TV check used diagnostic Search launch (not acceptance flow), no data clear.
-- Next queue: vixsrc token reuse; optional Oracle cleanup (delete spare `ivriir-queue` VM once user signs in ? currently disabled/inactive ? or retry A1/PAYG only if faster queue than Browser Run ~8 s is wanted). Remaining TV-only gaps: G4 kids/PIN flows and G5 subtitle/audio menu depth not re-run on hardware, G7 TalkBack unavailable on Fire OS; TV AFTMM now on gk111, emulator clean/reset at gk111.
+- vixsrc token reuse (2026-12-15, gk112, emulator-5554): `VixsrcDirect` now keeps an in-memory LRU
+  (16 entries) keyed `(tmdbId,type,season,episode)` with `Stream.expiresAtMs` parsed from the embed
+  page's `masterPlaylist.expires`, reusing a token while `expiresAtMs - now > 5 min` skew. Concurrent
+  resolves for the same episode are single-flight (`inFlight` + `CountDownLatch`) so Detail/PLAY
+  share one mint; LRU evicts stale entries. `resolve(..., force=true)` bypasses/invalidates the
+  cache and is used by PlayerScreen's watchdog stall rescue and onError device-source fallback so a
+  token that just failed/stalled is re-minted instead of replayed. Logs `vixsrc mint tmdb=... top=...
+  ms=... ttl_s=... force=...` and `vixsrc cache hit tmdb=... top=... ttl_s=...` on `IvriirDiag`.
+  Measured live: API `src` token expires ~10s but embed playlist token `expires` is ~60 days
+  (5,184,000s) and the playlist stayed 200 after 15s; fresh mint ~788-958ms. Verified emulator-5554
+  gk112 (`assembleRelease` exit 0): real flow Search "interstellar" -> Detail 157336 (vixsrc 720)
+  logged `vixsrc mint ... top=720 ms=958 ttl_s=5184002` + `detail vixsrc hit=true ms=983`; PLAY
+  logged `vixsrc cache hit ... ttl_s=5183985` (~1ms reuse instead of ~0.96s re-mint) and played
+  (pref 720 flow with no premint: Detail mint `ms=788 ttl_s=5184002`, PLAY cache hit
+  `ttl_s=5183994`, `player attempt=0 backend=vixsrc-direct state=2->3 rend=1280x534
+  firstFrame ttffMs=2902`); no FATAL. Emulator reset clean; TV remains gk111 (not touched; install
+  gk112 on next TV pass).
+- Next queue: TV-only gaps (G4 kids/PIN flows and G5 subtitle/audio menu depth on hardware, G7
+  TalkBack unavailable on Fire OS) and install gk112 on next TV pass. Optional Oracle cleanup:
+  spare `ivriir-queue` micro still exists but service disabled/inactive ? delete once user signs in
+  (or retry A1/PAYG only if faster queue than Browser Run ~8s is wanted). No remaining G6 product
+  follow-ups.
