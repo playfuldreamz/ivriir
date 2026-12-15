@@ -75,21 +75,21 @@ fun UpdatePrompt(
             .padding(horizontal = 32.dp, vertical = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        SgLabel("UPDATE AVAILABLE", color = SG.signal, size = ST.meta)
+        SgLabel(Str.updateAvailable, color = SG.signal, size = ST.meta)
         Text(
-            "Update to $versionName",
+            Str.updateTo(versionName),
             color = SG.ink,
             fontSize = ST.display.sp,
             letterSpacing = (-0.5).sp,
         )
-        val sub = buildString {
-            if (size != null && size > 0) append("${size / 1024 / 1024} MB  \u00b7  ")
-            append("downloads, then the TV installer opens")
-        }
-        Text(sub, color = SG.muted, fontSize = ST.body.sp)
+        Text(
+            Str.updateSubtitle(size?.takeIf { it > 0 }?.let { it / 1024 / 1024 }),
+            color = SG.muted,
+            fontSize = ST.body.sp,
+        )
         if (percent != null) {
             Text(
-                "Downloading $percent%",
+                Str.downloading(percent),
                 color = SG.signal,
                 fontSize = ST.value.sp,
                 fontFamily = FontFamily.Monospace,
@@ -111,12 +111,12 @@ fun UpdatePrompt(
         Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
             SgPrimaryButton(
-                label = "UPDATE NOW",
+                label = Str.updateNow,
                 onClick = onUpdate,
                 focusRequester = first,
                 onFocused = { held = it },
             )
-            SgButton("LATER", onClick = onLater)
+            SgButton(Str.later, onClick = onLater)
         }
     }
 }

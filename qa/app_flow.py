@@ -599,10 +599,17 @@ def wait_for_play(r: Runner, timeout_s: float = 45) -> None:
     A 1080-ladder title pre-mints vidfast 4K on Detail (12-26 s), so the button reads
     `… LOADING QUALITY` and is inert until the mint settles. Pressing early sends the ENTER to
     the rail and opens Home instead (measured 2026-12-11: 424 -> Home -> The Odyssey).
+    G7: the primary button is one accessible Button node whose TalkBack label drops the ▶ glyph
+    (`content-desc="PLAY S1 E1"`, enabled=true when armed); older builds keep the text label.
     """
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        if any(t.strip().startswith("\u25b6") for t in r.texts()):
+        xml = r.dump()
+        legacy = any(
+            t.strip().startswith("\u25b6") for t in re.findall(r'text="([^"]+)"', xml)
+        )
+        a11y = re.search(r'<node[^>]*content-desc="PLAY[^"]*"[^>]*enabled="true"', xml)
+        if legacy or a11y:
             break
         time.sleep(0.5)
     # The label can appear before the focus request lands on the TV (the button is enabled a frame

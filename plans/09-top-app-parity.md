@@ -201,4 +201,45 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
     WebView costs ~55 MB PSS (emulator: 54 MB search → 108 MB after a mint, 198 MB during vidfast
     playback; TV 4K playback 188 MB PSS) and stays for the session. No new UI/design surface →
     commit carries `Design-Exemption: non-visual`.
-- G7: pending. Next: **G7 Accessibility + localisation polish**.
+- G7: **done** (2026-12-15). New `Strings.kt` (`internal object Str`) centralises all UI copy
+  (uppercase rail/pill/menu/footer tokens, prose strings, spoken-description builders) and keeps
+  log-only quality labels parse-compatible; new `A11y.kt` (`spokenLabel`, `sgA11y`, `sgClearA11y`
+  with role/selected/state/disabled/testTag/click, `sgLive`, `sgA11yText`, `sgLiveRegion`,
+  `sgDecorative`). Semantics: rail items Role.Tab + selected/click; SgButton/SgPrimaryButton
+  role+label; PosterCard rich label + testTag; Search field contentDescription, recent/clear rows,
+  accessible result rows (visible Text retained for QA geometry); Detail pills/blocked live region/
+  resume toggle/CAST/episode rows; Profile card/avatar/Kids switch/PIN keys; Player surface Button
+  content-desc (title/episode, state, quality/backend/buffer, OK hint), one polite live region above
+  the AndroidView, transport pills as Buttons, menu rows selected/checkable, footer keeps text +
+  spoken sentence; TalkBack gets real Compose focus on pills/menu rows (row handler walks pills
+  0..5, outer Box lets arrows pass, ENTER selects row; logs `tb pill focus index=...`,
+  `tb pill right from=.. to=.. ok=true`); OSD confirms OK key-up consumed (no double activation).
+  Larger text: tested font_scale 1.0/1.3/2.0 on emulator-5554 (API 28). Fixes: rail widens at
+  >1.15 and footer pads tighten at 2.0; Home returns to scroll 0 after initial focus; Detail compact
+  header at >1.25 (2-line synopsis cap, 8 dp padding) + always scrollTo(0) keeps title/pills/PLAY
+  on screen; OSD transport + footer FlowRow; quality menu 460 dp/300 dp height at >1.25 so rows stay
+  one line; Profiles card responsive width and editor/PIN replace the grid while open; font_scale
+  logged (`ui fontScale=... density=...`). Evidence (emulator gk107 final): 2.0 screenshots
+  `qa/runs/g7-font2-home-fixed.png`, `g7-font2-results.png`, `g7-font2-detail-fixed.png`,
+  `g7-font2-player-osd-fixed.png`, `g7-font2-quality-menu-fixed.png`, `g7-font2-profiles-fixed.png`,
+  `g7-font2-profile-editor-fixed.png`, `g7-font2-pinpad-fixed.png`; 1.3 `qa/runs/g7-font13-*.png`;
+  1.0 `qa/runs/g7-font10-*.png`, `g7-final-player-osd.png`; TalkBack focus dumps
+  `qa/runs/g7-tb-*.xml`, final pill focus `qa/runs/g7-tb-final-pills.png` + `.xml` (focused node
+  "Forward 10 seconds", log pill focus 0->1->2); baseline before `g7-before-font2-search.png`,
+  `g7-before-font2-detail.png`. Normal-mode gk107 re-check: Search "game of thrones" 20 results ->
+  Detail 1399 -> PLAY premint hit top=2160p, firstFrame ttffMs=2250, OSD DOWN -> Quality menu pick
+  480p (`quality pick index=4`, `apply done want=480 rend=480 dt=1092ms`) -> Auto pick index=0.
+  QA harness: `qa/app_flow.py` `wait_for_play` accepts accessible `PLAY...` desc; `qa/smoke_check.py`
+  quality rows case-insensitive + PLAY text/content-desc; `qa/harness.py` `_geom` filters to poster
+  card boxes; `python qa/test_nav.py` Ran 5 OK; py_compile OK. Reports
+  `design/polish-2026-12-15-accessibility-localisation.md`,
+  `design/visual-proof-2026-12-15-accessibility-localisation.md` (strict validator PASS).
+  Gaps: emulator-only (TV AFTMM still gk89/G6; TV sign-off for G1-G7 pending); TalkBack speech audio
+  not captured, Search field focused EditText node has empty content-desc while its child/wrapper
+  View carries "Search field. Type a title." (exact spoken wording unverified); 2-line synopsis cap
+  at 2.0 is a deliberate large-text trade-off; 1920x1080 only. Commit carries
+  `Design-Study: ivriir-player`.
+- Next queue: TV AFTMM sign-off pass for G1-G7 (installs the G7 build, re-runs real flows and the
+  large-text check on hardware); quiet resolve-effect cancellation / duplicate `/v1/request`;
+  P6 breadth table; 7movies fallback; G6 follow-ups (self-hosted runner / `requestTitle` on search,
+  parked WebView memory/release policy, vixsrc token reuse).

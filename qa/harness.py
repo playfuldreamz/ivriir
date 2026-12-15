@@ -284,7 +284,13 @@ def _geom(xml):
         fb = tuple(int(m.group(i)) for i in range(1, 5))
     xs = []
     for c in re.finditer(r'content-desc="[^"]+"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml):
-        xs.append((int(c.group(1)) + int(c.group(3))) // 2)
+        x1, y1, x2, y2 = (int(c.group(i)) for i in (1, 2, 3, 4))
+        # G7 gave the rail, top-bar buttons and hero actions content-desc too. Only the poster
+        # cards feed the pitch: content area (left of the rail), card-width boxes, at least 100 px
+        # tall (excludes the wide, short action buttons).
+        if x2 > 1450 or (x2 - x1) > 230 or (y2 - y1) < 100:
+            continue
+        xs.append((x1 + x2) // 2)
     return fb, sorted(xs)
 
 

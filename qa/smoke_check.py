@@ -49,7 +49,8 @@ def percentages(dev, shots):
 
 
 def _rows(dev):
-    return re.findall(r'text="((?:Auto|\d+p)[^"]*)"', dump_xml(dev))
+    # G7 renders menu rows in the uppercase label voice; older builds are mixed case.
+    return re.findall(r'text="((?:Auto|\d+p)[^"]*)"', dump_xml(dev), re.I)
 
 
 def pick_quality(dev, height):
@@ -64,14 +65,14 @@ def pick_quality(dev, height):
     so it is clamped to the top before counting down.
     """
     rows = _rows(dev)
-    if not any(r.startswith(f"{height}p") for r in rows) and not any(r.startswith("Auto") for r in rows):
+    if not any(r.lower().startswith(f"{height}p") for r in rows) and not any(r.lower().startswith("auto") for r in rows):
         rows = []
         for _ in range(3):                  # not open yet: raise bar, focus Quality, open list
             dev.key(20, 900); dev.key(22, 400); dev.key(23, 900)
             rows = _rows(dev)
             if rows:
                 break
-    idx = next((i for i, t in enumerate(rows) if t.startswith(f"{height}p")), None)
+    idx = next((i for i, t in enumerate(rows) if t.lower().startswith(f"{height}p")), None)
     if idx is None:
         return False, rows
     for _ in range(len(rows)):
@@ -137,7 +138,7 @@ def main():
             dev.key(22, 250)
         dev.key(23, 1600); time.sleep(5)    # open Detail, or straight to playback on a resume card
         xml = dump_xml(dev)
-        if 'text="PLAY"' in xml:
+        if re.search(r'(?:text|content-desc)="PLAY(?: [^"]*)?"', xml):
             dev.key(23, 1600); time.sleep(7)
         chosen, rows = pick_quality(dev, 1080)
         s.notes.append(f"try {attempt+1} ladder: {[r.split(' ')[0] for r in rows]}")
@@ -246,7 +247,7 @@ def main():
     launch_home(dev)
     dev.key(23, 1600); time.sleep(6)
     xml = dump_xml(dev)
-    if 'text="PLAY"' in xml:
+    if re.search(r'(?:text|content-desc)="PLAY(?: [^"]*)?"', xml):
         dev.key(23, 1600)
     got = None
     for _ in range(20):                     # up to ~60 s to reach video
