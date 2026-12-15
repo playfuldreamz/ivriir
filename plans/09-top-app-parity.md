@@ -508,10 +508,16 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   35 s (`g17-quality-fix720-playing.png`: OSD `QUALITY 720P`, `PLAYING ? 720P ? VIXSRC-DIRECT ?
   BUF HEALTHY`); no loop, no Ivriir FATAL. cinesrc's 720 variant remains source-side HTTP 530.
   TV AFTMM updated to gk115 via install -r (Home main YOU, 5 Continue unchanged, only YOU, PIN
-  off; no TV playback test for this fix). Remaining gaps: TV TEEN playback not run
-  (switch/Home/Search/Detail done); exact embedded-label match on second multi-track source;
-  cinesrc 720 variant dead CDN-side (client rescues once); G7 TalkBack unavailable on Fire OS;
-  G5 AD/SDH source-bound; plan 10 Phase 0.
+  off; no TV playback test for the 720 fix itself). **TV TEEN playback verified 2026-12-15:**
+  created TEEN, switched (`profile switch ... cap=pg13`), Search bluey -> Bluey Detail TV-Y ->
+  PLAY S1E1 real flow (`player attempt=0 backend=vixsrc-direct ... state=3 rend=1280x720` pos
+  33.6 s) -> TEEN Home Continue `Bluey S1E1 7% 6:43` + `BECAUSE YOU WATCHED BLUEY`; switched
+  main -> original 5 Continue entries unchanged; deleted TEEN (`profile purge ... keys=1`,
+  `remaining=1`), Home main YOU restored; no TV FATAL/ANR (`tv-g17-03-teen-continue.png`).
+  Remaining gaps: exact embedded-label match on second multi-track source; cinesrc 720 variant
+  dead CDN-side (client rescues once); subtitle-sync Phase 0 embedded-track capture + labels +
+  full-runtime sweep; G7 TalkBack unavailable on Fire OS; G5 AD/SDH source-bound; plan 10
+  Phase 1/licensing.
 
 - Subtitle-sync Phase 0 baseline harness v0 (2026-12-15): new `tools/subtitle_sync/`
   (`baseline.py`, `canary.json` 25 titles, `requirements.txt`, `README.md`, `test_baseline.py`
