@@ -562,3 +562,19 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   passed (adds calibration and offline WAV+VTT end-to-end); README/PHASE0_BASELINE updated.
   Embedded vixsrc auto-capture, populated labels/full-runtime 25-title sweep and licensing review
   remain open.
+
+- D1 history deploy + Dec 15 analytics + PHM check (2026-12-15/16 UTC): explicit user
+  "fire away" -> applied `engine/migrations/009-history-normalize-retention.sql` to remote D1
+  (wrangler: changes=23411, rows_written=46812, size 6,070,272 B) and deployed Worker version
+  `f853294f-9852-4949-b651-853c99267b02`. Verified remote: iso_probe=0, iso_backend=0,
+  iso_streams=0 (total probe 37,085 / backend 2,961); old (>30d) rows 0; live `/v1/registry` ok,
+  `/v1/play?id=603` options=2 cands=2 subs=1; `QUEUE_DAEMON=0` preserved. Full-day Dec 15 UTC
+  `ivriir` D1 analytics (GraphQL, at 23:58 UTC): **588,317 rows_read / 14,901 rows_written**
+  (~11.8% of 5M cap; Dec 14 4,626,613) - index fix holding, normalization/retention live.
+  Project Hail Mary (687163): live `/v1/play` now returns 0 candidates/options playable=false
+  (old 1-cached-candidate no-load defect no longer reproducible; close unless recached).
+  Broad Phase 0 attempt (10 cached canary titles, 300 s clips): 603 subtitle URL returned 404
+  this run; 7 measured (2 fail: 27205 piecewise slope -258 ms/min p95 365 ms; 238 piecewise
+  slope +426 ms/min p95 1231 ms; 5 insufficient incl. 157336 offset +238 ms p95 58 ms matched
+  .492; 155/550 low-match; 680/278/13/1399 piecewise/large offsets); confirms need for labelled
+  ground truth, embedded-track capture and robust cinesrc/edition checks before Phase 1.
