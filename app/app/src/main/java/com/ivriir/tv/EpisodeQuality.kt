@@ -14,18 +14,32 @@ data class EpisodeQuality(
     val topRung: Int = 0,
     val source: String = "",
     val failed: Boolean = false,
+    /**
+     * Highest rung THIS device can decode. The tile shows source existence AND device
+     * playability: a 4K source on a 1080p-capped emulator must not show a ✓4K check while the
+     * player and quality picker correctly cap at 1080p.
+     */
+    val deviceCapRung: Int = 2160,
 ) {
-    val has720: Boolean get() = !checking && topRung >= 720
-    val has1080: Boolean get() = !checking && topRung >= 1080
-    val has4k: Boolean get() = !checking && topRung >= 2160
+    val has720: Boolean get() = has(720)
+    val has1080: Boolean get() = has(1080)
+    val has4k: Boolean get() = has(2160)
 
-    fun has(rung: Int): Boolean = !checking && topRung >= rung
+    fun has(rung: Int): Boolean =
+        !checking && topRung >= rung && deviceCapRung >= rung
 
     companion object {
-        fun checking() = EpisodeQuality(checking = true)
-        fun ready(topRung: Int, source: String = "") =
-            EpisodeQuality(checking = false, topRung = topRung, source = source)
-        fun failed() = EpisodeQuality(checking = false, failed = true)
+        fun checking(deviceCapRung: Int = 2160) =
+            EpisodeQuality(checking = true, deviceCapRung = deviceCapRung)
+        fun ready(topRung: Int, source: String = "", deviceCapRung: Int = 2160) =
+            EpisodeQuality(
+                checking = false,
+                topRung = topRung,
+                source = source,
+                deviceCapRung = deviceCapRung,
+            )
+        fun failed(deviceCapRung: Int = 2160) =
+            EpisodeQuality(checking = false, failed = true, deviceCapRung = deviceCapRung)
     }
 }
 

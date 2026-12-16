@@ -17,15 +17,28 @@ class EpisodeQualityPolicyTest {
     }
 
     @Test
-    fun `source capability lights every rung at or below top`() {
-        val q = EpisodeQuality.ready(2160, "vidfast")
-        assertTrue(q.has720)
-        assertTrue(q.has1080)
-        assertTrue(q.has4k)
-        val only720 = EpisodeQuality.ready(720, "vixsrc")
+    fun `source capability lights rungs only when device can decode them`() {
+        val tv = EpisodeQuality.ready(2160, "vidfast", deviceCapRung = 2160)
+        assertTrue(tv.has720)
+        assertTrue(tv.has1080)
+        assertTrue(tv.has4k)
+        val emulator = EpisodeQuality.ready(2160, "vidfast", deviceCapRung = 1080)
+        assertTrue(emulator.has720)
+        assertTrue(emulator.has1080)
+        assertFalse(emulator.has4k)
+        val only720 = EpisodeQuality.ready(720, "vixsrc", deviceCapRung = 2160)
         assertTrue(only720.has720)
         assertFalse(only720.has1080)
         assertFalse(only720.has4k)
+    }
+
+    @Test
+    fun `checking episode with device cap still hides checks`() {
+        val q = EpisodeQuality.checking(deviceCapRung = 1080)
+        assertTrue(q.checking)
+        assertFalse(q.has720)
+        assertFalse(q.has1080)
+        assertFalse(q.has4k)
     }
 
     @Test

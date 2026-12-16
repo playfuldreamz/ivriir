@@ -1832,12 +1832,15 @@ private fun DetailScreen(
             (1..s.episodes.coerceAtLeast(0)).map { s.number to it }
         }.distinct()
         if (all.isEmpty()) return@LaunchedEffect
+        val deviceCapRung = QualityMenuPolicy.deviceCapRung(
+            DeviceCapabilities.supportsUhd24("video/avc") ||
+                DeviceCapabilities.supportsUhd24("video/hevc"),
+        )
+        val device4k = deviceCapRung >= 2160
         all.forEach { (s, e) ->
-            episodeQualities[episodeQualityKey(s, e)] = EpisodeQuality.checking()
+            episodeQualities[episodeQualityKey(s, e)] = EpisodeQuality.checking(deviceCapRung)
         }
         val activity = ctx.findActivity() ?: return@LaunchedEffect
-        val device4k = DeviceCapabilities.supportsUhd24("video/avc") ||
-            DeviceCapabilities.supportsUhd24("video/hevc")
         val pref = PlayerPrefs.quality(ctx)
         val target = if (device4k && QualityMenuPolicy.allowsBest4k(pref)) 2160 else 1080
         val visibleSeason = info.seasons.getOrNull(seasonIdx)?.number
@@ -1896,6 +1899,7 @@ private fun DetailScreen(
                         topRung = top,
                         source = source,
                         failed = top < 720,
+                        deviceCapRung = deviceCapRung,
                     )
                     android.util.Log.i(
                         "IvriirDiag",
@@ -2286,8 +2290,11 @@ private fun DetailScreen(
             episodeQualities[qKey] = EpisodeQuality.checking()
             try {
                 val activity = ctx.findActivity() ?: ctx
-                val device4k = DeviceCapabilities.supportsUhd24("video/avc") ||
-                    DeviceCapabilities.supportsUhd24("video/hevc")
+                val deviceCapRung = QualityMenuPolicy.deviceCapRung(
+                    DeviceCapabilities.supportsUhd24("video/avc") ||
+                        DeviceCapabilities.supportsUhd24("video/hevc"),
+                )
+                val device4k = deviceCapRung >= 2160
                 val pref = PlayerPrefs.quality(ctx)
                 val wantsBest4k = device4k && QualityMenuPolicy.allowsBest4k(pref)
                 val mintTargetRung = if (wantsBest4k) 2160 else 1080
@@ -2376,6 +2383,7 @@ private fun DetailScreen(
                     topRung = topProven,
                     source = bestSource,
                     failed = topProven < 720,
+                    deviceCapRung = deviceCapRung,
                 )
                 val referer = mint?.referer ?: pb.hlsReferer ?: vix?.referer
                 val mime = if (mint != null || vix != null) "application/x-mpegURL"
