@@ -158,3 +158,46 @@ def test_offline_analyze_via_wav_and_vtt(tmp_path: Path):
     assert rec["ground_truth_offset_ms"] == -350.0
     data = json.loads((tmp_path / "out" / "baseline.json").read_text(encoding="utf-8"))
     assert data["summary"]["calibration_counts"]["labelled"] == 1
+
+def test_offline_rewrite_closes_loop(tmp_path: Path):
+    sr = base.SAMPLE_RATE
+    dur = 30.0
+    n = int(sr * dur)
+    x = np.zeros(n, dtype=np.float64)
+    rng = np.random.default_rng(19)
+    starts = [1.0 + 2.0 * i for i in range(13)]
+    for t0 in starts:
+        i0 = int(t0 * sr)
+        i1 = i0 + int(0.4 * sr)
+        x[i0:i1] = rng.normal(0, 3000, i1 - i0)
+    wav = tmp_path / "a.wav"
+    with wave.open(str(wav), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+        w.writeframes(np.clip(x, -32768, 32767).astype("<i2").tobytes())
+    vtt = tmp_path / "s.vtt"
+    lines = ["WEBVTT", ""]
+    for i, t0 in enumerate(starts):
+        s = t0 + 0.45
+        e = s + 0.4
+        lines += [f"00:00:{s:06.3f} --> 00:00:{e:06.3f}", f"cue {i}", ""]
+    vtt.write_text("\n".join(lines), encoding="utf-8")
+    rewritten = tmp_path / "rewritten.vtt"
+    args = type("A", (), dict(
+        out=str(tmp_path / "out"), vtt=str(vtt), audio=str(wav), offline_title="synthetic",
+        vad="energy", search_ms=5000, window_seconds=10.0, label_offset_ms=None,
+        rewrite_out=str(rewritten), rewrite_wrap=42,
+    ))()
+    res = base.run_offline(args)
+    rec = res["records"][0]
+    assert rec["status"] == "measured", rec
+    assert rec["rewrite"]["cues_in"] == 13 and rec["rewrite"]["cues_out"] == 13
+    assert rewritten.exists() and "WEBVTT" in rewritten.read_text(encoding="utf-8")
+    args2 = type("A", (), dict(
+        out=str(tmp_path / "out2"), vtt=str(rewritten), audio=str(wav), offline_title="synthetic rewritten",
+        vad="energy", search_ms=5000, window_seconds=10.0, label_offset_ms=None,
+    ))()
+    rec2 = base.run_offline(args2)["records"][0]
+    assert rec2["status"] == "measured", rec2
+    assert abs(rec2["offset_ms"]) <= abs(rec["offset_ms"]) + 30, (rec, rec2)
+    assert abs(rec2["offset_ms"]) <= 100, rec2
+    assert rec2["gate_estimate"] == "pass", rec2

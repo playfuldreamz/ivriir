@@ -60,3 +60,12 @@ and analyzed offline on Only Murders S3E1, 120 s English audio clip:
 
 Self-consistency proxy slice only (not labels; 120 s clip; last window low cue count); exact
 ~+110 ms offset may include VAD onset convention bias. Full-episode labelled run remains open.
+
+
+## Offline rewrite loop (2026-12-15/16, Phase 1 groundwork)
+
+`baseline.py --rewrite-out` + `vtt_transform.py` (canonical WebVTT emit + affine offset/slope
+rewrite) run against the embedded Only Murders S3E1 120 s proxy slice: pass 1 offset +112.4 ms,
+slope -19.05 ms/min, p95 16.1 ms -> corrected VTT (759/759 cues) -> pass 2 offset +33.1 ms, slope
++32.51 ms/min, p95 10.5 ms, matched .976, gate pass. Residual improved; the 120 s slope estimate is
+noisy and this remains a self-consistency proxy, not labels. Offline only; no serving/re-hosting.

@@ -601,3 +601,12 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   (c) Accepted defaults: no vidrift re-hosting (baseline/verification only), embedded proxy +
   optional local ASR reference (canary labels still unpopulated), Fire OS TalkBack N/A,
   G5 AD/SDH source-bound N/A.
+- Subtitle Phase 1 offline groundwork (2026-12-15/16): new `tools/subtitle_sync/vtt_transform.py`
+  (WebVTT parse/emit canonical HH:MM:SS.mmm, 42-char word wrap, affine `t' = slope * t +
+  offset_ms` rewrite preserving text, dropping invalid cues) + CLI; `baseline.py --rewrite-out`
+  measures an offline pair and writes the corrected VTT in one pass with rewrite metadata in
+  baseline.json. Tests `test_vtt_transform.py` (5) + rewrite-loop integration in `test_baseline.py`
+  -> pytest `tools/subtitle_sync` + `tools/probe/tests` 77 passed, 1 skipped. Embedded proxy loop
+  Only Murders S3E1 120 s: pass1 +112.4 ms/-19.05 ms/min p95 16.1 -> rewrite 759/759 cues ->
+  pass2 +33.1 ms/+32.51 ms/min p95 10.5, matched .976, gate pass (proxy only, 120 s noise).
+  Local-only; no artifact serving/re-hosting (accepted default).

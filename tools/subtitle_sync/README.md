@@ -88,6 +88,27 @@ Caveats: 120 s only; last window has low cue count/sparse score; positive offset
 segment-onset vs cue-start convention and may include a constant ~100 ms detector bias; this is
 a proxy reference slice, not human-labelled ground truth. Full-episode/labels remain open.
 
+## Offline VTT normaliser + affine rewrite (Phase 1 groundwork)
+
+```powershell
+& $py tools/subtitle_sync/vtt_transform.py --in track.vtt --out corrected.vtt `
+    --offset-ms 112.4 --slope 0.9996825 --wrap 42
+```
+
+`vtt_transform.py` parses WebVTT cues (accepting `MM:SS.mmm` and `HH:MM:SS.mmm`, comma or dot
+milliseconds, preserving cue text, dropping NOTE/STYLE blocks and invalid/zero-duration cues),
+emits canonical `WEBVTT` with `HH:MM:SS.mmm` timestamps and 42-char word wrapping, and applies the
+affine rewrite `t' = slope * t + offset_ms` (durations scale with slope; negative starts clamp to 0
+and empty cues drop). `baseline.py --rewrite-out <path>` measures an offline pair and writes the
+corrected VTT in one pass, recording `rewrite {offset_ms, slope_factor, cues_in, cues_out,
+output_sha256}` in `baseline.json`. Local-only: no artifact service/serving or re-hosting is wired;
+the accepted default remains baseline/verification only for vidrift files.
+
+Closed-loop check on the embedded proxy slice (Only Murders S3E1, 120 s audio): pass 1 `+112.4 ms`,
+slope `-19.05 ms/min`, residual p95 `16.1 ms`, matched `.976`, gate pass -> rewrite (759/759 cues)
+-> pass 2 `+33.1 ms`, slope `+32.51 ms/min`, residual p95 `10.5 ms`, matched `.976`, gate pass
+(residual improved; 120 s slope is noisy, proxy only).
+
 ## Phase 0 limits (explicit)
 
 - The default canary loop automates only the side-loaded vidrift English track; embedded vixsrc

@@ -561,6 +561,28 @@ def run_offline(args: argparse.Namespace) -> dict:
     }
     if args.label_offset_ms is not None:
         rec.update(calibration_fields(rec.get("gate_estimate", "insufficient"), rec.get("offset_ms"), args.label_offset_ms))
+    rewrite_out = getattr(args, "rewrite_out", "")
+    if rewrite_out and rec.get("status") == "measured" and res.get("offset_ms") is not None and res.get("slope_ms_per_min") is not None:
+        import vtt_transform as vt
+
+        offset_ms = float(res["offset_ms"])
+        slope_factor = 1.0 + float(res["slope_ms_per_min"]) / 60000.0
+        out_text, n_in, n_out = vt.rewrite_vtt(
+            vtt_path.read_text(encoding="utf-8", errors="replace"),
+            offset_ms=offset_ms,
+            slope=slope_factor,
+            max_line_chars=int(getattr(args, "rewrite_wrap", 42) or 42),
+        )
+        out_path = Path(rewrite_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(out_text, encoding="utf-8", newline="\n")
+        rec["rewrite"] = {
+            "offset_ms": offset_ms,
+            "slope_factor": round(slope_factor, 8),
+            "cues_in": n_in,
+            "cues_out": n_out,
+            "output_sha256": short_hash(out_text),
+        }
     summary = {
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "engine": "offline",
@@ -847,6 +869,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--audio", default="", help="offline mode: 16kHz mono s16 WAV path")
     ap.add_argument("--offline-title", default="offline")
     ap.add_argument("--label-offset-ms", type=float, default=None)
+    ap.add_argument("--rewrite-out", default="", help="offline mode: write corrected canonical VTT")
+    ap.add_argument("--rewrite-wrap", type=int, default=42)
     args = ap.parse_args(argv)
     if args.vtt or args.audio:
         if not (args.vtt and args.audio):
