@@ -105,3 +105,19 @@ exposed 30 total tracks, Matrix 3):
 - The Matrix 603: 22 cues, +358.7 ms, slope -918.16 ms/min, p95 584.0 ms, matched 1.000, gate
   FAIL; ASR 14/22 .636, implied +459.5 ms (diff +100.8 ms) -> embedded renditions are candidates,
   not automatically trusted; gating still required.
+
+
+## Offline artifact gate checks (2026-12-16)
+
+`tools/subtitle_sync/artifact.py` (local-only fail-closed measure -> gate -> rewrite -> verify ->
+manifest; clip-scoped when audio is shorter than the VTT; rejects when verification gate fails or
+`|verification offset| > |analysis offset| + 25 ms`; deletes candidate on rejection):
+- Only Murders S3E1 300 s embedded English -> pass `gate_pass_verified` scope clip; analysis +86.0
+  ms / -6.75 ms/min / p95 107.7 -> 95/95 clip cues -> corrected.vtt 6,103 B -> verification +18.0
+  ms / -2.39 ms/min / p95 99.5, gate pass.
+- The Matrix 603 120 s embedded [CC] -> rejected `gate_fail` (+358.7 ms / p95 584.0 ms); no
+  candidate/artifact left.
+- Interstellar 157336 120 s embedded [CC] -> analysis gate pass (+38.2 ms / -153.37 ms/min / p95
+  28.9) but verification offset +225.0 ms > |38.2|+25 -> rejected `verification_offset_worse`;
+  no candidate/artifact. Noisy short-clip slope caught by post-rewrite verification; full-track
+  audio needed for a real artifact.

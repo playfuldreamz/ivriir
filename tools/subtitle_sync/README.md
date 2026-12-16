@@ -129,6 +129,36 @@ slope `-19.05 ms/min`, residual p95 `16.1 ms`, matched `.976`, gate pass -> rewr
 -> pass 2 `+33.1 ms`, slope `+32.51 ms/min`, residual p95 `10.5 ms`, matched `.976`, gate pass
 (residual improved; 120 s slope is noisy, proxy only).
 
+## Offline artifact gate (fail closed, Phase 1 groundwork)
+
+```powershell
+& $py tools/subtitle_sync/artifact.py --vtt track.vtt --audio audio.wav `
+    --out qa/runs/subtitle-sync-embedded/artifacts/case --title "Title" --window-seconds 60
+```
+
+`artifact.py` runs the offline pipeline locally: measure (`baseline.run_offline`) -> require
+`measured` + gate `pass` -> rewrite with the estimator offset/slope (`vtt_transform`) -> re-run
+the estimator on the rewritten track (verification) -> publish `corrected.vtt` only if
+verification is `measured` + gate `pass` **and** `|verification.offset_ms| <=
+|analysis.offset_ms| + 25 ms`. Rejected cases write `manifest.json` + analysis outputs but delete
+`candidate.vtt` and never write `corrected.vtt` (CLI exit 1). When the audio covers only a clip of
+a longer VTT, the manifest is `scope: "clip"` and the rewrite is limited to cues starting inside
+the clip (never a full-track rewrite from a partial estimate); full-track audio yields
+`scope: "full"`. Manifests carry local input hashes, metrics, decision, reason and artifact sha256
+only (no URLs/files from network). Local QA only: no engine serving or re-hosting.
+
+Live checks (2026-12-16, `qa/runs/subtitle-sync-embedded/artifacts2/`):
+- Only Murders S3E1 300s embedded English -> **pass** (`gate_pass_verified`, scope clip):
+  analysis +86.0 ms / -6.75 ms/min / p95 107.7 ms -> 95/95 clip cues rewritten -> `corrected.vtt`
+  6,103 B -> verification +18.0 ms / -2.39 ms/min / p95 99.5 ms, gate pass.
+- The Matrix 603 120s embedded [CC] -> **rejected** `gate_fail` (analysis +358.7 ms, p95 584.0 ms);
+  only analysis + manifest remain, no artifact/candidate.
+- Interstellar 157336 120s embedded [CC] -> analysis gate pass (+38.2 ms / -153.37 ms/min / p95
+  28.9 ms) but verification offset +225.0 ms > |38.2|+25 -> **rejected**
+  `verification_offset_worse`; no artifact/candidate. The short-clip slope estimate was noisy and
+  the post-rewrite verification catches it; a full-track run is needed for a real Interstellar
+  artifact.
+
 ## Independent ASR cross-check (faster-whisper, optional)
 
 ```powershell

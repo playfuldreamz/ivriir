@@ -633,3 +633,15 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   matched 1.0 GATE FAIL, ASR 14/22 .636 implied +459.5 diff +100.8 -> embedded renditions are
   candidates, gating required. Proxy/self-consistency + tiny.en ASR only, not human labels;
   slope/p95 noisy on short slices; no serving/re-hosting.
+- Subtitle Phase 1 offline artifact gate (2026-12-16): new `tools/subtitle_sync/artifact.py`
+  (measure -> gate pass -> rewrite -> verification gate pass AND |verification offset| <=
+  |analysis offset| + 25 ms -> corrected.vtt + manifest with hashes/metrics/decision, no URLs;
+  clip-scoped `scope: "clip"` when audio shorter than VTT; candidate deleted on rejection; CLI
+  exit 1 on rejection) + `test_artifact.py` 4 tests. pytest tools/subtitle_sync + tools/probe/tests
+  -> 88 passed, 1 skipped. Live checks (`qa/runs/subtitle-sync-embedded/artifacts2/`): Only Murders
+  S3E1 300 s embedded English pass gate_pass_verified scope clip (analysis +86.0/-6.75/p95 107.7
+  -> 95/95 clip cues -> corrected.vtt 6,103 B -> verification +18.0/-2.39/p95 99.5 pass); Matrix
+  603 120 s embedded [CC] rejected gate_fail (+358.7/p95 584.0, no artifact); Interstellar 157336
+  120 s embedded [CC] analysis gate pass (+38.2/-153.37/p95 28.9) but verification offset +225.0
+  > |38.2|+25 -> rejected verification_offset_worse (noisy short-clip slope caught; full-track
+  needed). Local-only offline pipeline; no engine serving/re-hosting.
