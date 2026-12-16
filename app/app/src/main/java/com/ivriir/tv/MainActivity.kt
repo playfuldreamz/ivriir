@@ -4359,6 +4359,15 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             attempt = target
                             switchUi.value = SwitchUi(heightLabel(height), SwitchPhase.READY, 1f)
                             status = Str.sourceFoundSec((got.elapsedMs / 1000).toInt())
+                            // The adopted standby player already rendered its first frame before
+                            // the new NativePlayer exists; without a re-seek the fresh diagnostics
+                            // listener will not see another onRenderedFirstFrame, so settle the
+                            // swap timing here instead of leaving the trigger line unemitted.
+                            swapTiming?.let { t ->
+                                t.firstFrame(b.currentPosition)
+                                SwapTiming.emit(t, "committed")
+                                swapTiming = null
+                            }
                         },
                         onFallback = { reason -> runFallback(reason, cand, handoffPos) },
                         onRejected = { resolved ->
@@ -5743,10 +5752,12 @@ private object VidfastMintCache {
                 }
                 val st = a?.stream
                 if (st != null) {
-                    val rawTop = VidfastDirect.topHeight(st.url, st.headers)
-                    // A cinema-aspect 4K master is 3840x1916, not 2160 tall; a 1080-class source
-                    // can never exceed 1080, so >=1800 is the 2160 rung.
-                    val top = if (rawTop >= 1800) 2160 else rawTop
+                    // Normalize the minted master's top rendition by WIDTH+height through
+                    // standardRung: cinema 4K is 3840x1600 / 3840x2076 (not 2160 tall), wide
+                    // 1080 is 1920x802/1996x1080. A height-only threshold left Spider-Man
+                    // (top height 1600) as "1600p" -> clamped 2160 requests to 1440 and then
+                    // picked a 720 rendition (measured 2026-12-16).
+                    val top = VidfastDirect.topRung(st.url, st.headers)
                     val e = Entry(
                         tmdbId = tmdbId, type = type, season = season, episode = episode,
                         url = st.url, referer = st.referer, headers = st.headers, top = top,
@@ -6695,8 +6706,12 @@ private fun NativePlayer(
             }
         }
         // Continue Watching: ExoPlayer buffers a seek issued before the timeline is ready, so the
-        // resume point is applied without waiting for STATE_READY.
-        if (startPositionMs > 0) exoPlayer.seekTo(startPositionMs)
+        // resume point is applied without waiting for STATE_READY. NEVER re-seek an adopted
+        // standby player: it is already prepared, pre-cued and playing its visible first frame;
+        // seeking it back to the handoff position flushed the decoder, forced a 2.6 s blackout and
+        // on TV made the new attempt sit at buf=0 long enough for the 3 s watchdog to bounce away
+        // from the source that had just committed (measured 2026-12-16).
+        if (adoptedPlayer == null && startPositionMs > 0) exoPlayer.seekTo(startPositionMs)
     }
 
     // Poll player state for the overlay (Compose has no built-in player state).

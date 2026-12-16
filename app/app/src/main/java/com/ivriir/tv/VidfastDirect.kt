@@ -236,11 +236,19 @@ object VidfastDirect {
                 val body = res.body?.string() ?: ""
                 out.put("status", res.code)
                 out.put("isPlaylist", body.trimStart().startsWith("#EXTM3U"))
-                val heights = Regex("RESOLUTION=\\d+x(\\d+)").findAll(body)
-                    .mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull() }
+                val pairs = Regex("RESOLUTION=(\\d+)x(\\d+)").findAll(body)
+                    .mapNotNull { m ->
+                        val w = m.groupValues.getOrNull(1)?.toIntOrNull()
+                        val h = m.groupValues.getOrNull(2)?.toIntOrNull()
+                        if (w != null && h != null) w to h else null
+                    }
+                    .distinct().toList()
+                val heights = pairs.map { it.second }.distinct().sorted()
+                val rungs = pairs.map { (w, h) -> PlaybackPolicy.standardRung(w, h) ?: h }
                     .distinct().sorted()
                 out.put("heights", heights.joinToString(","))
-                out.put("has2160", heights.any { it >= 2160 })
+                out.put("rungs", rungs.joinToString(","))
+                out.put("has2160", rungs.any { it >= 2160 })
                 out.put("bytes", body.length)
             }
         } catch (e: Exception) {
@@ -456,6 +464,18 @@ object VidfastDirect {
         val probe = probe(url, headers)
         val heights = probe.optString("heights", "")
         return heights.split(',').mapNotNull { it.trim().toIntOrNull() }.maxOrNull() ?: 0
+    }
+
+    /**
+     * The top rendition as a normalized rung (2160/1440/1080/720/480), using WIDTH when the
+     * master is a cinema aspect: 3840x1600 and 3840x2076 are 2160-class, 1920x802 is 1080-class.
+     * Height-only `rawTop >= 1800 -> 2160` left Spider-Man (top height 1600) as 1600, which then
+     * clamped a 2160 vidfast request down to 1440 and picked a 720 rendition (measured 2026-12-16).
+     */
+    fun topRung(url: String, headers: Map<String, String>): Int {
+        val probe = probe(url, headers)
+        val rungs = probe.optString("rungs", "")
+        return rungs.split(',').mapNotNull { it.trim().toIntOrNull() }.maxOrNull() ?: 0
     }
 
     /**

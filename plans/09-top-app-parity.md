@@ -754,3 +754,36 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   `NativePlayer` `seekTo(startPositionMs)` on adopted standby also; trim (skip seek for adoptedPlayer
   + stamp/emit SwapTiming at onCommitted) left unimplemented pending TV verification. Emulator reset
   to clean Home main; TV untouched gk116; new APK gk117 on emulator only.
+- TV hardware signoff + wide-aspect rung/standby trim (2026-12-15/16 local): (a) qualityRung(2076) bug
+  fixed (commit 8c6d8a7): EngineApi.MasterProbe carries maxWidth/maxRung normalized via
+  PlaybackPolicy.standardRung (3840x2076 -> 2160, 1996x1080 -> 1080); startVidfastSwitch uses
+  probe.maxRung; SwapCoordinator standby pin uses ceilingFor(height) so wide encodes
+  (1996x1080/1332x720) are eligible; 2 new PlaybackPolicyTest cases; gradle tests+assembleRelease
+  pass. (b) 12 Angry Men TV rescue: cold cinesrc 1080p (query "Twelve Angry Men", cinesrc attempt0
+  1808x1080) -> 1080p ask triggers rescue -> `swap-mint asked=1080p top=2160p raw=3840x2076
+  kind=master http=200` -> `swap-handoff 1920x1080 instances=5 allowStandby=true` -> `standby
+  firstFrame resolved=1080p target=1080p size=(1996,1080)` commit. Before trim, adopted-player
+  re-seek caused buf=0 -> `watchdog trigger frozen=3s` alternate cinesrc and a second swap (no
+  `swap trigger=` timing emitted). Trim implemented: NativePlayer skips `seekTo(startPositionMs)`
+  when `adoptedPlayer != null`; onCommitted stamps/emits `SwapTiming.firstFrame(b.currentPosition)`
+  at commit. Re-verified TV (`tv-signoff-rescue4-20261216-2245`): `swap trigger=rescue
+  mint_ms=18973 prefetch_ms=9803 handoff_ms=28781 blackout_ms=0 pos_drift_ms=3500 total_swap_ms=40181
+  outcome=committed`, `switch ui phase=READY target=1080p`; no watchdog/rebuffer in 28 s capture
+  window (later driver reset_quality key presses hit 2160 row and caused test-harness churn only).
+  (c) Spider-Man 4K rail recheck: first TV run exposed mint cache top raw 1600p for 3840x1600 4K
+  (VidfastDirect topHeight height-only threshold >=1800), so 2160 menu row clamped to 1440 and
+  renditionUrl(1440) picked 1728x720 -> standby rejected resolved 720 target 1440. Fixed:
+  VidfastDirect.probe returns `rungs` via standardRung(W,H), new `topRung`; MintCache uses
+  topRung. Re-ran (`tv-signoff-spiderman4-20261216-2330`): Detail pre-mint opened `attempt=0
+  backend=vidfast-direct rend=3840x1600` 4K; watchdog rescue standby committed 4K: `swap-mint
+  asked=2160p top=2160p raw=3840x1600 kind=master http=200`, `swap-handoff 3840x2160 instances=5
+  allowStandby=true`, `standby firstFrame resolved=2160p target=2160p size=(3840,1600)`, `swap
+  trigger=watchdog ... blackout_ms=0 pos_drift_ms=3500 ... outcome=committed`; quality rail log
+  `qualitymenu present=[480,720,1080,2160] vidfast=true cur=2160 active=2160 labels=[Auto ?
+  2160p (4K), 2160p (4K), 1080p ? playing 2160p (4K), 720p ? playing 2160p (4K), 480p ? playing
+  2160p (4K)]` -> 4K row present/active (driver's own later Auto/2160 key sequence caused test
+  menu churn). (d) TV left Home main YOU (home profile=main kids=false cap=none; app
+  lastUpdateTime 22:17:05 local with final build; emulator-5554 clean Home main with same final APK
+  lastUpdateTime 03:26:47 UTC). Playing 12 Angry Men/Spider-Man added history/Continue
+  ('BECAUSE YOU WATCHED SPIDER-MAN: BRAND NEW DAY'); no pm clear on TV. Older 300 s 4K TV
+  verifier soak not run. No deploy; subtitles untouched/parked.
