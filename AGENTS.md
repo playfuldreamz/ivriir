@@ -146,6 +146,15 @@ Release builds are **not debuggable** (`run-as` fails) — use logcat or `uiauto
 debug ↔ release signatures needs `adb uninstall` (wipes Continue Watching and saved quality). Wake
 the TV (`KEYCODE_WAKEUP`) before screenshots; a real 4K UI frame is > 1 MB.
 
+**Player QA OSD is mandatory for visual proof (added 2026-12-16, KF-006):** every direct/QA
+player launch used for a screenshot or visual claim must pass `--ei debugOsd 1`. The pinned debug
+OSD shows `QA · OSD PINNED`, `LINK <x> Mbps CEIL <rung> PIN/AUTO`, `ACTIVE <rung> <backend> BUF
+<s>` alongside the footer. Do not launch player QA without it and do not prove playback quality,
+link adaptation or source behavior from logcat alone when the OSD can show it in the same
+screenshot. A normal launch (no extra) clears the flag; clear it again when leaving the TV by
+launching normally. Direct deep-link/QA runs are diagnostics only — acceptance still goes through
+`qa/app_flow.py` (which already passes `--ei debugOsd 1`).
+
 ### Where to look
 
 The `IvriirDiag` tag is one stream; these are the lines that answer the usual questions (all
@@ -199,7 +208,10 @@ a PASS without a verifier-clean run directory is not a pass.**
   "1080p" title decoding 1280x720 is a quality failure.
 - Visual evidence is mandatory: screenshot per step + `uiautomator` XML + OCR text under
   `qa/runs/<ts>/`. **If your model cannot read images, say so before acting** and use the OCR/XML;
-  never describe a screenshot you did not see.
+  never describe a screenshot you did not see. **Player screenshots must include the pinned debug
+  OSD (`--ei debugOsd 1`)**: read `LINK`, `CEIL`, `PIN/AUTO`, `ACTIVE` and `BUF` from the OSD in
+  the screenshot and cite them; a bare video frame or logcat-only claim is not sufficient proof of
+  quality, link adaptation or source behavior (KF-006).
 - A manual quality change must log `apply ui target=` and land (`apply done`); source switches must
   log `switch ui phase=` / `switch rend`. A silent switch is a bug.
 - **Navigation invariants:** read `qa/README.md` section 'Navigation invariants' BEFORE editing

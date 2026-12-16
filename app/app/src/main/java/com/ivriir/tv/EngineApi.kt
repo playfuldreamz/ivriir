@@ -337,13 +337,23 @@ object EngineApi {
      * The variant playlist URL for [height] inside a master playlist (nearest at or below it).
      * Needed by the segment warmer: warming has to know the segment URIs of the target rendition.
      */
-    fun renditionUrl(masterUrl: String, referer: String?, height: Int): String? {
+    fun renditionUrl(
+        masterUrl: String,
+        referer: String?,
+        height: Int,
+        headers: Map<String, String> = emptyMap(),
+    ): String? {
         val body = try {
             val req = Request.Builder()
                 .url(masterUrl)
                 .header("User-Agent", "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) " +
                     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
                 .apply { if (!referer.isNullOrEmpty()) header("Referer", referer) }
+                .apply {
+                    headers.forEach { (k, v) ->
+                        if (!k.equals("Host", true) && !k.equals("Content-Length", true)) header(k, v)
+                    }
+                }
                 .build()
             http.newCall(req).execute().use { res ->
                 if (!res.isSuccessful) return null

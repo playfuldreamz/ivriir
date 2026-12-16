@@ -63,3 +63,47 @@
 - TV link throughput varies: earlier TV 4K run on ~5 Mbps link opened 4K then rebuffered once after ~17s; final run buffered healthy through 25s. 4K bitrate ~15.9 Mbps vs 1080p ~6.0 Mbps; if the TV WiFi link is slow, the user can pick 1080p from the now-complete picker.
 - Full 40-episode, 4-season prefetch on TV with 3 concurrent WebViews takes ~8 minutes in background (3 jobs x ~37s per batch); selected season is prioritized immediately, and a tapped episode preempts and mints in ~12-14s.
 - No browser/DOM evidence applies (native Compose TV app); UI evidence is TV/emulator screencap + uiautomator + logcat above.
+
+## Follow-up matrix 2026-12-16 - debug OSD, cast single row, bounded spinner, link-aware quality
+
+All player screenshots below were launched with `--ei debugOsd 1` per KF-006; the OSD in the screenshot is the visual assertion.
+
+| # | Path / state | Viewport | Expected | Screenshot | Result |
+|---|---|---|---|---|---|
+| F1 | TV: From Detail cast + S3 tiles after mints (Detail has no debug HUD) | 1920x1080 | Cast is a single horizontal row, no wrapped second row; tiles settled from spinner to proven badges; no eternal spinner | `qa/runs/tv-osd-linkaware-20261216-1149/02-tv-detail-cast-single-row.png`, `qa/runs/tv-osd-linkaware-20261216-1149/03-tv-detail-tiles-after-mints.png` | PASS |
+| F2 | TV: From S3E7 playback with debug OSD | 1920x1080 | OSD shows `QA ? OSD PINNED`, `LINK 5.6 Mbps CEIL 720p PIN 2160p (4K) > LINK`, `ACTIVE 720p vidfast-direct BUF 14s`; footer PLAYING 720P VIDFAST-DIRECT BUF HEALTHY; no rebuffer | `qa/runs/tv-osd-linkaware-20261216-1149/01-tv-play-720-auto-osd.png` | PASS |
+| F3 | Emulator: From S3E4 playback with debug OSD | 1920x1080 | OSD shows `QA ? OSD PINNED`, `LINK 13.6 Mbps CEIL 1080p AUTO`, `ACTIVE 720p vidfast-direct BUF 17s`; no rebuffer, no vixsrc default | `qa/runs/emu-osd-linkaware-20261216-1151/01-emu-play-osd.png` | PASS |
+| F4 | TV: From S3E6 fresh episode with low link (log-only runtime proof) | 1920x1080 | link 5.13 Mbps -> ceiling 480p; 480p plays with 0 rebuffers, buffer grows to 60 s, steady 2.2-5.2 Mbps loads | `qa/runs/tv-rebuffer-fix4-20261216-1144/play_log.txt` (log; no player screenshot claimed) | PASS (runtime log) |
+
+### Runtime evidence follow-up
+
+- TV Detail: 40 `episode check` lines completed in ~11 s (longest 4/3 at 11:52:24); no tile stayed checking; mint completions (3/1..3/4, dt 26-34 s) updated tiles to `?720 ?1080 ?4K` (`tv_detail_log.txt`).
+- TV player F2: `netprobe ... mbps=5.59 ... sustainable=720p`; `linkprobe done=true mbps=5.59`; `contract ... link=5.59Mbps open=720 ceiling=720 max=2160 pin=2160 pinTooSlow=true`; `downstreamFormat 1280x720`; `player attempt=0 backend=vidfast-direct state=3 pos=26175 buf=15638 rend=1280x720`; 0 `rebufferStart` lines. OSD visible in screenshot F2.
+- Emulator F3: `netprobe ... mbps=13.62 ... sustainable=1080p`; `contract ... link=13.62Mbps open=1080 ceiling=1080 max=1080 pin=0 pinTooSlow=false`; started 1920x1080 then ABR settled to 720p with buffer 17 s; 0 rebuffer lines; OSD shows ACTIVE 720p and CEIL 1080p AUTO.
+- TV F4: `netprobe ... mbps=5.13 ... sustainable=480p`; `contract ... open=480 ceiling=480 max=2160 pin=2160 pinTooSlow=true`; `downstreamFormat 852x480`; 20 loads 2.2-5.2 Mbps; buffer grew to 60 s; 0 `rebufferStart` lines, `watchdog trigger` none, `pin restore` none.
+
+## What I saw (follow-up)
+
+- The cast block in `qa/runs/tv-osd-linkaware-20261216-1149/02-tv-detail-cast-single-row.png` is one horizontal row of all 8 cast members; no second row.
+- The S3 tile row in `qa/runs/tv-osd-linkaware-20261216-1149/03-tv-detail-tiles-after-mints.png` shows S3E1 with `?720 ?1080 ?4K` and no spinner; earlier S3 tiles had settled to dim/proven badges without waiting for the 40-episode queue.
+- The TV player screenshot `qa/runs/tv-osd-linkaware-20261216-1149/01-tv-play-720-auto-osd.png` visibly shows the pinned debug OSD with `LINK 5.6 Mbps CEIL 720p PIN 2160p (4K) > LINK` and `ACTIVE 720p vidfast-direct BUF 14s`, and footer `PLAYING ? 720P ? VIDFAST-DIRECT ? BUF HEALTHY`.
+- The emulator player screenshot `qa/runs/emu-osd-linkaware-20261216-1151/01-emu-play-osd.png` visibly shows `LINK 13.6 Mbps CEIL 1080p AUTO`, `ACTIVE 720p vidfast-direct BUF 17s`, and footer `PLAYING ? 720P ? VIDFAST-DIRECT ? BUF HEALTHY`.
+
+## Network check (TV AFTMM) and limits
+
+- Sustained TCP TV <- PC LAN (toybox nc, Python HTTP server): 8 MiB in 19 s = 3.5 Mbps; 4 parallel 8 MiB streams = 33.5 MiB in 49 s = 5.5 Mbps aggregate; 4 MiB in 9-10 s = 3.2-3.7 Mbps. PC same router 6 GHz: Cloudflare 10 MB 268 Mbps, gateway ping avg 1 ms.
+- TV gateway ping idle: min 1.7 ms, avg 26 ms, max 105 ms, with spikes; under load up to 3.0 s (avg 1.395 s, 0% loss).
+- TV WiFi info: 5 GHz ch36 BSSID ...88:11, RSSI -56 dBm, noise ~-92, link 702-780 Mbps. Driver `wifi_log_levels`: txper 5%, rxcrc 3.8%, rxdrop growing, tx_ok 67% / tx_fail 33% sample, tx_retry 23%, TX MCS9 PER 12-18% with BW80; channel busy 8-25% idle; scan shows multiple neighbour APs at -49/-62 on 5180-5220. High-perf WifiLock acquired (`Locks held: WifiLock{ivriir:stream}`) did not improve throughput; `wifi_sleep_policy=0` test reverted to 1. Conclusion: TV receive path/RF is the bottleneck; 4K cannot be sustained until HDMI extender/Ethernet/router channel/band fix. App now caps to measured link and never forces 4K.
+
+## Fixes made (follow-up)
+
+- Cast strip single horizontal `LazyRow` of all cast; bounded 8 s quick-check; tile non-checking immediately; background mint updates tile; missing tile renders dim failed; `VidfastDirect` slot-token guard; play mint timeout 35 s.
+- Link-aware playback: `LinkProbe.kt` + `QualityMenuPolicy.sustainableRung` (45% headroom; 480/720/1080/2160 thresholds 2.36/5.56/10.96/28.87 Mbps); ceiling capped to measured rung; pin too slow -> Auto (picker matches playback); bandwidth meter seeded with body-rate sample; remove force-highest/min-floor/10 s startup; startup cushion 3 s; pin restore uses bps->Mbps correctly; `sawPlayback` requires first frame + advance; applyQuality uses network estimate; refused quality shows FAILED OSD message; removed broken startup warm loop and background 4K prefetch; SegmentWarmer drains bodies with captured headers; debug OSD shows LINK/CEIL/PIN/ACTIVE/BACKEND/BUF.
+- Rules hardened: `KF-006` open -> verified after this run; root `AGENTS.md` debug overlay rule; `Ivriir/AGENTS.md` Device verification + Playback verification require `--ei debugOsd 1` for player screenshots.
+
+## Final build verification 2026-12-16 12:00 local (APK built 11:57:07)
+
+- TV AFTMM `lastUpdateTime` from final install; TV-safe `adb install -r` (no pm clear, existing data preserved). Detail: `qa/runs/tv-osd-final-20261216-1158/02-tv-detail-cast.png` (single-row cast) and `qa/runs/tv-osd-final-20261216-1158/03-tv-detail-tiles.png` (no spinner; checked `?720 ?1080 ?4K`). Player S3E8 launched with `--ei debugOsd 1`: screenshot `qa/runs/tv-osd-final-20261216-1158/01-tv-play-osd.png` visibly shows `QA ? OSD PINNED`, `LINK 5.5 Mbps CEIL 480p PIN 2160p (4K) > LINK`, `ACTIVE 480p vidfast-direct BUF 50s`, footer `PLAYING ? 480P ? VIDFAST-DIRECT ? BUF HEALTHY`. Log `qa/runs/tv-osd-final-20261216-1158/tv_play_log.txt`: `netprobe ... mbps=5.50 ... sustainable=480p`, `contract ... link=5.50Mbps open=480 ceiling=480 max=2160 pin=2160 pinTooSlow=true`, `downstreamFormat 852x480`, `player attempt=0 ... state=3 pos=30438 buf=72495 rend=852x480`, 0 `rebufferStart`, no watchdog/pin restore.
+- Emulator clean data (pm clear) final build: `qa/runs/emu-osd-final-20261216-1158/01-emu-play-osd.png` visibly shows `QA ? OSD PINNED`, `LINK 3.4 Mbps CEIL 480p AUTO`, `ACTIVE 480p vidfast-direct BUF 20s`, footer `PLAYING ? 480P ? VIDFAST-DIRECT ? BUF HEALTHY`; 0 rebuffers. On the earlier run same day emulator link probed 13.6 Mbps and OSD showed `CEIL 1080p AUTO`, active settled 720p with buffer 17 s (`qa/runs/emu-osd-linkaware-20261216-1151/01-emu-play-osd.png`) ? the cap adapts to the measured link, not a fixed cap.
+- Unit tests final build: `EpisodeQualityPolicyTest` 13, `PlaybackPolicyTest` 25, plus RungMemory 4, SubtitlePrefs 6, SwapPolicy 18, SwapTiming 7, UpdatePolicy 14 = 87 pass, 0 fail; `assembleRelease` BUILD SUCCESSFUL. Reports re-validated PASS with `check-design-evidence.py`. Rules: KF-006 verified; root + repo AGENTS require debugOsd=1 for player QA screenshots.
+

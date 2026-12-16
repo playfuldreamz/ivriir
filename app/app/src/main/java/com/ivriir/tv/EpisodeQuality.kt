@@ -78,6 +78,52 @@ object QualityMenuPolicy {
     fun allowsBest4k(preferred: Int?): Boolean = preferred == null || preferred >= 2160
 
     /**
+     * Declared AVC bitrate (kbps) used when the live master has not been parsed yet. These are
+     * the measured vidfast renditions for the "From" 4K ladder; actual parsed bitrates override
+     * them whenever available.
+     */
+    private val knownKbps = mapOf(2160 to 15_879, 1440 to 9_000, 1080 to 6_030, 720 to 3_057, 480 to 1_299)
+
+    fun bitrateKbps(rung: Int, observed: Map<Int, Int> = emptyMap()): Int {
+        val normalized = normalizeRung(rung)
+        return observed[normalized]?.takeIf { it > 0 } ?: knownKbps[normalized] ?: 0
+    }
+
+    /**
+     * Fraction of a measured link usable for a sustained video rendition.
+     *
+     * 0.55 = 45% headroom, deliberately conservative because the AFTMM's WiFi link is bursty:
+     * a 5.4 Mbps 256 KiB probe was followed by a 3 MB 720p segment averaging 2.49 Mbps
+     * (2026-12-16), which drained the 3 s cushion and forced a 480p downshift. Requiring 45%
+     * headroom gives 480p for ~3-5 Mbps links, 720p for ~5.6-10.9 Mbps, 1080p for ~11-28.9 Mbps,
+     * 4K only on a link that proves >=28.9 Mbps (the 4K rendition itself is 15.9 Mbps).
+     */
+    const val LINK_HEADROOM_FRACTION = 0.55
+
+    /**
+     * Highest rung a measured link can actually carry with [LINK_HEADROOM_FRACTION]. Unknown/zero
+     * Mbps returns the safest low rung.
+     */
+    fun sustainableRung(
+        mbps: Double,
+        capRung: Int,
+        observed: Map<Int, Int> = emptyMap(),
+    ): Int {
+        val cap = normalizeRung(capRung.coerceAtLeast(1)).coerceAtMost(2160)
+        val candidates = listOf(2160, 1080, 720, 480).filter { it <= cap }
+        if (mbps <= 0.0) return candidates.lastOrNull() ?: 480
+        val usableKbps = mbps * 1000.0 * LINK_HEADROOM_FRACTION
+        return candidates.firstOrNull { bitrateKbps(it, observed) <= usableKbps }
+            ?: candidates.lastOrNull() ?: 480
+    }
+
+    /** Link throughput (Mbps) needed to sustain [rung] with the same headroom. */
+    fun requiredMbps(rung: Int, observed: Map<Int, Int> = emptyMap()): Double {
+        val kbps = bitrateKbps(rung, observed)
+        return if (kbps > 0) kbps / (1000.0 * LINK_HEADROOM_FRACTION) else 0.0
+    }
+
+    /**
      * Best rung to open for an episode once its sources are known. Auto picks the highest
      * rung the device can decode and the source can deliver; an explicit 720/1080/2160 pin
      * caps that choice.

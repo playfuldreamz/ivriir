@@ -32,12 +32,13 @@ object SegmentWarmer {
     fun warmLoop(
         variantUrl: String,
         referer: String?,
+        headers: Map<String, String> = emptyMap(),
         ahead: Int = 45,
         positionMs: () -> Long,
         shouldStop: () -> Boolean,
         onProgress: (Int) -> Unit,
     ) {
-        val segments = try { segmentUrls(variantUrl, referer) } catch (_: Exception) { return }
+        val segments = try { segmentUrls(variantUrl, referer, headers) } catch (_: Exception) { return }
         if (segments.isEmpty()) return
         val segMs = 4_000L
         var cursor = (positionMs() / segMs).toInt().coerceAtLeast(0)
@@ -51,7 +52,7 @@ object SegmentWarmer {
                 Thread.sleep(500)
                 continue
             }
-            val ok = fetch(segments[cursor], referer)
+            val ok = fetch(segments[cursor], referer, headers, shouldStop)
             if (ok) {
                 consecutiveFailures = 0
                 cursor++
@@ -244,8 +245,12 @@ object SegmentWarmer {
     }
 
     /** Ordered absolute segment URLs (init segment included when the playlist declares one). */
-    private fun segmentUrls(playlistUrl: String, referer: String?): List<String> {
-        val body = fetchText(playlistUrl, referer) ?: return emptyList()
+    private fun segmentUrls(
+        playlistUrl: String,
+        referer: String?,
+        headers: Map<String, String> = emptyMap(),
+    ): List<String> {
+        val body = fetchText(playlistUrl, referer, headers) ?: return emptyList()
         val base = playlistUrl.substringBeforeLast('/') + "/"
         val out = ArrayList<String>()
         // #EXT-X-MAP carries the fMP4 init segment: warm it first or the first switch still stalls.
@@ -263,20 +268,57 @@ object SegmentWarmer {
     private fun resolve(base: String, ref: String): String =
         try { URI(base).resolve(ref).toString() } catch (_: Exception) { base + ref }
 
-    private fun fetchText(url: String, referer: String?): String? = try {
+    private fun fetchText(
+        url: String,
+        referer: String?,
+        headers: Map<String, String> = emptyMap(),
+    ): String? = try {
         val req = Request.Builder().url(url)
             .header("User-Agent", UA)
             .apply { if (!referer.isNullOrEmpty()) header("Referer", referer) }
+            .apply {
+                headers.forEach { (k, v) ->
+                    if (!k.equals("Host", true) && !k.equals("Content-Length", true)) header(k, v)
+                }
+            }
             .build()
         HttpEngine.client.newCall(req).execute().use { r -> if (r.isSuccessful) r.body?.string() else null }
     } catch (_: Exception) { null }
 
-    private fun fetch(url: String, referer: String?): Boolean = try {
+    /**
+     * Actually read the whole segment body. The old version checked `isSuccessful` and closed the
+     * response without draining it: that warmed nothing, filled no CDN edge cache, and still burned
+     * a connection per segment while competing with playback. Returns true only when the body was
+     * fully consumed (or shouldStop aborted it -> false).
+     */
+    private fun fetch(
+        url: String,
+        referer: String?,
+        headers: Map<String, String> = emptyMap(),
+        shouldStop: () -> Boolean = { false },
+    ): Boolean = try {
         val req = Request.Builder().url(url)
             .header("User-Agent", UA)
             .apply { if (!referer.isNullOrEmpty()) header("Referer", referer) }
+            .apply {
+                headers.forEach { (k, v) ->
+                    if (!k.equals("Host", true) && !k.equals("Content-Length", true)) header(k, v)
+                }
+            }
             .build()
-        HttpEngine.client.newCall(req).execute().use { r -> r.isSuccessful }
+        HttpEngine.client.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) return false
+            val input = r.body?.byteStream() ?: return false
+            val buf = ByteArray(32 * 1024)
+            var total = 0L
+            while (true) {
+                if (shouldStop()) return false
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+            }
+            total > 0L
+        }
     } catch (_: Exception) { false }
 
     /** Same as [fetch] but returns the body length, or -1 on failure. Used to size the prefetch. */

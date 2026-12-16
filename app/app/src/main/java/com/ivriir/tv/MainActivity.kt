@@ -1,6 +1,8 @@
 package com.ivriir.tv
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -128,6 +130,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.size
@@ -144,6 +147,25 @@ import androidx.compose.foundation.clickable
  * playable one in a WebView. The user never sees a provider list unless they ask for it.
  */
 class MainActivity : ComponentActivity() {
+    /** Hold the WiFi radio in high-performance mode while the app is visible: Fire TV's default
+     *  power-save drops sustained throughput to a few Mbps (measured 3.5-5.5 Mbps LAN vs 268 Mbps
+     *  on the PC), which makes 1080p/4K playback stall no matter how much we buffer. */
+    private var streamWifiLock: WifiManager.WifiLock? = null
+
+    override fun onStart() {
+        super.onStart()
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        streamWifiLock = runCatching {
+            wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "ivriir:stream")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.onFailure {
+            android.util.Log.w("IvriirDiag", "wifilock acquire failed: ${it.javaClass.simpleName}: ${it.message}")
+        }.getOrNull()
+        android.util.Log.i("IvriirDiag", "wifilock acquired=${streamWifiLock != null}")
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // QA hook: `adb shell am start -n com.ivriir.tv/.MainActivity --ei tmdb 603`
@@ -258,6 +280,8 @@ class MainActivity : ComponentActivity() {
 
     /** UI hidden/backgrounded: free the ~55 MB parked WebView unless a mint is using it. */
     override fun onStop() {
+        runCatching { streamWifiLock?.release() }
+        streamWifiLock = null
         super.onStop()
         WebViewPrewarm.releaseIfIdle("ui_stopped")
     }
@@ -1817,10 +1841,11 @@ private fun DetailScreen(
         VidfastMintCache.preferSeason(item.tmdbId, item.type, seasonNo)
     }
 
-    // Series: check + pre-mint EVERY episode of EVERY season concurrently. Each tile starts with
-    // a spinner (EpisodeQuality.checking) and flips to its proven 720/1080/4K mini-icons once its
-    // own vidfast/engine/vixsrc probe settles. The selected episode of a tapped tile is promoted
-    // to the head of the mint queue by start().
+    // Series: check + pre-mint EVERY episode of EVERY season concurrently. The tile spinner is
+    // ONLY for the short local check (engine + vixsrc), never for the background vidfast queue:
+    // a 40-episode show with 3 WebView slots takes ~8 minutes, and gating the tiles on that queue
+    // left them spinning for minutes (and forever when a job was cancelled). Each tile settles to
+    // its proven badges as soon as its quick check returns, then updates when its mint lands.
     LaunchedEffect(item.tmdbId, item.type, tvInfo, blockedReason) {
         if (!isTv) return@LaunchedEffect
         val info = tvInfo ?: return@LaunchedEffect
@@ -1859,41 +1884,29 @@ private fun DetailScreen(
                             target = target, source = "show",
                         )
                     }
-                    val pb = withContext(Dispatchers.IO) {
-                        qualityProbeSemaphore.withPermit {
-                            runCatching {
-                                EngineApi.playback(item.tmdbId, item.type, seasonNo, epNo)
-                            }.getOrNull()
-                        }
-                    }
-                    val engineTop = pb?.variants?.maxOfOrNull { it.rung } ?: 0
-                    // timeout 0 = wait for the queued show-wide mint; leaving Detail cancels both
-                    // this coroutine and the cache job.
-                    val mint = VidfastMintCache.await(
-                        item.tmdbId, item.type, seasonNo, epNo, timeoutMs = 0L,
-                    )
-                    if (tvPlaybackPending) return@launch
-                    val mintTop = qualityRung(mint?.top ?: 0)
-                    var top = maxOf(qualityRung(engineTop), mintTop)
-                    var source = when {
-                        mint != null && mintTop >= qualityRung(engineTop) && mintTop > 0 -> "vidfast-direct"
-                        engineTop > 0 -> "cached"
-                        else -> ""
-                    }
-                    if (mint == null) {
-                        val vx = withContext(Dispatchers.IO) {
+                    // Quick check is bounded: a hung engine/vixsrc response must never leave a
+                    // spinner running. The background mint is awaited separately below.
+                    val pb = withTimeoutOrNull(8_000L) {
+                        withContext(Dispatchers.IO) {
                             qualityProbeSemaphore.withPermit {
                                 runCatching {
-                                    VixsrcDirect.resolve(item.tmdbId, item.type, seasonNo, epNo)
+                                    EngineApi.playback(item.tmdbId, item.type, seasonNo, epNo)
                                 }.getOrNull()
                             }
                         }
-                        val vxTop = qualityRung(vx?.top ?: 0)
-                        if (vxTop > top) {
-                            top = vxTop
-                            source = "vixsrc-direct"
+                    }
+                    val engineTop = qualityRung(pb?.variants?.maxOfOrNull { it.rung } ?: 0)
+                    var top = engineTop
+                    var source = if (engineTop > 0) "cached" else ""
+                    val cachedNow = VidfastMintCache.peek(item.tmdbId, item.type, seasonNo, epNo)
+                    if (cachedNow != null) {
+                        val mt = qualityRung(cachedNow.top)
+                        if (mt > top) {
+                            top = mt
+                            source = "vidfast-direct"
                         }
                     }
+                    // No spinner depends on the mint: publish what is already proven now.
                     episodeQualities[qKey] = EpisodeQuality(
                         checking = false,
                         topRung = top,
@@ -1903,10 +1916,58 @@ private fun DetailScreen(
                     )
                     android.util.Log.i(
                         "IvriirDiag",
-                        "episode quality tmdb=${item.tmdbId} season=$seasonNo ep=$epNo " +
-                            "top=${top}p src=${source.ifEmpty { "-" }} " +
-                            "engine=${engineTop}p mint=${mintTop}p",
+                        "episode check tmdb=${item.tmdbId} season=$seasonNo ep=$epNo " +
+                            "top=${top}p src=${source.ifEmpty { "-" }} engine=${engineTop}p",
                     )
+                    // Background: wait for this episode's show-wide mint (cancelled when leaving
+                    // Detail) and promote the tile to its vidfast rungs when it lands.
+                    val mint = withTimeoutOrNull(12 * 60_000L) {
+                        VidfastMintCache.await(item.tmdbId, item.type, seasonNo, epNo, timeoutMs = 0L)
+                    }
+                    if (mint != null) {
+                        val mintTop = qualityRung(mint.top)
+                        val newTop = maxOf(top, mintTop)
+                        val newSource = if (mintTop >= top && mintTop > 0) "vidfast-direct" else source
+                        episodeQualities[qKey] = EpisodeQuality(
+                            checking = false,
+                            topRung = newTop,
+                            source = newSource,
+                            failed = newTop < 720,
+                            deviceCapRung = deviceCapRung,
+                        )
+                        android.util.Log.i(
+                            "IvriirDiag",
+                            "episode mint tmdb=${item.tmdbId} season=$seasonNo ep=$epNo " +
+                                "top=${newTop}p src=${newSource.ifEmpty { "-" }} engine=${engineTop}p mint=${mintTop}p",
+                        )
+                    } else if (top < 720 && !tvPlaybackPending) {
+                        // Vidfast failed/cancelled without a result: try vixsrc (proven 720 source)
+                        // so the tile does not claim "no quality" when a 720 fallback exists.
+                        val vx = withTimeoutOrNull(8_000L) {
+                            withContext(Dispatchers.IO) {
+                                qualityProbeSemaphore.withPermit {
+                                    runCatching {
+                                        VixsrcDirect.resolve(item.tmdbId, item.type, seasonNo, epNo)
+                                    }.getOrNull()
+                                }
+                            }
+                        }
+                        val vxTop = qualityRung(vx?.top ?: 0)
+                        if (vxTop > 0) {
+                            episodeQualities[qKey] = EpisodeQuality(
+                                checking = false,
+                                topRung = vxTop,
+                                source = "vixsrc-direct",
+                                failed = vxTop < 720,
+                                deviceCapRung = deviceCapRung,
+                            )
+                            android.util.Log.i(
+                                "IvriirDiag",
+                                "episode quality tmdb=${item.tmdbId} season=$seasonNo ep=$epNo " +
+                                    "top=${vxTop}p src=vixsrc-direct engine=${engineTop}p mint=0p",
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -2268,6 +2329,10 @@ private fun DetailScreen(
         if (blockedReason != null || loading || startingPlayback) return
         val qKey = episodeQualityKey(seasonNumber, episodeNumber)
         val label = "${item.title}  S$seasonNumber E$episodeNumber"
+        val deviceCapRung = QualityMenuPolicy.deviceCapRung(
+            DeviceCapabilities.supportsUhd24("video/avc") ||
+                DeviceCapabilities.supportsUhd24("video/hevc"),
+        )
         tvPlaybackPending = true
         val startAt = if (startOver) 0L
         else if (seasonNumber == initialSeason && episodeNumber == initialEpisode) initialPositionMs else 0L
@@ -2287,13 +2352,9 @@ private fun DetailScreen(
             loading = true
             error = null
             queued = null
-            episodeQualities[qKey] = EpisodeQuality.checking()
+            episodeQualities[qKey] = EpisodeQuality.checking(deviceCapRung)
             try {
                 val activity = ctx.findActivity() ?: ctx
-                val deviceCapRung = QualityMenuPolicy.deviceCapRung(
-                    DeviceCapabilities.supportsUhd24("video/avc") ||
-                        DeviceCapabilities.supportsUhd24("video/hevc"),
-                )
                 val device4k = deviceCapRung >= 2160
                 val pref = PlayerPrefs.quality(ctx)
                 val wantsBest4k = device4k && QualityMenuPolicy.allowsBest4k(pref)
@@ -2363,7 +2424,7 @@ private fun DetailScreen(
                 }.distinctBy { it.url }
                 val primaryNative = mint?.url ?: enginePrimary?.url ?: vix?.url
                 if (primaryNative == null && candidates.isEmpty()) {
-                    episodeQualities[qKey] = EpisodeQuality.failed()
+                    episodeQualities[qKey] = EpisodeQuality.failed(deviceCapRung)
                     error = Str.noPlayableSource()
                     startingPlayback = false
                     return@launch
@@ -2441,7 +2502,7 @@ private fun DetailScreen(
                 error = e.message
                 tvPlaybackPending = false
                 startingPlayback = false
-                episodeQualities[qKey] = EpisodeQuality.failed()
+                episodeQualities[qKey] = EpisodeQuality.failed(deviceCapRung)
                 android.util.Log.w("IvriirDiag", "tv detail resolve failed: ${e.message}")
             } finally {
                 loading = false
@@ -3086,12 +3147,13 @@ private fun DetailScreen(
 }
 
 /** Cast strip on Detail: 2:3 headshots from TMDB (initial tile when TMDB has no photo), actor
- *  name and character in the mono label voice. Non-focusable info; D-pad scrolls past it. */
+ *  name and character in the mono label voice. Always ONE horizontal row: the whole cast is a
+ *  single scrollable list, never wrapping onto a second line at any font scale. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CastStrip(cast: List<EngineApi.CastMember>) {
-    // Tiles grow and wrap at large system font scales (8 fixed 92 dp tiles ran past the content
-    // edge at font_scale 2.0, measured G7); at the default scale the 8 tiles stay on one row.
+    // Tiles may grow at large system font scales; the row scrolls horizontally instead of wrapping
+    // (a FlowRow used to stack cast across two or more lines).
     val fontScale = LocalDensity.current.fontScale
     val tileWidth = if (fontScale <= 1.15f) 92.dp
         else 92.dp * (fontScale.coerceAtMost(2f) * 0.75f).coerceAtLeast(1f)
@@ -3106,12 +3168,11 @@ private fun CastStrip(cast: List<EngineApi.CastMember>) {
             }
         }
         Spacer(Modifier.height(8.dp))
-        FlowRow(
+        LazyRow(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            cast.take(8).forEach { member ->
+            items(cast) { member ->
                 Column(Modifier.width(tileWidth)) {
                     Box(
                         Modifier.width(56.dp).aspectRatio(2f / 3f)
@@ -3490,7 +3551,8 @@ private fun EpisodeRow(
  */
 @Composable
 private fun EpisodeQualityBadges(quality: EpisodeQuality?) {
-    val q = quality ?: EpisodeQuality.checking()
+    // Missing key = no active check (seeded states always exist); never render an eternal spinner.
+    val q = quality ?: EpisodeQuality.failed()
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(3.dp),
@@ -4280,11 +4342,13 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // A first frame proves the source is actually rendering; before that, a slow cold open is
     // expected, not a stall (see the startup grace in the watchdog).
     var sawFrame by remember(attempt) { mutableStateOf(false) }
-    // Playback has actually advanced past 0: on a 4K stream the first frame can render while the
-    // player is still filling its 10 s startup cushion, and that final buffering gap (>3 s on a
-    // slow side-loaded subtitle, measured 2026-12-15 on AFTMM) is startup, not a stall. Only a
-    // freeze AFTER the position has moved uses the 3 s rule; startup keeps the 20 s grace.
+    // Playback has actually advanced past its starting position AFTER the first frame: on a 4K
+    // stream the first frame can render while the player is still filling its startup cushion, and
+    // that final buffering gap (>3 s on a slow side-loaded subtitle, measured 2026-12-15 on AFTMM)
+    // is startup, not a stall. A resume/deep-link starts at pos>0 before any frame, so pos>0 alone
+    // is NOT proof of playback (it fired the 3 s watchdog during startup on S3E4 2026-12-16).
     var sawPlayback by remember(attempt) { mutableStateOf(false) }
+    var lastProgressPos by remember(attempt) { mutableStateOf(-1L) }
     // Backends that stalled during this playback: never bounce a rescue back to one.
     var stalledBackends by remember { mutableStateOf(emptySet<String>()) }
     // Timing for the in-flight swap, or null. Emitted exactly once when the swap resolves.
@@ -4408,6 +4472,26 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         attempts + extraCandidates.map {
             PlayAttempt(it.backend, it.url, it.referer ?: "https://vixsrc.to/", it.mimeType, it.headers)
         }
+    }
+    // Network reality check BEFORE the first frame: a 702-780 Mbps PHY link can still deliver only
+    // ~3-4 Mbps (measured on the AFTMM LAN test). One tiny ranged probe of the opening stream seeds
+    // ExoPlayer's bandwidth meter so the first chosen rendition is actually sustainable, instead of
+    // forcing 4K and rebuffering forever.
+    var linkProbeMbps by remember { mutableStateOf(0.0) }
+    var linkProbeDone by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        val first = allAttempts.firstOrNull()
+        val sample = if (first == null) null else withContext(Dispatchers.IO) {
+            LinkProbe.probe(first.url, first.referer, first.headers)
+        }
+        linkProbeMbps = sample?.mbps ?: 0.0
+        linkProbeDone = true
+        android.util.Log.i(
+            "IvriirDiag",
+            "linkprobe done=${sample != null} mbps=${"%.2f".format(sample?.mbps ?: 0.0)} " +
+                "host=${sample?.host ?: "-"} variant=${sample?.variantHeight ?: 0}p " +
+                "bytes=${sample?.bytes ?: 0} ms=${sample?.ms ?: 0}",
+        )
     }
     // Append [cand] and return its index in allAttempts. Dedupes identical backend+url so a
     // failing source cannot be appended over and over by watchdog/fallback retries.
@@ -4956,9 +5040,14 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         // after every native attempt failed, the error panel below owns the screen.
         // The player fills the rest of the screen; the up-next card sits on top of it.
         Box(Modifier.weight(1f).fillMaxWidth()) {
-        if (playbackError == null && allAttempts.isNotEmpty() && attempt < allAttempts.size) {
+        if (!linkProbeDone) {
+            Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                SgLabel(Str.checkingLink, color = SG.muted, size = ST.meta)
+            }
+        } else if (playbackError == null && allAttempts.isNotEmpty() && attempt < allAttempts.size) {
             val current = allAttempts[attempt]
             NativePlayer(
+                initialLinkMbps = linkProbeMbps,
                 hlsUrl = current.url,
                 referer = current.referer,
                 mimeType = current.mimeType,
@@ -5008,43 +5097,11 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     }
                 },
                 alreadyVidfast = allAttempts.getOrNull(attempt)?.let { it.url.contains("goldenkite.top") || it.url.contains("rapidbrook.top") } ?: false,
-                // A vidfast source IS the 4K source: start it pinned at 2160p so it does not climb
-                // 480p -> 1080p -> 2160p over ~50 s first. Auto on other sources is untouched.
-                // Pin the rendition for this attempt:
-                //   QA hook > explicit vidfast swap height > 2160 for a vidfast source > Auto.
-                // The explicit swap height is what lets a cold-origin 1080p rescue land on 1080p
-                // instead of climbing 480p -> 720p -> 1080p over ~50 s.
+                // Quality is never pinned to 2160 just because the source is vidfast: a vidfast
+                // source's 4K ladder is real, but the link still has to carry 15.9 Mbps. The
+                // bandwidth probe + ABR choose the opening rung; explicit QA / swap pins only.
                 pinHeight = if (request.qaPinHeight > 0) request.qaPinHeight
                             else if (vidfastPin > 0) vidfastPin
-                            else if (allAttempts.getOrNull(attempt)?.url?.let { u -> u.contains("goldenkite.top") || u.contains("rapidbrook.top") } == true) {
-                                // The engine's climbRung belongs to the CACHED ladder (cinesrc 1080
-                                // for Bad Day), not to the pre-minted vidfast source, which can be
-                                // 2160. Pinning the vidfast attempt to climbRung capped the stream at
-                                // 1080 forever: its ceiling was already 2160, so the auto-upgrade
-                                // never fired (measured 2026-12-14 on the AFTMM, Bad Day). Prefer
-                                // what the mint proved, then climbRung, then device capability.
-                                val mintTop = VidfastMintCache.peek(
-                                    request.tmdbId, request.type, request.season, request.episode,
-                                )?.top ?: 0
-                                val knownTop = maxOf(request.contractRung, mintTop)
-                                val deviceCap = if (DeviceCapabilities.supportsUhd24("video/avc") ||
-                                    DeviceCapabilities.supportsUhd24("video/hevc")
-                                ) 2160 else 1080
-                                // Auto/default and 2160 open at the best rung this device can
-                                // decode; an explicit 720/1080 pin is respected.
-                                val prefNow = PlayerPrefs.quality(context)
-                                val targetCap = if (prefNow != null && prefNow > 0 && prefNow < deviceCap) {
-                                    qualityRung(prefNow)
-                                } else {
-                                    deviceCap
-                                }
-                                when {
-                                    knownTop >= 2160 -> targetCap
-                                    request.climbRung in 1 until 2160 -> minOf(request.climbRung, targetCap)
-                                    knownTop > 0 -> minOf(qualityRung(knownTop), targetCap)
-                                    else -> targetCap
-                                }
-                            }
                             else 0,
                 warmJob = warmJob,
                 switchUi = switchUi,
@@ -5113,7 +5170,8 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     // always what the user/contract actually wants. Measured rule: a healthy segment
                     // fetch is well under 3 s even on a cold origin; a real freeze is not.
                     if (!watchdogFired) {
-                        if (pos > 0) sawPlayback = true
+                        if (sawFrame && lastProgressPos >= 0 && pos > lastProgressPos) sawPlayback = true
+                        if (pos > lastProgressPos) lastProgressPos = pos
                         if (pos > stallPos) {
                             stallPos = pos
                             stallSince = now
@@ -5998,6 +6056,8 @@ private fun NativePlayer(
     subtitle: String = "",
     /** Extra request headers a device-minted source needs, verbatim (vidfast). */
     extraHeaders: Map<String, String> = emptyMap(),
+    /** Real delivered link throughput measured before the first frame (Mbps, 0 = unknown). */
+    initialLinkMbps: Double = 0.0,
     /** The stream's real max rendition height, reported once known (0 when unknown). */
     onStreamMax: (Int) -> Unit = {},
     /** QA only: pin this rendition height for this playback, bypassing the saved preference. */
@@ -6086,34 +6146,44 @@ private fun NativePlayer(
     // Read once per player instance; changes go through applyQuality().
     // A QA pin wins for this playback only and is never persisted.
     val savedQuality = remember(attemptKey) { if (pinHeight > 0) pinHeight else PlayerPrefs.quality(context) }
-    // The rung PLAY opens at: an explicit pin wins, then the engine contract, then Auto (720).
-    // Opening at the contract is the whole point of P2 - discovering it after PLAY is what made
-    // every 1080p title start at 720 and climb late (or never).
-    val openRung: Int? = savedQuality ?: contractRung.takeIf { it > 0 }
-    // The ceiling is the highest rung the DEVICE can decode, not the contract rung: ABR then
-    // climbs 1080 -> 2160 on a segment boundary with no queue reset. A mid-play repin to
-    // promote would flush the buffer instead (HlsSampleStreamWrapper sets forceReset=true
-    // whenever the selected track list changes - measured as the old 4 s state=2 buf=0 blip).
-    // A saved preference is a CAP, not just an opening rung: with max = climbRung a device
-    // pinned at 1080 climbed to 2160 anyway (measured on AFTMM: pin=1080, max=2160, rend
-    // 3840x2160 at bw=68 Mbps). Only Auto/contract playback may use the climb ceiling.
+    // The ceiling is the highest rung the DEVICE can decode. A saved preference is a cap, never a
+    // promise: on a measured 4 Mbps link a saved 2160 must still open at a sustainable rung.
     val deviceBestCap = QualityMenuPolicy.deviceCapRung(
         DeviceCapabilities.supportsUhd24("video/avc") ||
             DeviceCapabilities.supportsUhd24("video/hevc"),
     )
-    // Auto/best opens at the highest rung this device can decode (or the contract/climb ceiling
-    // when known); an explicit saved pin caps it. Auto is no longer capped to 720p.
-    val maxRung: Int? = if (savedQuality != null) {
-        savedQuality
+    val pinRung = savedQuality?.coerceAtMost(deviceBestCap)
+    val maxRung: Int? = if (pinRung != null) {
+        pinRung
     } else {
-        maxOf(contractRung, climbRung).takeIf { it > 0 } ?: deviceBestCap
+        maxOf(contractRung, climbRung).takeIf { it > 0 }?.coerceAtMost(deviceBestCap) ?: deviceBestCap
     }
-    // 2160p-class playback needs different buffer/decoder treatment than 720p.
-    val wantsUhd = (maxRung ?: 0) >= 1440
-    // Kept so the per-second diag can print the estimate ABR is using: on the TV that number
-    // decides whether a 1080 -> 2160 climb happens (it needs estimate x 0.7 >= the 4K bitrate,
-    // i.e. >= 17.5 Mbps for The Odyssey's 12 256 kbps).
-    val bwMeter = remember(attemptKey) { DefaultBandwidthMeter.Builder(context).build() }
+    // Measured link -> sustainable opening rung (conservative 0.55 link margin).
+    val startRungFromLink = if (initialLinkMbps > 0.0) {
+        QualityMenuPolicy.sustainableRung(initialLinkMbps, maxRung ?: deviceBestCap)
+    } else 0
+    val pinTooSlow = pinRung != null && startRungFromLink in 1 until pinRung
+    // Cap this attempt at the measured-sustainable rung: ABR must not climb to 1080/4K mid-play
+    // on a link that cannot carry it (measured 4.6 Mbps -> jumped 480 -> 1080 -> 4.9 s stall ->
+    // back to 720 on the TV). The picker still lists real renditions and a manual pin / later
+    // playback on a recovered link can use them.
+    val ceilingRung = if (startRungFromLink > 0) {
+        minOf(maxRung ?: deviceBestCap, startRungFromLink)
+    } else minOf(maxRung ?: deviceBestCap, minOf(deviceBestCap, 1080))
+    // The rung PLAY opens at (diagnostic only; ExoPlayer's bandwidth meter seeded with the probe
+    // makes the real selection).
+    val openRung: Int? = if (startRungFromLink > 0) startRungFromLink
+        else (pinRung ?: contractRung.takeIf { it > 0 })
+    // 2160p-class playback gets the shorter buffer window; a slow link opening at 720p keeps the
+    // larger 720/1080 buffer even if the source's ceiling is 4K.
+    val wantsUhd = ceilingRung >= 1440
+    // Seed the meter with the measured link so the very first track choice is sustainable rather
+    // than starting at a hardcoded 1-3 Mbps estimate or forcing the top rendition.
+    val bwMeter = remember(attemptKey) {
+        DefaultBandwidthMeter.Builder(context).apply {
+            if (initialLinkMbps > 0.0) setInitialBitrateEstimate((initialLinkMbps * 1_000_000).toLong())
+        }.build()
+    }
     android.util.Log.i(
         "IvriirDiag",
         "qaHook player after=$qaQualityAfterMs",
@@ -6136,11 +6206,14 @@ private fun NativePlayer(
                 // Longer upshift hysteresis + a stricter bandwidth fraction stops the ping-pong.
                 DefaultTrackSelector(
                     context,
+                    // 0.8 = use 80% of ExoPlayer's bandwidth estimate. The opening rung is also
+                    // capped by QualityMenuPolicy.sustainableRung (conservative 0.55 link margin),
+                    // so ABR cannot jump to a rendition the measured link cannot hold.
                     AdaptiveTrackSelection.Factory(
-                        20_000,  // min duration before a quality INCREASE
-                        40_000,  // max duration before a quality DECREASE
-                        40_000,  // min duration to retain after a discard
-                        0.6f,    // bandwidthFraction: require 60% headroom, not 70%
+                        12_000,  // min duration before a quality INCREASE
+                        15_000,  // max duration before a quality DECREASE
+                        20_000,  // min duration to retain after a discard
+                        0.8f,    // bandwidthFraction
                     ),
                 ),
             )
@@ -6174,13 +6247,12 @@ private fun NativePlayer(
                     .setBufferDurationsMs(
                         if (wantsUhd) 30_000 else 60_000,
                         if (wantsUhd) 60_000 else 90_000,
-                        // Startup cushion. 3 s was the actual cause of "1080p buffers a lot":
-                        // the player began at 5.7 Mbps with 3.4 s in hand, one slow side-load
-                        // (a 1.1 s subtitle fetch) drained it and it stalled, which then looked
-                        // like the rendition being too heavy. Measured throughput at 1080p is
-                        // 125+ Mbps, so the fix is a real cushion, not a lower rendition.
-                        if (wantsUhd || savedQuality != null) 10_000 else 3_000,
-                        8_000,
+                        // Startup cushion: 3 s for every tier. The old 10 s cushion for UHD/pins
+                        // needed ~20 MB of 4K before any frame, which on a slow link looked like
+                        // an eternal black/buffering screen. The probe now picks a rung the link
+                        // sustains, so a small cushion starts playback promptly.
+                        3_000,
+                        5_000,
                     )
                     // Byte ceiling sized to hold that buffer at the chosen bitrate.
                     .setTargetBufferBytes(80 * 1024 * 1024)
@@ -6228,36 +6300,15 @@ private fun NativePlayer(
                 // rejects 1920x1088/2592x1080 encodes of the same class. Auto keeps the old
                 // 1280x720 default only when there is no contract to open at.
                 .setMaxVideoSize(
-                    maxRung?.let { PlaybackPolicy.ceilingFor(it).first } ?: 1920,
-                    maxRung?.let { PlaybackPolicy.ceilingFor(it).second } ?: 720,
+                    PlaybackPolicy.ceilingFor(ceilingRung).first,
+                    PlaybackPolicy.ceilingFor(ceilingRung).second,
                 )
-                .setMaxVideoBitrate(maxRung?.let { Int.MAX_VALUE } ?: AUTO_MAX_BITRATE)
-                // A pinned 4K player must OPEN at 4K: ABR starts from the bandwidth estimate
-                // (measured 2400 kbps -> 1280x720) and the user sees a 720 picture after asking
-                // for 4K until it climbs, if it climbs at all.
-                .apply {
-                    if ((savedQuality ?: 0) >= 2160 || vidfastPin >= 2160) {
-                        setForceHighestSupportedBitrate(true)
-                    }
-                }
-                // An explicit pin also sets a MIN floor. Without it ABR downshifted a pinned 1080p
-                // to 720p the instant the player re-buffered after a swap (measured on the TV: the
-                // standby rendered 1080, then a buffering blip left it on 720 for good).
-                .apply {
-                    // MIN floor only for 1080p-class pins (see PlaybackPolicy.pinFloor): a 4K target
-                    // gets (0,0) so the 1080 segments it serves while climbing stay eligible.
-                    if (savedQuality != null) {
-                        val (fw, fh) = PlaybackPolicy.pinFloor(savedQuality)
-                        setMinVideoSize(fw, fh)
-                    } else if (contractRung > 0) {
-                        // A deterministic initial pin for the first ~4 s (released below).
-                        // Meter seeding is not an option: a standby player's bandwidth meter
-                        // is baked into its Builder, and the engine's sourceKbps is a
-                        // datacenter number - ABR would still open at estimate x 0.7.
-                        val (fw, fh) = PlaybackPolicy.pinFloor(contractRung)
-                        setMinVideoSize(fw, fh)
-                    }
-                }
+                .setMaxVideoBitrate(Int.MAX_VALUE)
+                // NEVER setForceHighestSupportedBitrate: that pinned 4K opened at 3840x2160 even
+                // when the measured link was 3-4 Mbps (it needs 15.9 Mbps), producing permanent
+                // rebuffering. The probe-seeded bandwidth meter + ABR choose the opening rung;
+                // an explicit 4K preference sets the ceiling (2160), not the opening track.
+                .setMinVideoSize(0, 0)
                 // Start on the lightest rendition so the first segment downloads quickly, then
                 // let the ABR climb (see onPlaybackStateChanged). NOTE: not measurably faster on
                 // this CDN (measured 12.5 s -> 13 s), kept because it costs nothing and helps
@@ -6270,12 +6321,10 @@ private fun NativePlayer(
                 .build()
         }
     }
-    // The contract pin is NOT released on a timer any more: every selection change forces an
-    // HLS queue reset, which wiped the buffer at 4 s (state=2 buf=0). It is released only
-    // reactively, after ~1.5 s of real buffering, which is the case it was meant to protect.
-    var contractPinActive by remember(attemptKey) {
-        mutableStateOf(savedQuality == null && contractRung > 0)
-    }
+    // No startup MIN floor: the probe-seeded ABR picks the opening rung. A floor is only added
+    // later by pin restore once healthy throughput proves it; that restore sets this flag so a
+    // subsequent stall can release the floor again.
+    var contractPinActive by remember(attemptKey) { mutableStateOf(false) }
     var pinStallTicks by remember(attemptKey) { mutableStateOf(0) }
     // Startup buffering is normal; the pin should only be dropped once playback has actually
     // started and THEN starves (measured: a 1.5 s startup buffer released the pin at t=0.7 s).
@@ -6283,8 +6332,9 @@ private fun NativePlayer(
     LaunchedEffect(attemptKey) {
         android.util.Log.i(
             "IvriirDiag",
-            "contract rung=$contractRung kbps=$contractKbps open=${openRung ?: 0} " +
-                "climb=$climbRung max=${maxRung ?: 0} pin=${savedQuality ?: 0}",
+            "contract rung=$contractRung kbps=$contractKbps link=${"%.2f".format(initialLinkMbps)}Mbps " +
+                "open=${openRung ?: 0} ceiling=$ceilingRung climb=$climbRung max=${maxRung ?: 0} " +
+                "pin=${savedQuality ?: 0} pinTooSlow=$pinTooSlow pinRung=${pinRung ?: 0}",
         )
     }
     var isPlaying by remember { mutableStateOf(true) }
@@ -6364,9 +6414,15 @@ private fun NativePlayer(
         // whose contract tops at 1080 used to initialize this to 2160, and the settle check then
         // announced "FAILED 2160 (4K)" 12 s into healthy 1080p playback (measured 2026-12-14,
         // The Simpsons S37E1, vidfast 1080p). Clamp the initial target to the known contract.
+        // When a saved pin (or initial 4K ask) cannot be carried by the measured link, start as
+        // Auto so the quality rail's selected row matches what actually plays; a later fast link
+        // can still climb to the pin via the ceiling.
         mutableStateOf(
-            if (savedQuality != null && contractRung in 1 until savedQuality) contractRung
-            else savedQuality,
+            when {
+                pinTooSlow -> null
+                pinRung != null && contractRung in 1 until pinRung -> contractRung
+                else -> pinRung
+            },
         )
     }
     // The rendition actually being decoded. `currentQuality` is the pin/target; the footer shows
@@ -6537,6 +6593,7 @@ private fun NativePlayer(
             SegmentWarmer.warmLoop(
                 variantUrl = variant,
                 referer = referer,
+                headers = extraHeaders,
                 positionMs = { warmPosMs.get() },
                 shouldStop = { stop.get() || warmEnded.get() },
             ) { aheadNow ->
@@ -6717,34 +6774,9 @@ private fun NativePlayer(
             )
         }
 
-        // A saved 1080p/4K preference starts on that rendition, which on a cold CDN is exactly
-        // the case that used to stall. Warm its segments in the background immediately, so the
-        // buffer fills from the edge instead of from a 1.2-1.9 Mbps origin pull.
-        if ((savedQuality ?: 0) >= 1080) {
-            scope.launch {
-                val variant = withContext(Dispatchers.IO) {
-                    EngineApi.renditionUrl(hlsUrl, referer, savedQuality!!)
-                }
-                if (variant != null) {
-                    // Only warm a link that could plausibly sustain it, and warm it CO-OPERATIVELY.
-                    //
-                    // The old unconditional warm competed with ExoPlayer for the same origin and
-                    // made a cold title worse, not better. SegmentWarmer here is a single batch that
-                    // stops as soon as a stall is observed, so a starving link does not get a second
-                    // consumer.
-                    withContext(Dispatchers.IO) {
-                        SegmentWarmer.warm(
-                            variantUrl = variant,
-                            referer = referer,
-                            fromSegment = (startPositionMs / 4_000L).toInt(),
-                            shouldStop = { lastMbps in 0.01..1.5 },
-                        ) { n -> warming = "warming ${heightLabel(savedQuality!!)} $n/${SegmentWarmer.TARGET_AHEAD}" }
-                    }
-                    warming = null
-                    if (lastMbps !in 0.01..1.5) warmVariant = variant
-                }
-            }
-        }
+        // (Startup edge-warm loop removed: SegmentWarmer.warm read only headers and closed the
+        // body, so it warmed nothing while firing up to 20 aborted GETs that competed with the
+        // player — measured 2026-12-16 alongside the 4K pin rebuffer.)
 
         // The stream's real ceiling: from the recorded ladder when present (no extra fetch),
         // otherwise a master read. Reported upward ALWAYS, because the Detail-planned vidfast
@@ -6994,8 +7026,14 @@ private fun NativePlayer(
             // The stall path releases the MIN floor so ABR can drop while the CDN is bad; nothing
             // used to put it back, so one dip left a pinned session on 720 for good (measured: a
             // 300 s run ended rend=1280x720 with the pin still 2160). Restore it when healthy.
-            val pin = savedQuality ?: 0
-            val needMbps = if (pin >= 2160) 18.0 else 10.0  // a restore forceResets the buffer
+            val pin = pinRung ?: 0
+            // a restore forceResets the buffer; require the real link speed needed for this rung
+            val needMbps = if (pin > 0) QualityMenuPolicy.requiredMbps(pin) else 0.0
+            // Network estimate from ExoPlayer's meter (cache reads are correctly ignored there;
+            // the old lastMbps was inflated to 100-1000 Mbps by local SwapCache hits). The meter
+            // reports BITS PER SECOND, so convert to Mbps by 1_000_000 (not 1_000 — that compared
+            // 4687 "Mbps" vs 18 and fired a pin restore on a 4.7 Mbps link, measured 2026-12-16).
+            val netMbps = bwMeter.bitrateEstimate / 1_000_000.0
             // Restoring the floor IS a selection change: HlsSampleStreamWrapper sets forceReset and
             // clears mediaChunks, wiping the buffer. A 720p stream builds 20 s of buffer even on a
             // slow link, so require real headroom, cap the restores, and space them out.
@@ -7003,7 +7041,7 @@ private fun NativePlayer(
             // 1080/2160 by itself, re-imposing (1440,720) shrinks the track list 3 -> 2 and wipes
             // the buffer for zero benefit (ABR climbs 1080 -> 2160 on a segment boundary).
             if (pin >= 1080 && nowRend != null && nowRend < 1080 && nowRend < pin &&
-                (buffered - position) > 20_000 && lastMbps >= needMbps &&
+                (buffered - position) > 20_000 && netMbps >= needMbps &&
                 lastPinRestoreCount < 2 &&
                 System.currentTimeMillis() - lastPinRestoreMs > 30_000
             ) {
@@ -7017,9 +7055,10 @@ private fun NativePlayer(
                     .setMaxVideoSize(cw, ch)
                     .setMaxVideoBitrate(Int.MAX_VALUE)
                     .build()
+                contractPinActive = true
                 android.util.Log.i(
                     "IvriirDiag",
-                    "pin restore target=${pin}p rend=${nowRend}p bw=${lastMbps}Mbps " +
+                    "pin restore target=${pin}p rend=${nowRend}p net=${"%.2f".format(netMbps)}Mbps " +
                         "buf=${buffered - position}ms n=$lastPinRestoreCount",
                 )
             }
@@ -7292,17 +7331,18 @@ private fun NativePlayer(
         //
         // lastMbps is the throughput of the segment just fetched for the stream we are playing. If
         // it comfortably exceeds the target rendition, pin immediately: there is nothing to warm.
-        val targetKbps = if (height != null) height * 6 else 0   // ~rough AVC kbps per line
-        val fastEnough = PlaybackPolicy.fastEnoughFor(height, lastMbps)
-        // Cold link: the origin cannot sustain the target at all. Warming would starve playback
-        // (it competes for the same ~1-2 Mbps) and pinning cannot help either, because there is no
-        // data to decode at that quality.
-        //
-        // Threshold is an explicit 6 Mbps for 1080p-class asks rather than the derived ~6.5: a
-        // measured 1692 kbps cinesrc origin is nowhere near 1080p, and the TV run showed the pin
-        // decoding 1080 then draining straight back to 720. Anything under 6 Mbps is the same
-        // situation. (4K keeps the derived target, which is far higher anyway.)
-        val tooCold = PlaybackPolicy.tooColdFor(height, lastMbps)
+        // Use ExoPlayer's network estimate (cache reads excluded), not lastMbps which local
+        // SwapCache hits inflated to hundreds of Mbps.
+        val linkMbps = bwMeter.bitrateEstimate / 1_000_000.0
+        val linkKnown = linkMbps > 0.0
+        // With a measured link, the 45%-headroom sustainable rung is the gate. The old warm loop
+        // required 2x the target bitrate (8.6 Mbps for 720p), so picking 720p on a 5.6 Mbps link
+        // started a 20-segment full-body background warm that competed with playback. No warm is
+        // needed once the link itself can carry the rung; only a too-slow link is refused.
+        val fastEnough = if (linkKnown) true else PlaybackPolicy.fastEnoughFor(height, linkMbps)
+        val tooCold = if (linkKnown && height != null) {
+            linkMbps < QualityMenuPolicy.requiredMbps(height)
+        } else PlaybackPolicy.tooColdFor(height, linkMbps)
         if (tooCold && height != null) {
             // Do NOT give up on the quality the user asked for. cinesrc is cold, but vidfast is a
             // DIFFERENT CDN - measured 96-150 Mbps there - so mint it pinned to the requested
@@ -7319,8 +7359,13 @@ private fun NativePlayer(
                 rescueRequested = true
                 onRescueAt(height!!)
             } else {
-                warming = "origin only ${"%.1f".format(lastMbps)} Mbps - " +
+                val need = QualityMenuPolicy.requiredMbps(height)
+                val msg = "${heightLabel(height)} needs ~${"%.0f".format(need)} Mbps - " +
+                    "link ${"%.1f".format(linkMbps)} Mbps"
+                warming = "origin only ${"%.1f".format(linkMbps)} Mbps - " +
                     "no alternative available"
+                // A refused quality must say why (the footer banner shows FAILED messages briefly).
+                switchUi.value = SwitchUi(heightLabel(height), SwitchPhase.FAILED, message = msg)
             }
             closeMenus()
             return
@@ -7341,7 +7386,7 @@ private fun NativePlayer(
                 warmJob.value = job
                 val stored = ladderVariants.firstOrNull { it.rung == height }?.variantUrl
                 val variant = stored ?: withContext(Dispatchers.IO) {
-                    EngineApi.renditionUrl(hlsUrl, referer, height!!)
+                    EngineApi.renditionUrl(hlsUrl, referer, height!!, extraHeaders)
                 }
                 if (variant != null) {
                     warming = "warming ${heightLabel(height)}"
@@ -7391,11 +7436,13 @@ private fun NativePlayer(
         }
         val params = exoPlayer.trackSelectionParameters.buildUpon()
         if (height == null) {
-            // Auto = best available on this device, not a 1080/720 cap. Clear any pin floor.
-            val cap = QualityMenuPolicy.deviceCapRung(
+            // Auto = best available on this device, still capped by the measured link so returning
+            // to Auto cannot reopen 1080/4K on a 5 Mbps TV link.
+            val devCap = QualityMenuPolicy.deviceCapRung(
                 DeviceCapabilities.supportsUhd24("video/avc") ||
                     DeviceCapabilities.supportsUhd24("video/hevc"),
             )
+            val cap = if (linkKnown) QualityMenuPolicy.sustainableRung(linkMbps, devCap) else devCap
             val (cw, ch) = PlaybackPolicy.ceilingFor(cap)
             params.setMaxVideoSize(cw, ch)
                 .setMinVideoSize(0, 0)
@@ -7822,7 +7869,12 @@ private fun NativePlayer(
                 // switch left 'PREPARING 2160P (4K)' on screen and (with the old hide gate) kept
                 // the whole OSD from hiding. It is still fully debuggable - `switch ui phase=`,
                 // `switch rend`, `switch ready` and `swap trigger=` all land in `IvriirDiag`.
-                val banner: SwitchUi? = null
+                // Only FAILED switch messages are drawn (self-clearing after 8 s). A refused
+                // quality must explain itself ("4K needs ~29 Mbps - link 5.1 Mbps"); PREPARING/
+                // READY banners used to stay up and block OSD auto-hide, so those stay hidden.
+                val banner: SwitchUi? = switchUi.value?.takeIf {
+                    it.phase == SwitchPhase.FAILED && !it.message.isNullOrBlank()
+                }
                 banner?.let { ui ->
                     Row(
                         Modifier.fillMaxWidth()
@@ -8045,6 +8097,23 @@ private fun NativePlayer(
             ) {
                 Column(Modifier.sgDecorative()) {
                     SgLabel(Str.qaOsdPinned, color = SG.amber, size = ST.micro)
+                    val linkTxt = if (initialLinkMbps > 0.0) "%.1f".format(initialLinkMbps) else "?"
+                    val pinTxt = when {
+                        pinRung == null -> "AUTO"
+                        pinTooSlow -> "PIN ${heightLabel(pinRung)} > LINK"
+                        else -> "PIN ${heightLabel(pinRung)}"
+                    }
+                    SgLabel(
+                        "LINK $linkTxt Mbps  CEIL ${heightLabel(ceilingRung)}  $pinTxt",
+                        color = SG.ink,
+                        size = ST.micro,
+                    )
+                    SgLabel(
+                        "ACTIVE ${activeHeight?.let(::heightLabel) ?: "-"}  " +
+                            "${diagBackend.ifEmpty { "-" }}  BUF ${aheadSecNow}s",
+                        color = SG.signal,
+                        size = ST.micro,
+                    )
                     // Static advice moved off the footer so the live status never competes with it.
                     SgLabel(Str.qaRebufferHint, color = SG.muted, size = ST.micro)
                 }

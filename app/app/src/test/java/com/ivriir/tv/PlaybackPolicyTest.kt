@@ -128,6 +128,8 @@ class PlaybackPolicyTest {
     @Test
     fun `720p pin gets a matching floor`() {
         assertEquals(960 to 720, PlaybackPolicy.pinFloor(720))
+        // A 480p pin must admit the 480p track (the old 640x720 floor excluded it).
+        assertEquals(640 to 480, PlaybackPolicy.pinFloor(480))
     }
 
     // --- stalled ----------------------------------------------------------------------------

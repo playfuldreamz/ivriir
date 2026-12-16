@@ -123,6 +123,7 @@ internal object Str {
     const val savedState = "Saved"
     const val resolvingSource = "\u2026 RESOLVING SOURCE"
     const val checkingSource = "CHECKING SOURCE"
+    const val checkingLink = "CHECKING LINK\u2026"
     const val checkAgain = "CHECK AGAIN"
     const val loadingButton = "\u2026 LOADING"
     const val blockedPill = "BLOCKED"

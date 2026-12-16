@@ -89,7 +89,7 @@ object PlaybackPolicy {
         // 1920x1080 (the rung a cold open lands on) and excludes 1280x720. Using h*4/3 here
         // gave 2160 a 2880-wide floor, which re-created the old bug where 1080 was excluded.
         if (h >= 1080) return 1440 to 720
-        return (h * 4 / 3) to 720
+        return (h * 4 / 3) to h
     }
 
     /**

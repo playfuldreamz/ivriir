@@ -139,6 +139,27 @@ class EpisodeQualityPolicyTest {
     }
 
     @Test
+    fun `sustainable rung follows measured link with conservative headroom`() {
+        // TV measurement 2026-12-16: 3.2-5.4 Mbps bursty link. 480p needs 2.36 Mbps, 720p
+        // 5.56, 1080p 10.96, 4K 28.87 with the 0.55 safety fraction.
+        assertEquals(480, QualityMenuPolicy.sustainableRung(4.0, 2160))
+        assertEquals(480, QualityMenuPolicy.sustainableRung(5.4, 2160))
+        assertEquals(720, QualityMenuPolicy.sustainableRung(6.0, 2160))
+        assertEquals(720, QualityMenuPolicy.sustainableRung(10.0, 2160))
+        assertEquals(1080, QualityMenuPolicy.sustainableRung(12.0, 2160))
+        assertEquals(2160, QualityMenuPolicy.sustainableRung(30.0, 2160))
+        assertEquals(1080, QualityMenuPolicy.sustainableRung(30.0, 1080))
+        assertEquals(480, QualityMenuPolicy.sustainableRung(0.0, 2160))
+        assertEquals(6030, QualityMenuPolicy.bitrateKbps(1080))
+    }
+
+    @Test
+    fun `required link mbps matches bitrate over headroom fraction`() {
+        assertEquals(5.5581, QualityMenuPolicy.requiredMbps(720), 0.001)
+        assertEquals(28.8709, QualityMenuPolicy.requiredMbps(2160), 0.001)
+    }
+
+    @Test
     fun `vidfast 1080 top does not advertise 4k`() {
         val rows = QualityMenuPolicy.rows(
             streamRungs = listOf(720, 480),

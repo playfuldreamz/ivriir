@@ -16,19 +16,17 @@ object PlayerPrefs {
     private const val KEY_DEBUG_OSD = "debug_osd"
 
     /**
-     * Pinned rendition height in pixels, or null for Auto (adaptive).
+     * Pinned rendition height in pixels, or null for Auto (adaptive best quality).
      *
-     * Highest quality by default: with no explicit choice yet this reports 4K, and the source
-     * ladder plus the device clamp decide what is actually reachable. An explicit Auto is stored as
-     * 0 WITH the chosen flag, so picking Auto is respected on the next launch.
+     * Highest quality by default: with no explicit choice yet this reports Auto (null), which
+     * allows the best rung the device/stream can carry (4K on a UHD TV) and lets the player pick
+     * the sustainable opening rung from a measured link probe. A saved explicit choice is returned
+     * verbatim so the player can still adapt when the link cannot carry it.
      */
     fun quality(context: Context): Int? {
-        // Highest quality first: with no explicit choice yet, ask for 4K. The measured contract
-        // caps it where the ladder is lower, and the vidfast 4K path covers titles whose cached
-        // ladder stops at 1080p. An explicit Auto (0 + chosen flag) is respected afterwards.
         // Saved quality is per profile (main keeps the legacy keys).
         val p = prefs(context)
-        if (!p.getBoolean(Profiles.scopedKey(context, KEY_QUALITY_SET), false)) return 2160
+        if (!p.getBoolean(Profiles.scopedKey(context, KEY_QUALITY_SET), false)) return null
         val v = p.getInt(Profiles.scopedKey(context, KEY_QUALITY), 0)
         return if (v > 0) v else null
     }

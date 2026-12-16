@@ -306,7 +306,11 @@ internal object VidfastMintCache {
                 // timed out at 25 s and wrongly fell back to vixsrc 720 while a solo tap minted in
                 // ~12 s). Give background show prefetch a 60 s budget; explicit tap/play mints
                 // keep the tighter 25 s budget because they preempt the pool and run ~12-14 s.
-                timeoutMs = if (job.source == "show") 60_000L else VidfastDirect.TIMEOUT_MS,
+                timeoutMs = when (job.source) {
+                    "show" -> 60_000L
+                    "play", "detail" -> 35_000L
+                    else -> VidfastDirect.TIMEOUT_MS
+                },
                 cancel = { job.cancelled.get() || job.dropped.get() },
                 slot = slot,
             )
@@ -396,29 +400,10 @@ internal object VidfastMintCache {
                     "src=${job.source} slot=$slot",
             )
             job.deferred.complete(e)
-            // Only explicit Detail/Play/Search/Next mints prime the first media segment; show-wide
-            // prefetch stores URL+headers only so 40 episodes do not churn hundreds of MB in SwapCache.
-            if (job.source != "show" && top > 0) {
-                val deviceCap = if (
-                    DeviceCapabilities.supportsUhd24("video/avc") ||
-                    DeviceCapabilities.supportsUhd24("video/hevc")
-                ) 2160 else 1080
-                val openRung = QualityMenuPolicy.bestAvailable(null, deviceCap, top)
-                val pfKey = LadderPrefetch.key(key.tmdbId, key.type, key.season, key.episode, st.url)
-                scope.launch {
-                    runCatching {
-                        LadderPrefetch.prefetch(
-                            context = job.context.applicationContext,
-                            cacheKey = pfKey,
-                            masterUrl = st.url,
-                            referer = st.referer,
-                            extraHeaders = st.headers,
-                            rung = openRung,
-                            segments = 1,
-                        )
-                    }
-                }
-            }
+            // Background segment prefetch removed: for a "play" mint it raced the player with a
+            // hardcoded 4K first segment (14.5 MB) — catastrophic on a 4 Mbps link where the
+            // player had correctly chosen 720p. Master/playlist reads are tiny; the player loads
+            // its sustainably chosen rung itself.
         } else {
             synchronized(lock) {
                 running.remove(job)

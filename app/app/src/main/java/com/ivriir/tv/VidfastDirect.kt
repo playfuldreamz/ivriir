@@ -13,6 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicReferenceArray
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -57,6 +58,8 @@ object VidfastDirect {
     private const val DEFAULT_IDLE_RELEASE_MS = 30 * 60_000L
     private val mainHandler = Handler(Looper.getMainLooper())
     private val warmViews = arrayOfNulls<WebView>(MAX_SLOTS)
+    /** Which resolveAttempt currently owns each slot; stale cleanup must not clobber a newer page. */
+    private val slotTokens = AtomicReferenceArray<Any?>(MAX_SLOTS)
     @Volatile
     private var anyWarm: Boolean = false
     private val activeMints = AtomicInteger(0)
@@ -125,6 +128,7 @@ object VidfastDirect {
         pendingReleaseReason = null
         var released = 0
         for (i in 0 until MAX_SLOTS) {
+            slotTokens.set(i, null)
             val wv = warmViews[i] ?: continue
             warmViews[i] = null
             try {
@@ -314,10 +318,19 @@ object VidfastDirect {
         }
 
         activeMints.incrementAndGet()
+        val token = Any()
         // Drive the parked (reused) WebView on the main thread.
         main.post {
             try {
+                // A job dropped before its page starts must not load anything (it would leave a
+                // stale page competing with the replacement mint on this same slot).
+                if (cancel()) {
+                    note("cancelled-before-load")
+                    latch.countDown()
+                    return@post
+                }
                 mainHandler.removeCallbacks(idleReleaseRunnable)
+                slotTokens.set(slotIndex, token)
                 val wv = ensureView(context, slotIndex)
                 webRef.set(wv)
                 // Stop anything still running from the previous mint before swapping the client.
@@ -426,7 +439,12 @@ object VidfastDirect {
         main.post {
             try {
                 val wv = webRef.get()
-                if (wv != null && pendingReleaseReason == null) {
+                // Only clean up if THIS attempt still owns the slot. A preempted job returns
+                // ~250 ms before the replacement worker posts its load; without this token the
+                // old job's stopLoading/about:blank raced and clobbered the replacement page
+                // (measured 2026-12-16: play mint for From S3E4 loaded then never fetched
+                // _protection/v3 and timed out; vixsrc 720 fallback).
+                if (wv != null && pendingReleaseReason == null && slotTokens.get(slotIndex) === token) {
                     try { wv.stopLoading() } catch (_: Exception) { }
                     try { wv.loadUrl("about:blank") } catch (_: Exception) { }
                 }
