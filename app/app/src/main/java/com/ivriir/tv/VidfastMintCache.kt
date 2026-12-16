@@ -301,6 +301,12 @@ internal object VidfastMintCache {
                 type = key.type,
                 season = key.season,
                 episode = key.episode,
+                // Show-wide prefetch runs 3 WebViews concurrently; on the 1.8 GB Fire TV the
+                // protection JS takes >25 s under that load (measured 2026-12-16: ep1/2..1/4 all
+                // timed out at 25 s and wrongly fell back to vixsrc 720 while a solo tap minted in
+                // ~12 s). Give background show prefetch a 60 s budget; explicit tap/play mints
+                // keep the tighter 25 s budget because they preempt the pool and run ~12-14 s.
+                timeoutMs = if (job.source == "show") 60_000L else VidfastDirect.TIMEOUT_MS,
                 cancel = { job.cancelled.get() || job.dropped.get() },
                 slot = slot,
             )
