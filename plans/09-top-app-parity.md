@@ -787,3 +787,16 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   lastUpdateTime 03:26:47 UTC). Playing 12 Angry Men/Spider-Man added history/Continue
   ('BECAUSE YOU WATCHED SPIDER-MAN: BRAND NEW DAY'); no pm clear on TV. Older 300 s 4K TV
   verifier soak not run. No deploy; subtitles untouched/parked.
+
+### 2026-12-16 - Series per-episode quality tiles + show-wide concurrent prefetch + best-quality playback + picker fix
+
+- From S3E4 bug fix (user directive: best quality, per-episode check marks, concurrent all episodes/seasons, fixed picker):
+  - Series Detail removes the single top quality pill row; every episode tile shows small 720/1080/4K badges with an amber spinner while checking, then check marks for proven rungs. New `EpisodeQuality.kt` + `EpisodeQualityPolicyTest.kt` (10 tests).
+  - `VidfastDirect.kt`: 3-slot parked WebView pool (MAX_SLOTS=3), per-slot resolveAttempt; ignores stale playlist before new page starts.
+  - `VidfastMintCache.kt`: 3-worker concurrent priority queue; all seasons/episodes queued on Detail, visible season prioritized (`preferSeason`), user/play requests preempt warm jobs, dedupe by episode, 160-entry LRU, zero-rung probes rejected, `cancelAllExcept`; show prefetch skips segment cache.
+  - `startTvEpisode` in `MainActivity.kt`: promotes/awaits the tapped episode's own mint with spinner; builds fresh PlayRequest with vidfast-direct candidate first, engine cached sources next, vixsrc fallback last; no stale E1 state; default/Auto targets best device-decodable rung.
+  - Player quality picker rewritten (`QualityMenuPolicy.rows` + `rebuildQualityChoices`): actual ladder/parsed master/tracks + proven `vidfastTopRung` only; 1080p and 4K vidfast source-switch rows both appear when missing/proven and device-capable; saved/current pin never inserted as fake row; `applyQuality(null)` clears to device ceiling. Auto/default opens best quality; explicit lower pin respected.
+  - Watchdog/fallback bounded: `failedVidfastHeights`, busy guard before UI reset, duplicate fallback skip, watchdog stops on failed target/already vidfast/in-flight switch; settle FAILED suppressed while source switch pending.
+  - Emulator evidence (emulator-5554 only; TV untouched): concurrent prefetch 3 slots (`from-prefetch-check-20261216-075844`, 0 failed/top0 in 40s; spinners screenshot `s3_switch_2s.png`; checked tiles screenshot `from-episode-prefetch-20261216-074422/05-detail_4s_spinners.png`); final real-flow S3E4 (`from-final-e4-20261216-082059`): `premint done ... ep=3/4 top=2160p rungs=2160/1080/720/480 dt=11652ms`, `play tap ... tvBest=1 vidfast=2160p`, `player attempt=0 backend=vidfast-direct ... rend=1920x1080` (emulator software cap; TV deviceCap=2160), menu `[Auto ? 1080p, 1080p (6030 kbps), 720p (3057 kbps), 480p (1298 kbps)]`, screenshot `e4_playing_later.png`. Movie regression Bad Day manual real flow now `rend=1920x1080` (was 720p).
+  - Reports: `design/polish-2026-12-16-episode-quality.md`, `design/visual-proof-2026-12-16-episode-quality.md` (both validate PASS). No deploy; TV AFTMM untouched (TV hardware 4K decode of this build remains the next sign-off pass).
+

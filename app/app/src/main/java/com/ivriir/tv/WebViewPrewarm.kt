@@ -37,5 +37,6 @@ object WebViewPrewarm {
     }
 
     /** Small helper so call sites read as intent rather than as a magic number. */
-    fun wants4k(context: Context): Boolean = (PlayerPrefs.quality(context) ?: 0) >= 2160
+    fun wants4k(context: Context): Boolean =
+        QualityMenuPolicy.allowsBest4k(PlayerPrefs.quality(context))
 }

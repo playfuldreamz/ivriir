@@ -1,0 +1,471 @@
+package com.ivriir.tv
+
+import android.content.Context
+import android.util.Log
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Concurrent vidfast mint cache / queue.
+ *
+ * vidfast streams are IP-bound and need a WebView (~11-25 s per mint). Series Detail now checks
+ * and pre-mints EVERY episode of EVERY season concurrently, so this cache:
+ *  - runs a bounded pool of 3 mint workers (each on its own parked WebView slot);
+ *  - deduplicates requests per (tmdbId, type, season, episode);
+ *  - pre-empts warm prefetch when the user selects/plays an episode (priority jumps queue);
+ *  - keeps up to 160 session entries so a full show's episodes stay ready while browsing;
+ *  - only writes media-segment prefetch for explicit Detail/Play/Next/Search mints, not for
+ *    every show-wide prefetch episode (avoids 40 x multi-MB SwapCache churn).
+ */
+internal object VidfastMintCache {
+    private const val TAG = "IvriirDiag"
+    private const val TTL_MS = 20 * 60_000L
+    private const val MAX_ENTRIES = 160
+    private const val POOL_SIZE = VidfastDirect.MAX_SLOTS
+
+    data class Entry(
+        val tmdbId: Int,
+        val type: String,
+        val season: Int,
+        val episode: Int,
+        val url: String,
+        val referer: String,
+        val headers: Map<String, String>,
+        val top: Int,
+        val at: Long,
+        /** Target the mint was asked for, so a proved 1080 top is not re-minted for 1080 or 4K. */
+        val requested: Int = 0,
+        /** Normalized rungs present in the captured master (e.g. [2160,1080,720,480]). */
+        val rungs: List<Int> = emptyList(),
+    )
+
+    private data class Key(val tmdbId: Int, val type: String, val season: Int, val episode: Int)
+
+    private class MintJob(
+        val key: Key,
+        val context: Context,
+        val target: Int,
+        @Volatile var source: String,
+        @Volatile var priority: Boolean,
+        val createdAt: Long = System.currentTimeMillis(),
+        val deferred: CompletableDeferred<Entry?> = CompletableDeferred(),
+        val cancelled: AtomicBoolean = AtomicBoolean(false),
+        val dropped: AtomicBoolean = AtomicBoolean(false),
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lock = Any()
+    private val entries = object : LinkedHashMap<Key, Entry>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Entry>?): Boolean =
+            size > MAX_ENTRIES
+    }
+    private val jobs = HashMap<Key, MintJob>()
+    private val pending = ArrayDeque<MintJob>()
+    private val running = HashSet<MintJob>()
+    private val failedAt = HashMap<Key, Long>()
+    private val preferredSeason = HashMap<Pair<Int, String>, Int>()
+    private val wake = Channel<Unit>(Channel.UNLIMITED)
+    private val workers = List(POOL_SIZE) { slot -> scope.launch { workerLoop(slot) } }
+
+    private fun log(msg: String) = Log.i(TAG, msg)
+
+    private suspend fun workerLoop(slot: Int) {
+        while (currentCoroutineContext().isActive) {
+            val job = synchronized(lock) { pickNextLocked() }
+            if (job == null) {
+                runCatching { wake.receive() }
+                continue
+            }
+            runJob(slot, job)
+        }
+    }
+
+    private fun pickNextLocked(): MintJob? {
+        if (pending.isEmpty()) return null
+        val idx = pending.indexOfFirst { it.priority }
+        val job = if (idx >= 0) pending.removeAt(idx) else pending.removeFirst()
+        running.add(job)
+        return job
+    }
+
+    fun status(tmdbId: Int, type: String, season: Int, episode: Int): Pair<Int, Int> {
+        val key = Key(tmdbId, type, season, episode)
+        synchronized(lock) {
+            peekLocked(key)?.let { return 2 to it.top }
+            if (jobs.containsKey(key)) return 1 to 0
+            val failed = failedAt[key]?.let { System.currentTimeMillis() - it < 5 * 60_000L } == true
+            if (failed) return 3 to 0
+            return 0 to 0
+        }
+    }
+
+    fun isActive(tmdbId: Int, type: String, season: Int, episode: Int): Boolean {
+        val key = Key(tmdbId, type, season, episode)
+        return synchronized(lock) { jobs.containsKey(key) }
+    }
+
+    fun anyActive(): Boolean = synchronized(lock) { jobs.isNotEmpty() }
+
+    /**
+     * Drop every in-flight/queued mint except [keep] (or all when keep is null). Completed entries
+     * stay cached. Used when leaving Detail for playback so background show prefetch stops and
+     * frees WebViews/CPU while the selected episode's mint (if needed) survives.
+     */
+    fun cancelAllExcept(
+        tmdbId: Int? = null,
+        type: String? = null,
+        season: Int? = null,
+        episode: Int? = null,
+    ) {
+        val keepKey = if (tmdbId != null && type != null && season != null && episode != null)
+            Key(tmdbId, type, season, episode) else null
+        val dropped = synchronized(lock) {
+            val list = jobs.values.filter { keepKey == null || it.key != keepKey }
+            list.forEach { job ->
+                job.dropped.set(true)
+                job.cancelled.set(true)
+                if (jobs[job.key] === job) jobs.remove(job.key)
+            }
+            pending.removeAll { it.dropped.get() }
+            list
+        }
+        dropped.forEach { it.deferred.complete(null) }
+        if (dropped.isNotEmpty()) {
+            log("premint cancel (dropped=${dropped.size} keep=${keepKey ?: "-"})")
+        }
+    }
+
+    /** Back-out to Home/Search: cancel every in-flight mint; completed entries are kept. */
+    fun cancel() = cancelAllExcept()
+
+    /** Drop low-priority search/next/show prefetch (Detail needs no mint there). */
+    fun cancelWarm() {
+        val dropped = synchronized(lock) {
+            val list = jobs.values.filter { it.source == "search" || it.source == "next" || it.source == "show" }
+            list.forEach { job ->
+                job.dropped.set(true)
+                job.cancelled.set(true)
+                if (jobs[job.key] === job) jobs.remove(job.key)
+            }
+            pending.removeAll { it.dropped.get() }
+            list
+        }
+        dropped.forEach { it.deferred.complete(null) }
+        if (dropped.isNotEmpty()) {
+            log("premint cancel warm (dropped=${dropped.size})")
+        }
+    }
+
+    /** Detail/Player request: high priority; joins/promotes an existing request for the same key. */
+    fun start(
+        context: Context,
+        tmdbId: Int,
+        type: String,
+        season: Int,
+        episode: Int,
+        target: Int,
+        source: String = "detail",
+    ) = request(context, tmdbId, type, season, episode, target, priority = true, source = source)
+
+    /** Search / next-episode / show-wide prefetch: joins the concurrent pool at lower priority. */
+    fun warm(
+        context: Context,
+        tmdbId: Int,
+        type: String,
+        season: Int,
+        episode: Int,
+        target: Int,
+        source: String = "search",
+    ) = request(context, tmdbId, type, season, episode, target, priority = false, source = source)
+
+    /**
+     * Promote the currently browsed season's show-prefetch jobs so its episode tiles finish
+     * first. Does not touch explicit Detail/Play requests.
+     */
+    fun preferSeason(tmdbId: Int, type: String, season: Int) {
+        synchronized(lock) {
+            preferredSeason[tmdbId to type] = season
+            for (job in jobs.values) {
+                if (job.source == "show") job.priority = job.key.season == season
+            }
+            val pendingMatch = pending.any { it.source == "show" && it.key.season == season }
+            if (pendingMatch) {
+                val victim = running.firstOrNull { it.source == "show" && it.key.season != season }
+                if (victim != null) {
+                    victim.cancelled.set(true)
+                    log("premint preempt season=${season} victim=${victim.key.season}/${victim.key.episode}")
+                }
+            }
+            wake.trySend(Unit)
+        }
+    }
+
+    private fun request(
+        context: Context,
+        tmdbId: Int,
+        type: String,
+        season: Int,
+        episode: Int,
+        target: Int,
+        priority: Boolean,
+        source: String,
+    ) {
+        val key = Key(tmdbId, type, season, episode)
+        val want = QualityMenuPolicy.normalizeRung(target.coerceAtLeast(1))
+        synchronized(lock) {
+            val cached = peekLocked(key)
+            if (cached != null) {
+                val have = QualityMenuPolicy.normalizeRung(cached.top)
+                if (have >= want || cached.requested >= want) {
+                    log(
+                        "premint cache tmdb=$tmdbId ep=$season/$episode top=${cached.top}p " +
+                            "asked=${cached.requested}p age=${System.currentTimeMillis() - cached.at}ms src=$source",
+                    )
+                    if (priority && source != "show") {
+                        // Promote a previously warm-sourced entry's prefetch? Entry is already ready;
+                        // nothing to mint. Keep log cheap.
+                    }
+                    return
+                }
+            }
+            failedAt.remove(key)
+            val existing = jobs[key]
+            if (existing != null) {
+                if (priority && source != "show") {
+                    existing.priority = true
+                    existing.source = source
+                    log(
+                        "premint promote tmdb=$tmdbId ep=$season/$episode src=$source",
+                    )
+                    preemptIfNeededLocked(existing)
+                } else {
+                    log(
+                        "premint join tmdb=$tmdbId ep=$season/$episode src=$source queued=${pending.any { it === existing }}",
+                    )
+                }
+                wake.trySend(Unit)
+                return
+            }
+            val showPreferred = source == "show" && preferredSeason[tmdbId to type] == season
+            val job = MintJob(
+                key = key,
+                context = context,
+                target = target,
+                source = source,
+                priority = priority || showPreferred,
+            )
+            jobs[key] = job
+            pending.addLast(job)
+            log(
+                "premint queued tmdb=$tmdbId ep=$season/$episode target=${target}p " +
+                    "src=$source priority=${job.priority} pending=${pending.size}",
+            )
+            if (job.priority) preemptIfNeededLocked(job)
+            wake.trySend(Unit)
+        }
+    }
+
+    private fun preemptIfNeededLocked(job: MintJob) {
+        if (running.size < POOL_SIZE) return
+        val victim = running.firstOrNull { it !== job && it.key != job.key && !it.cancelled.get() && when {
+            job.source == "show" -> it.source == "show" && it.key.season != job.key.season
+            else -> it.source == "show" || !it.priority
+        } } ?: return
+        victim.cancelled.set(true)
+        log(
+            "premint preempt tmdb=${victim.key.tmdbId} ep=${victim.key.season}/${victim.key.episode} " +
+                "for=${job.key.season}/${job.key.episode} src=${job.source}",
+        )
+    }
+
+    private fun runJob(slot: Int, job: MintJob) {
+        val key = job.key
+        val t0 = System.currentTimeMillis()
+        log(
+            "premint start tmdb=${key.tmdbId} ep=${key.season}/${key.episode} " +
+                "target=${job.target}p src=${job.source} slot=$slot",
+        )
+        log("premint mint-begin tmdb=${key.tmdbId} src=${job.source} slot=$slot")
+        val attempt = runCatching {
+            VidfastDirect.resolveAttempt(
+                context = job.context,
+                tmdbId = key.tmdbId,
+                type = key.type,
+                season = key.season,
+                episode = key.episode,
+                cancel = { job.cancelled.get() || job.dropped.get() },
+                slot = slot,
+            )
+        }.getOrNull()
+
+        if (job.dropped.get()) {
+            synchronized(lock) {
+                running.remove(job)
+                if (jobs[key] === job) jobs.remove(key)
+            }
+            job.deferred.complete(null)
+            log("premint dropped tmdb=${key.tmdbId} ep=${key.season}/${key.episode}")
+            return
+        }
+        if (job.cancelled.get()) {
+            job.cancelled.set(false)
+            var requeued = false
+            synchronized(lock) {
+                running.remove(job)
+                if (!job.dropped.get() && jobs[key] === job) {
+                    pending.addFirst(job)
+                    requeued = true
+                }
+            }
+            if (!requeued) {
+                job.deferred.complete(null)
+            } else {
+                android.util.Log.i(
+                    TAG,
+                    "premint preempted-requeue tmdb=${key.tmdbId} ep=${key.season}/${key.episode} " +
+                        "src=${job.source} dt=${System.currentTimeMillis() - t0}ms",
+                )
+                wake.trySend(Unit)
+            }
+            return
+        }
+
+        val st = attempt?.stream
+        if (st != null) {
+            // Probe once, normalize by WIDTH+height via standardRung (cinema 4K is 3840x1600 /
+            // 3840x2076 -> 2160; wide 1080 -> 1080). Keep all rungs for menu/tile completeness.
+            val probe = runCatching { VidfastDirect.probe(st.url, st.headers) }.getOrNull()
+            val rungList = probe?.optString("rungs", "")
+                ?.split(',')
+                ?.mapNotNull { it.trim().toIntOrNull() }
+                ?.filter { it > 0 }
+                ?.distinct()
+                ?.sortedDescending()
+                ?: emptyList()
+            val top = rungList.maxOrNull() ?: 0
+            if (top <= 0) {
+                synchronized(lock) {
+                    running.remove(job)
+                    if (jobs[key] === job) jobs.remove(key)
+                    failedAt[key] = System.currentTimeMillis()
+                }
+                log(
+                    "premint failed tmdb=${key.tmdbId} ep=${key.season}/${key.episode} " +
+                        "dt=${System.currentTimeMillis() - t0}ms stage=probe_no_rungs " +
+                        "detail=captured playlist had no variants src=${job.source} slot=$slot",
+                )
+                job.deferred.complete(null)
+                return
+            }
+            val e = Entry(
+                tmdbId = key.tmdbId,
+                type = key.type,
+                season = key.season,
+                episode = key.episode,
+                url = st.url,
+                referer = st.referer,
+                headers = st.headers,
+                top = top,
+                at = System.currentTimeMillis(),
+                requested = job.target,
+                rungs = rungList,
+            )
+            synchronized(lock) {
+                entries[key] = e
+                running.remove(job)
+                if (jobs[key] === job) jobs.remove(key)
+                failedAt.remove(key)
+            }
+            log(
+                "premint done tmdb=${key.tmdbId} ep=${key.season}/${key.episode} top=${top}p " +
+                    "rungs=${rungList.joinToString("/")} dt=${System.currentTimeMillis() - t0}ms " +
+                    "src=${job.source} slot=$slot",
+            )
+            job.deferred.complete(e)
+            // Only explicit Detail/Play/Search/Next mints prime the first media segment; show-wide
+            // prefetch stores URL+headers only so 40 episodes do not churn hundreds of MB in SwapCache.
+            if (job.source != "show" && top > 0) {
+                val deviceCap = if (
+                    DeviceCapabilities.supportsUhd24("video/avc") ||
+                    DeviceCapabilities.supportsUhd24("video/hevc")
+                ) 2160 else 1080
+                val openRung = QualityMenuPolicy.bestAvailable(null, deviceCap, top)
+                val pfKey = LadderPrefetch.key(key.tmdbId, key.type, key.season, key.episode, st.url)
+                scope.launch {
+                    runCatching {
+                        LadderPrefetch.prefetch(
+                            context = job.context.applicationContext,
+                            cacheKey = pfKey,
+                            masterUrl = st.url,
+                            referer = st.referer,
+                            extraHeaders = st.headers,
+                            rung = openRung,
+                            segments = 1,
+                        )
+                    }
+                }
+            }
+        } else {
+            synchronized(lock) {
+                running.remove(job)
+                if (jobs[key] === job) jobs.remove(key)
+                failedAt[key] = System.currentTimeMillis()
+            }
+            log(
+                "premint failed tmdb=${key.tmdbId} ep=${key.season}/${key.episode} " +
+                    "dt=${System.currentTimeMillis() - t0}ms stage=${attempt?.stage} " +
+                    "detail=${attempt?.detail} src=${job.source} slot=$slot",
+            )
+            job.deferred.complete(null)
+        }
+    }
+
+    /**
+     * Wait for this exact episode's mint. timeoutMs <= 0 waits indefinitely (show prefetch queue);
+     * a bounded timeout returns null if the mint has not settled in time. Returns a cached entry
+     * immediately when one already exists.
+     */
+    suspend fun await(
+        tmdbId: Int,
+        type: String,
+        season: Int,
+        episode: Int,
+        timeoutMs: Long,
+    ): Entry? {
+        val key = Key(tmdbId, type, season, episode)
+        peek(tmdbId, type, season, episode)?.let { return it }
+        val job = synchronized(lock) { jobs[key] } ?: return peek(tmdbId, type, season, episode)
+        return if (timeoutMs <= 0L) {
+            job.deferred.await()
+        } else {
+            withTimeoutOrNull(timeoutMs) { job.deferred.await() }
+                ?: peek(tmdbId, type, season, episode)
+        }
+    }
+
+    private fun peekLocked(key: Key): Entry? {
+        val e = entries[key] ?: return null
+        if (System.currentTimeMillis() - e.at > TTL_MS) {
+            entries.remove(key)
+            return null
+        }
+        return e
+    }
+
+    fun peek(tmdbId: Int, type: String, season: Int, episode: Int): Entry? {
+        val key = Key(tmdbId, type, season, episode)
+        return synchronized(lock) { peekLocked(key) }
+    }
+
+    /** Adopt the ready stream for this title; entry stays in the session LRU. */
+    fun take(tmdbId: Int, type: String, season: Int, episode: Int): Entry? =
+        peek(tmdbId, type, season, episode)
+}

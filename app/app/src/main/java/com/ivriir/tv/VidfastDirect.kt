@@ -44,58 +44,54 @@ object VidfastDirect {
     private const val TAG = "IvriirDiag"
 
     /**
-     * One parked WebView reused across mints (main thread only).
+     * A small parked WebView pool. One reused WebView per slot lets show-wide episode prefetch
+     * run several mints concurrently (series Detail checks/mints every episode and season) while
+     * keeping each WebView alive between mints. Each slot is still 1x1 invisible on the current
+     * Activity's content root and unloaded to about:blank after capture.
      *
-     * WHY: every mint used to construct, load and then destroy its own WebView, so every mint paid
-     * the WebView start plus the site's full Next.js/protection boot (~7 s of the ~11 s warm mint
-     * measured on the emulator 2026-12-15). Keeping the instance alive lets the next mint navigate
-     * inside an already-initialised renderer. The page is parked 1x1 INVISIBLE on the current
-     * Activity's content root; after a capture its video elements are paused and unloaded so it
-     * holds no decoder/stream while parked.
-     *
-     * Release policy (2026-12-15): the parked WebView costs ~55 MB PSS, so it is destroyed when
-     * the UI stops/backgrounds, on any system trim-memory/low-memory callback, on activity
-     * destroy, or after [DEFAULT_IDLE_RELEASE_MS] with no mint. A lifecycle/trim release requested
-     * while a mint is in flight is deferred until that mint's cleanup so the active capture is
-     * never broken.
+     * Release policy: the parked pool is destroyed when UI stops/backgrounds, on system trim or
+     * activity destroy, or after [DEFAULT_IDLE_RELEASE_MS] idle. A release requested while any
+     * mint is active is deferred until all active mints finish cleanup.
      */
+    const val MAX_SLOTS = 3
     private const val DEFAULT_IDLE_RELEASE_MS = 30 * 60_000L
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var warmView: WebView? = null
+    private val warmViews = arrayOfNulls<WebView>(MAX_SLOTS)
+    @Volatile
+    private var anyWarm: Boolean = false
     private val activeMints = AtomicInteger(0)
     @Volatile
     private var idleReleaseMs = DEFAULT_IDLE_RELEASE_MS
     private var pendingReleaseReason: String? = null
     private val idleReleaseRunnable = Runnable {
-        // Main thread; never destroy under an active resolveAttempt.
         if (activeMints.get() == 0) releaseNow("idle_timeout")
         else pendingReleaseReason = "idle_timeout"
     }
 
-    /** True while the parked WebView exists in this process (QA asserts Auto never warms). */
-    @Volatile
-    var warmed: Boolean = false
-        private set
+    /** True while any parked WebView exists in this process (QA asserts Auto never warms). */
+    val warmed: Boolean
+        get() = anyWarm
 
     /** QA-only: shorten the idle timeout via `--ei webviewIdleMs` so the branch is testable fast. */
     fun setIdleReleaseMsForQa(ms: Long) {
         idleReleaseMs = ms.coerceAtLeast(1_000L)
     }
 
-    /** Create the parked WebView ahead of the first mint (called on Detail when a mint is needed). */
-    fun warm(context: android.content.Context) {
+    /** Create a parked WebView in [slot] ahead of the first mint. */
+    fun warm(context: android.content.Context, slot: Int = 0) {
+        val s = slot.coerceIn(0, MAX_SLOTS - 1)
         mainHandler.post {
             try {
-                ensureView(context)
+                ensureView(context, s)
                 scheduleIdleRelease()
-                android.util.Log.i(TAG, "vidfast warm: webview ready (reused by the next mint)")
+                android.util.Log.i(TAG, "vidfast warm: webview slot=$s ready (reused by the next mint)")
             } catch (e: Exception) {
                 android.util.Log.w(TAG, "vidfast warm failed: ${e.javaClass.simpleName}: ${e.message}")
             }
         }
     }
 
-    /** Destroy the parked WebView now (tests/teardown/activity destroy). */
+    /** Destroy all parked WebViews now (tests/teardown/activity destroy). */
     fun release() {
         mainHandler.post {
             pendingReleaseReason = null
@@ -103,10 +99,6 @@ object VidfastDirect {
         }
     }
 
-    /**
-     * Release the parked WebView unless a mint is actively using it; called from lifecycle and
-     * memory-trim callbacks. A deferred release runs when the active mint finishes its cleanup.
-     */
     fun releaseIfIdle(reason: String) {
         mainHandler.post {
             if (activeMints.get() > 0) {
@@ -124,31 +116,37 @@ object VidfastDirect {
     /** Main thread only. */
     private fun scheduleIdleRelease() {
         mainHandler.removeCallbacks(idleReleaseRunnable)
-        if (warmView != null) mainHandler.postDelayed(idleReleaseRunnable, idleReleaseMs)
+        if (warmViews.any { it != null }) mainHandler.postDelayed(idleReleaseRunnable, idleReleaseMs)
     }
 
     /** Main thread only. */
     private fun releaseNow(reason: String) {
         mainHandler.removeCallbacks(idleReleaseRunnable)
         pendingReleaseReason = null
-        val wv = warmView ?: return
-        warmView = null
-        warmed = false
-        try {
-            (wv.parent as? android.view.ViewGroup)?.removeView(wv)
-            wv.stopLoading()
-            wv.destroy()
-        } catch (_: Exception) {
+        var released = 0
+        for (i in 0 until MAX_SLOTS) {
+            val wv = warmViews[i] ?: continue
+            warmViews[i] = null
+            try {
+                (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+                wv.stopLoading()
+                wv.destroy()
+                released += 1
+            } catch (_: Exception) {
+            }
         }
-        android.util.Log.i(TAG, "vidfast release reason=$reason (parked WebView destroyed)")
+        anyWarm = false
+        if (released > 0) {
+            android.util.Log.i(TAG, "vidfast release reason=$reason (parked WebViews destroyed=$released)")
+        }
     }
 
-    /** Main thread only: return the parked WebView, creating/configuring/re-attaching it if needed. */
-    private fun ensureView(context: android.content.Context): WebView {
+    /** Main thread only: return the parked WebView for [slot], creating/configuring/re-attaching it. */
+    private fun ensureView(context: android.content.Context, slot: Int): WebView {
         val appContext = context.applicationContext
         val root = (context as? android.app.Activity)?.window?.decorView
             ?.findViewById<android.view.ViewGroup>(android.R.id.content)
-        var wv = warmView
+        var wv = warmViews[slot]
         if (wv == null) {
             wv = WebView(appContext)
             wv.layoutParams = android.view.ViewGroup.LayoutParams(1, 1)
@@ -160,19 +158,15 @@ object VidfastDirect {
                 loadsImagesAutomatically = true
                 blockNetworkImage = false
             }
-            // Surface the page's own console: if the protection bundle throws, the master can
-            // never arrive and the reason must be visible rather than guessed at.
             wv.webChromeClient = object : android.webkit.WebChromeClient() {
                 override fun onConsoleMessage(msg: android.webkit.ConsoleMessage): Boolean {
                     android.util.Log.i(TAG, "vidfast-console: ${msg.messageLevel()} ${msg.message()}")
                     return true
                 }
             }
-            warmView = wv
-            warmed = true
+            warmViews[slot] = wv
+            anyWarm = true
         }
-        // The WebView MUST be attached to a window (an unattached one has its renderer reaped
-        // mid-mint). Re-attach when the Activity/content root changed (rotation, new task).
         if (root != null && wv.parent !== root) {
             try {
                 (wv.parent as? android.view.ViewGroup)?.removeView(wv)
@@ -268,8 +262,9 @@ object VidfastDirect {
         season: Int = 1,
         episode: Int = 1,
         timeoutMs: Long = TIMEOUT_MS,
+        slot: Int = 0,
         onStage: (String) -> Unit = {},
-    ): Stream? = resolveAttempt(context, tmdbId, type, season, episode, timeoutMs, onStage).stream
+    ): Stream? = resolveAttempt(context, tmdbId, type, season, episode, timeoutMs, onStage, slot = slot).stream
 
     /**
      * Drive a real WebView to mint, capturing the first media playlist it requests.
@@ -287,7 +282,10 @@ object VidfastDirect {
         onStage: (String) -> Unit = {},
         /** Cooperative cancellation: polled while waiting so a superseded mint frees the WebView. */
         cancel: () -> Boolean = { false },
+        /** Which parked WebView slot this mint may use (0..MAX_SLOTS-1). */
+        slot: Int = 0,
     ): Attempt {
+        val slotIndex = slot.coerceIn(0, MAX_SLOTS - 1)
         val page = pageUrl(tmdbId, type, season, episode)
         val started = System.currentTimeMillis()
         // The budget below covers the MINT, not the WebView's cold start. Measured 2026-12-05:
@@ -320,7 +318,7 @@ object VidfastDirect {
         main.post {
             try {
                 mainHandler.removeCallbacks(idleReleaseRunnable)
-                val wv = ensureView(context)
+                val wv = ensureView(context, slotIndex)
                 webRef.set(wv)
                 // Stop anything still running from the previous mint before swapping the client.
                 try { wv.stopLoading() } catch (_: Exception) { }
@@ -335,7 +333,9 @@ object VidfastDirect {
                             val short = url.substringBefore('?')
                             if (short.length < 160) android.util.Log.i(TAG, "vidfast-req: $short")
                             if (url.contains("/_protection/")) sawProtection.set(true)
-                            if (isMediaPlaylist(url)) {
+                            // Ignore a stale playlist request arriving from the previous page in a
+                            // reused slot before this attempt's page has even started loading.
+                            if (isMediaPlaylist(url) && sawPage.get()) {
                                 lastUrl.set(url)
                                 // Copy the EXACT headers the WebView sent. Reconstructing them is
                                 // what produces 403s: the CDN checks Referer and Origin together.
@@ -436,7 +436,7 @@ object VidfastDirect {
                 if (remaining <= 0) {
                     val pending = pendingReleaseReason
                     if (pending != null) releaseNow(pending)
-                    else if (warmView != null) scheduleIdleRelease()
+                    else if (warmViews.any { it != null }) scheduleIdleRelease()
                 }
             }
         }

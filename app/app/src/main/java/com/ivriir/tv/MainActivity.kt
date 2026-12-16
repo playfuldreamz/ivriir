@@ -50,6 +50,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -118,11 +119,14 @@ import androidx.tv.material3.Text
 import androidx.tv.material3.darkColorScheme
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
@@ -1688,13 +1692,27 @@ private fun DetailScreen(
     // Set by start() right before navigation: DisposableEffect must NOT cancel a mint that is
     // about to be consumed by the player.
     var startingPlayback by remember(item.tmdbId) { mutableStateOf(false) }
-    // PLAY is live as soon as a playable source exists. A mint still running is consumed by the
-    // player and applied as a swap, so the user does not wait for it on Detail (measured
-    // 2026-12-14: 1080 mint ~7 s while vixsrc plays 720p).
-    val qualitiesReady = hasPlayableStream && !loading && error == null
+    // Series-only: quality state for EVERY episode of the show, keyed "season/episode".
+    // All episodes and all seasons are seeded as checking (spinner) and probed/pre-minted
+    // concurrently; each episode tile reads its own value.
+    val episodeQualities = remember(item.tmdbId) {
+        mutableStateMapOf<String, EpisodeQuality>()
+    }
+    // Set when a tapped episode is being prepared/launched: other show-prefetch coroutines stop
+    // falling back to vixsrc / updating tiles so playback gets the network and mint workers.
+    var tvPlaybackPending by remember(item.tmdbId) { mutableStateOf(false) }
+    val qualityProbeSemaphore = remember(item.tmdbId) { Semaphore(4) }
+    // PLAY is live as soon as a playable source exists. For a series, episodes are played from
+    // their rows (with the selected episode's own best source); the top PLAY button stays live
+    // once the show metadata is present and prioritises the selected episode's mint on press.
+    val qualitiesReady = if (isTv) {
+        tvInfo != null && blockedReason == null
+    } else {
+        hasPlayableStream && !loading && error == null
+    }
     // An uncached title gets CHECK AGAIN once the bounded wait has elapsed, so the action is
     // never a dead button and a second press re-queues the resolve.
-    val canRetry = !qualitiesReady && resolveState == 2
+    val canRetry = !isTv && !qualitiesReady && resolveState == 2
     var playArmed by remember { mutableStateOf(false) }
     LaunchedEffect(qualitiesReady) {
         if (qualitiesReady) {
@@ -1790,6 +1808,106 @@ private fun DetailScreen(
         }
     }
 
+    // Series: when the visible season changes, promote that season's episode checks/mints ahead
+    // of the rest of the show (all seasons are still checked concurrently in the pool).
+    LaunchedEffect(item.tmdbId, item.type, seasonIdx, tvInfo) {
+        if (!isTv) return@LaunchedEffect
+        val info = tvInfo ?: return@LaunchedEffect
+        val seasonNo = info.seasons.getOrNull(seasonIdx)?.number ?: 1
+        VidfastMintCache.preferSeason(item.tmdbId, item.type, seasonNo)
+    }
+
+    // Series: check + pre-mint EVERY episode of EVERY season concurrently. Each tile starts with
+    // a spinner (EpisodeQuality.checking) and flips to its proven 720/1080/4K mini-icons once its
+    // own vidfast/engine/vixsrc probe settles. The selected episode of a tapped tile is promoted
+    // to the head of the mint queue by start().
+    LaunchedEffect(item.tmdbId, item.type, tvInfo, blockedReason) {
+        if (!isTv) return@LaunchedEffect
+        val info = tvInfo ?: return@LaunchedEffect
+        if (blockedReason != null) {
+            VidfastMintCache.cancelWarm()
+            return@LaunchedEffect
+        }
+        val all = info.seasons.flatMap { s ->
+            (1..s.episodes.coerceAtLeast(0)).map { s.number to it }
+        }.distinct()
+        if (all.isEmpty()) return@LaunchedEffect
+        all.forEach { (s, e) ->
+            episodeQualities[episodeQualityKey(s, e)] = EpisodeQuality.checking()
+        }
+        val activity = ctx.findActivity() ?: return@LaunchedEffect
+        val device4k = DeviceCapabilities.supportsUhd24("video/avc") ||
+            DeviceCapabilities.supportsUhd24("video/hevc")
+        val pref = PlayerPrefs.quality(ctx)
+        val target = if (device4k && QualityMenuPolicy.allowsBest4k(pref)) 2160 else 1080
+        val visibleSeason = info.seasons.getOrNull(seasonIdx)?.number
+            ?: info.seasons.firstOrNull()?.number ?: 1
+        val ordered = all.sortedBy { if (it.first == visibleSeason) 0 else 1 }
+        coroutineScope {
+            ordered.forEach { (seasonNo, epNo) ->
+                launch {
+                    val qKey = episodeQualityKey(seasonNo, epNo)
+                    val cached = VidfastMintCache.peek(item.tmdbId, item.type, seasonNo, epNo)
+                    if (cached == null &&
+                        !VidfastMintCache.isActive(item.tmdbId, item.type, seasonNo, epNo)
+                    ) {
+                        VidfastMintCache.warm(
+                            activity, item.tmdbId, item.type, seasonNo, epNo,
+                            target = target, source = "show",
+                        )
+                    }
+                    val pb = withContext(Dispatchers.IO) {
+                        qualityProbeSemaphore.withPermit {
+                            runCatching {
+                                EngineApi.playback(item.tmdbId, item.type, seasonNo, epNo)
+                            }.getOrNull()
+                        }
+                    }
+                    val engineTop = pb?.variants?.maxOfOrNull { it.rung } ?: 0
+                    // timeout 0 = wait for the queued show-wide mint; leaving Detail cancels both
+                    // this coroutine and the cache job.
+                    val mint = VidfastMintCache.await(
+                        item.tmdbId, item.type, seasonNo, epNo, timeoutMs = 0L,
+                    )
+                    if (tvPlaybackPending) return@launch
+                    val mintTop = qualityRung(mint?.top ?: 0)
+                    var top = maxOf(qualityRung(engineTop), mintTop)
+                    var source = when {
+                        mint != null && mintTop >= qualityRung(engineTop) && mintTop > 0 -> "vidfast-direct"
+                        engineTop > 0 -> "cached"
+                        else -> ""
+                    }
+                    if (mint == null) {
+                        val vx = withContext(Dispatchers.IO) {
+                            qualityProbeSemaphore.withPermit {
+                                runCatching {
+                                    VixsrcDirect.resolve(item.tmdbId, item.type, seasonNo, epNo)
+                                }.getOrNull()
+                            }
+                        }
+                        val vxTop = qualityRung(vx?.top ?: 0)
+                        if (vxTop > top) {
+                            top = vxTop
+                            source = "vixsrc-direct"
+                        }
+                    }
+                    episodeQualities[qKey] = EpisodeQuality(
+                        checking = false,
+                        topRung = top,
+                        source = source,
+                        failed = top < 720,
+                    )
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "episode quality tmdb=${item.tmdbId} season=$seasonNo ep=$epNo " +
+                            "top=${top}p src=${source.ifEmpty { "-" }} " +
+                            "engine=${engineTop}p mint=${mintTop}p",
+                    )
+                }
+            }
+        }
+    }
+
     // A series' ladder is per EPISODE, so the contract is keyed on the selection as well.
     //
     // An UNCACHED title used to be a dead end: this effect made one /v1/play call, found no
@@ -1810,6 +1928,10 @@ private fun DetailScreen(
         hasPlayableStream = false
         contractRung = 0
         contractKbps = 0
+        mintTarget = 0
+        mintState = 0
+        mintTop = 0
+        sourceTop = 0
         blockedReason = null
         // Kids/teen profile: wait for the enrichment certification, then fail closed when the
         // rating is missing or above the cap. Nothing is resolved, queued or minted for a blocked title.
@@ -1833,6 +1955,13 @@ private fun DetailScreen(
                 )
                 return@LaunchedEffect
             }
+        }
+        // Series: quality discovery/minting is per episode in the show-wide prefetch above.
+        // The old single-selected-episode resolve here caused stale E1 mint state to leak into
+        // the tapped episode's PlayRequest and must not run for TV.
+        if (isTv) {
+            resolveState = 0
+            return@LaunchedEffect
         }
         try {
             var current = withContext(Dispatchers.IO) {
@@ -1860,14 +1989,15 @@ private fun DetailScreen(
                 if (deviceStream != null) {
                     // A native stream the engine cannot know about. PLAY is live now; start() mints
                     // the same URL again (~0.8 s) so the token is fresh at playback time.
-                    val pref = PlayerPrefs.quality(ctx) ?: 0
+                    val pref = PlayerPrefs.quality(ctx)
                     val device4k = DeviceCapabilities.supportsUhd24("video/avc") ||
                         DeviceCapabilities.supportsUhd24("video/hevc")
+                    val wantsBest4k = device4k && QualityMenuPolicy.allowsBest4k(pref)
                     // The vixsrc master was parsed on resolve, so this is the real ceiling (e.g.
                     // 720p for "Only Murders"); mint vidfast only when it can improve on it.
                     sourceTop = deviceStream.top
                     mintTarget = when {
-                        pref >= 2160 && device4k && qualityRung(sourceTop) < 2160 -> 2160
+                        wantsBest4k && qualityRung(sourceTop) < 2160 -> 2160
                         pref != 720 && qualityRung(sourceTop) < 1080 -> 1080
                         else -> 0
                     }
@@ -1925,14 +2055,14 @@ private fun DetailScreen(
             val top = pb.variants.maxOfOrNull { it.rung } ?: 0
             val knownTop = maxOf(top, rawContract.first)
             sourceTop = knownTop
-            val pref = PlayerPrefs.quality(ctx) ?: 0
+            val pref = PlayerPrefs.quality(ctx)
             val device4k = DeviceCapabilities.supportsUhd24("video/avc") ||
                 DeviceCapabilities.supportsUhd24("video/hevc")
-            // ONE mint target: 4K when the user asked for it, else 1080 when the source is below
-            // it. The mint reports the true ceiling (720/1080/2160), so a 4K ask on a 1080-only
-            // title settles at 1080 instead of the player starting a second 4K attempt later.
+            val wantsBest4k = device4k && QualityMenuPolicy.allowsBest4k(pref)
+            // ONE mint target: Auto/best wants 4K when this device can decode it; an explicit
+            // 720/1080 pin caps the ask. The mint reports the true ceiling (720/1080/2160).
             mintTarget = when {
-                pref >= 2160 && device4k && qualityRung(knownTop) < 2160 -> 2160
+                wantsBest4k && qualityRung(knownTop) < 2160 -> 2160
                 pref != 720 && qualityRung(knownTop) < 1080 -> 1080
                 else -> 0
             }
@@ -2123,11 +2253,203 @@ private fun DetailScreen(
         }
     }
 
+    /**
+     * Series playback: one request per tapped episode using the best source that episode can
+     * actually deliver. Show-wide prefetch usually already minted its vidfast entry; if still
+     * queued/running it is promoted to the head of the pool and awaited while the tile spinner
+     * shows. Never carries Detail state from another episode, and never opens a 480/720 vixsrc
+     * source first when vidfast proved 1080/4K for this episode.
+     */
+    fun startTvEpisode(seasonNumber: Int, episodeNumber: Int) {
+        if (blockedReason != null || loading || startingPlayback) return
+        val qKey = episodeQualityKey(seasonNumber, episodeNumber)
+        val label = "${item.title}  S$seasonNumber E$episodeNumber"
+        tvPlaybackPending = true
+        val startAt = if (startOver) 0L
+        else if (seasonNumber == initialSeason && episodeNumber == initialEpisode) initialPositionMs else 0L
+        val nextEpisode = run {
+            val seasons = tvInfo?.seasons ?: emptyList()
+            val season = seasons.firstOrNull { it.number == seasonNumber }
+            when {
+                season == null -> null
+                episodeNumber < season.episodes -> EpisodeRef(seasonNumber, episodeNumber + 1)
+                else -> {
+                    val idx = seasons.indexOfFirst { it.number == seasonNumber }
+                    if (idx >= 0 && idx + 1 < seasons.size) EpisodeRef(seasons[idx + 1].number, 1) else null
+                }
+            }
+        }
+        scope.launch {
+            loading = true
+            error = null
+            queued = null
+            episodeQualities[qKey] = EpisodeQuality.checking()
+            try {
+                val activity = ctx.findActivity() ?: ctx
+                val device4k = DeviceCapabilities.supportsUhd24("video/avc") ||
+                    DeviceCapabilities.supportsUhd24("video/hevc")
+                val pref = PlayerPrefs.quality(ctx)
+                val wantsBest4k = device4k && QualityMenuPolicy.allowsBest4k(pref)
+                val mintTargetRung = if (wantsBest4k) 2160 else 1080
+                // Promote this episode; drop unrelated show prefetch jobs but keep this one.
+                VidfastMintCache.start(
+                    activity, item.tmdbId, item.type, seasonNumber, episodeNumber,
+                    target = mintTargetRung, source = "play",
+                )
+                VidfastMintCache.cancelAllExcept(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                val pbDeferred = scope.async(Dispatchers.IO) {
+                    runCatching {
+                        EngineApi.playback(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                    }.getOrNull()
+                }
+                val vixDeferred = scope.async(Dispatchers.IO) {
+                    runCatching {
+                        VixsrcDirect.resolve(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                    }.getOrNull()
+                }
+                val mint = VidfastMintCache.await(
+                    item.tmdbId, item.type, seasonNumber, episodeNumber, timeoutMs = 45_000L,
+                )
+                val pb = pbDeferred.await() ?: EngineApi.Playback(
+                    emptyList(), null, emptyList(), null, null, emptyList(),
+                )
+                val vix = vixDeferred.await()
+                val rawContract = contractFor(pb)
+                val contract = RungMemory.cap(
+                    rawContract.first,
+                    RungMemory.remembered(ctx, item.tmdbId, item.type),
+                    pb.variants.map { it.rung },
+                ) to rawContract.second
+                val climb = climbRungFor(pb)
+                val primaryBackend = pb.candidates.firstOrNull()?.backend
+                val otherMaxRung = pb.candidates
+                    .filter { it.backend != primaryBackend }
+                    .maxOfOrNull { c -> c.variants.maxOfOrNull { it.rung } ?: 0 } ?: 0
+                val best = pb.options.firstOrNull { it.playable } ?: pb.options.firstOrNull()
+                val nativeUrl = pb.hlsUrl ?: best?.hlsUrl
+                val ranked = withContext(Dispatchers.IO) {
+                    when {
+                        pb.candidates.isEmpty() -> emptyList()
+                        pb.candidates.any { it.variants.isNotEmpty() } -> EngineApi.rankByLadder(pb.candidates)
+                        else -> EngineApi.rankCandidates(pb.candidates)
+                    }
+                }
+                val enginePrimary = nativeUrl?.let { url ->
+                    EngineApi.Candidate(
+                        backend = ranked.firstOrNull()?.backend ?: best?.backend ?: "cached",
+                        url = url,
+                        referer = pb.hlsReferer,
+                        mimeType = pb.hlsMimeType ?: "application/x-mpegURL",
+                    )
+                }
+                val vidfastCand = mint?.let {
+                    EngineApi.Candidate("vidfast-direct", it.url, it.referer, "application/x-mpegURL", it.headers)
+                }
+                val vixCand = vix?.let {
+                    EngineApi.Candidate("vixsrc-direct", it.url, it.referer, "application/x-mpegURL")
+                }
+                val candidates = buildList {
+                    vidfastCand?.let(::add)
+                    enginePrimary?.let(::add)
+                    addAll(ranked)
+                    vixCand?.let(::add)
+                }.distinctBy { it.url }
+                val primaryNative = mint?.url ?: enginePrimary?.url ?: vix?.url
+                if (primaryNative == null && candidates.isEmpty()) {
+                    episodeQualities[qKey] = EpisodeQuality.failed()
+                    error = Str.noPlayableSource()
+                    startingPlayback = false
+                    return@launch
+                }
+                val engineTop = qualityRung(rawContract.first)
+                val mintTop = qualityRung(mint?.top ?: 0)
+                val vixTop = qualityRung(vix?.top ?: 0)
+                val topProven = maxOf(mintTop, engineTop, vixTop)
+                val bestSource = when {
+                    mint != null && mintTop >= maxOf(engineTop, vixTop) -> "vidfast-direct"
+                    engineTop > 0 -> "cached"
+                    vix != null -> "vixsrc-direct"
+                    else -> ""
+                }
+                episodeQualities[qKey] = EpisodeQuality(
+                    checking = false,
+                    topRung = topProven,
+                    source = bestSource,
+                    failed = topProven < 720,
+                )
+                val referer = mint?.referer ?: pb.hlsReferer ?: vix?.referer
+                val mime = if (mint != null || vix != null) "application/x-mpegURL"
+                    else (pb.hlsMimeType ?: "application/x-mpegURL")
+                android.util.Log.i(
+                    "IvriirDiag",
+                    "play tap tmdb=${item.tmdbId} type=${item.type} ep=$seasonNumber/$episodeNumber " +
+                        "tvBest=1 vidfast=${mint?.top ?: 0}p rungs=${mint?.rungs ?: emptyList<Int>()} " +
+                        "engine=${rawContract.first}p vix=${vix?.top ?: 0}p " +
+                        "candidates=[${candidates.joinToString { "${it.backend}:${it.url.takeLast(26)}" }}]",
+                )
+                startingPlayback = true
+                onPlay(
+                    PlayRequest(
+                        tmdbId = item.tmdbId,
+                        type = item.type,
+                        title = label,
+                        baseTitle = item.title,
+                        season = seasonNumber,
+                        episode = episodeNumber,
+                        poster = item.poster,
+                        backdrop = item.backdrop,
+                        hlsUrl = primaryNative,
+                        hlsReferer = referer,
+                        hlsMimeType = mime,
+                        candidates = candidates,
+                        subtitles = pb.subtitles,
+                        provider = when {
+                            mint != null -> "vidfast (pre-minted)"
+                            enginePrimary != null -> best?.provider ?: "cached"
+                            else -> "vixsrc (device)"
+                        },
+                        startPositionMs = startAt,
+                        qaQualityAfterMs = qaQualityAfterMs,
+                        contractRung = if (mint != null) maxOf(contract.first, mintTop) else contract.first,
+                        contractKbps = contract.second,
+                        // Best/4K preference defers the per-source clamp so a default 1080/4K
+                        // title keeps its top rendition instead of being clamped down to 720.
+                        proactive4k = QualityMenuPolicy.allowsBest4k(pref),
+                        // Fresh per-episode decision: never reuse selected-E1 Detail state.
+                        proactiveTarget = 0,
+                        mintTopKnown = mintTop,
+                        allowProactive4k = false,
+                        ladderVariants = if (mint != null) emptyList() else pb.variants,
+                        climbRung = climb,
+                        otherMaxRung = otherMaxRung,
+                        next = nextEpisode,
+                    ),
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                tvPlaybackPending = false
+                startingPlayback = false
+                throw e
+            } catch (e: Exception) {
+                error = e.message
+                tvPlaybackPending = false
+                startingPlayback = false
+                episodeQualities[qKey] = EpisodeQuality.failed()
+                android.util.Log.w("IvriirDiag", "tv detail resolve failed: ${e.message}")
+            } finally {
+                loading = false
+            }
+        }
+    }
+
     fun start(epOverride: Int? = null) {
-        if (blockedReason != null) return
-        startingPlayback = true
+        if (blockedReason != null || loading || startingPlayback) return
         val seasonNumber = tvInfo?.seasons?.getOrNull(seasonIdx)?.number ?: 1
         val episodeNumber = if (isTv) (epOverride ?: episode) else 1
+        if (isTv) {
+            startTvEpisode(seasonNumber, episodeNumber)
+            return
+        }
+        startingPlayback = true
         android.util.Log.i(
             "IvriirDiag",
             "play tap tmdb=${item.tmdbId} type=${item.type} ep=$seasonNumber/$episodeNumber " +
@@ -2265,8 +2587,8 @@ private fun DetailScreen(
                             EngineApi.rankCandidates(pb.candidates)
                         }
                     }
-                    val prefNow = PlayerPrefs.quality(ctx) ?: 0
-                    val wants4kNow = prefNow >= 2160
+                    val prefNowRaw = PlayerPrefs.quality(ctx)
+                    val prefNow = prefNowRaw ?: 0
                     // Consume a finished mint of EITHER tier (1080 or 2160). A 2160 ask that only
                     // reached 1080 still opens the better source. A mint still running stays in the
                     // cache: the player awaits it and swaps with a prefetched handoff (no blackout
@@ -2344,7 +2666,7 @@ private fun DetailScreen(
                             startPositionMs = startAt,
                             qaQualityAfterMs = qaQualityAfterMs,
                             contractRung = if (preMint != null) maxOf(contract.first, preMint.top) else contract.first,
-                            proactive4k = wants4kNow,
+                            proactive4k = QualityMenuPolicy.allowsBest4k(prefNowRaw),
                             // What Detail wants the player to reach from the SAME mint. A finished
                             // mint passes its real top; a running one passes the target, and the
                             // player awaits the cache before switching.
@@ -2451,40 +2773,40 @@ private fun DetailScreen(
                     size = ST.meta,
                 )
                 Spacer(Modifier.height(4.dp))
-                // The promise, before PLAY. Amber below 1080 means the source cannot hold a
-                // real 1080p rung, which is information the old UI only exposed after the fact.
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (!hasPlayableStream) {
-                        ReadinessPill(
-                            text = when {
-                                blockedReason != null -> Str.blockedPill
-                                resolveState == 2 -> Str.noCachedSource
-                                resolveState == 1 -> Str.resolvingSourceElapsed(resolveElapsed)
-                                else -> Str.checkingSource
-                            },
-                            color = SG.amber,
-                            busy = resolveState != 2 && blockedReason == null,
-                            live = true,
-                        )
-                    } else {
-                        // One pill per quality, each driven by evidence, not a guess: the engine's
-                        // contract rung, the parsed vixsrc master, and the vidfast mint's real top.
-                        // A 720-only source with a 1080 mint reads `720P ✓ · 1080P ⟳ · 4K —`, then
-                        // `1080P ✓` the moment the mint lands (measured 2026-12-14).
-                        val bestKnown = qualityRung(maxOf(contractRung, sourceTop, mintTop))
-                        if (bestKnown == 0) {
-                            // Playable, but neither ladder nor master told us a height yet.
-                            ReadinessPill(text = Str.playable, color = SG.signal, live = true)
+                // Movies keep the single title-quality promise. Series move quality checks to
+                // each episode tile (there is no one quality for a whole show: episodes differ).
+                if (!isTv) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (!hasPlayableStream) {
+                            ReadinessPill(
+                                text = when {
+                                    blockedReason != null -> Str.blockedPill
+                                    resolveState == 2 -> Str.noCachedSource
+                                    resolveState == 1 -> Str.resolvingSourceElapsed(resolveElapsed)
+                                    else -> Str.checkingSource
+                                },
+                                color = SG.amber,
+                                busy = resolveState != 2 && blockedReason == null,
+                                live = true,
+                            )
                         } else {
-                            QualityPill(Str.quality720, bestKnown >= 720, mintTarget >= 720 && mintState < 2)
-                            QualityPill(Str.quality1080, bestKnown >= 1080, mintTarget >= 1080 && mintState < 2)
-                            QualityPill(Str.quality4k, bestKnown >= 2160, mintTarget >= 2160 && mintState < 2)
+                            // One pill per quality, each driven by evidence, not a guess: the engine's
+                            // contract rung, the parsed vixsrc master, and the vidfast mint's real top.
+                            val bestKnown = qualityRung(maxOf(contractRung, sourceTop, mintTop))
+                            if (bestKnown == 0) {
+                                ReadinessPill(text = Str.playable, color = SG.signal, live = true)
+                            } else {
+                                QualityPill(Str.quality720, bestKnown >= 720, mintTarget >= 720 && mintState < 2)
+                                QualityPill(Str.quality1080, bestKnown >= 1080, mintTarget >= 1080 && mintState < 2)
+                                QualityPill(Str.quality4k, bestKnown >= 2160, mintTarget >= 2160 && mintState < 2)
+                            }
                         }
                     }
                 }
+
                 if (historyEntry != null && historyEntry.positionMs > 0) {
                     Spacer(Modifier.height(8.dp))
                     // Progress is shown on EVERY route into Detail, not just a resume tap.
@@ -2705,6 +3027,7 @@ private fun DetailScreen(
                     episodes = seasonList,
                     selected = episode,
                     resume = resumeEntries,
+                    qualities = episodeQualities,
                     loading = episodesLoading,
                     error = episodesError,
                     onSelectSeason = { idx ->
@@ -2829,6 +3152,7 @@ private fun EpisodeShelf(
     episodes: List<EngineApi.Episode>,
     selected: Int,
     resume: List<ContinueWatching.Entry>,
+    qualities: Map<String, EpisodeQuality> = emptyMap(),
     loading: Boolean,
     error: String?,
     onSelectSeason: (Int) -> Unit,
@@ -2948,6 +3272,7 @@ private fun EpisodeShelf(
                     progress = progress,
                     watched = progress >= 0.9f,
                     next = progress > 0f && progress < 0.9f,
+                    quality = qualities[episodeQualityKey(season, ep.number)],
                     onClick = { onPlay(ep) },
                 )
             }
@@ -3051,6 +3376,7 @@ private fun EpisodeRow(
     progress: Float,
     watched: Boolean,
     next: Boolean,
+    quality: EpisodeQuality? = null,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -3122,6 +3448,8 @@ private fun EpisodeRow(
                     )
                 }
             }
+            EpisodeQualityBadges(quality)
+            Spacer(Modifier.width(8.dp))
             if (progress > 0f) {
                 Box(Modifier.width(72.dp).height(4.dp).background(SG.line).sgDecorative()) {
                     Box(
@@ -3144,6 +3472,58 @@ private fun EpisodeRow(
             )
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(SG.line).sgDecorative())
+    }
+}
+
+/**
+ * Per-episode quality mini-icons for a series episode row: a spinner while that episode's
+ * sources are being checked/pre-minted concurrently, then compact 720 / 1080 / 4K badges with
+ * check marks on the rungs that exist (small enough for every episode tile to carry them).
+ */
+@Composable
+private fun EpisodeQualityBadges(quality: EpisodeQuality?) {
+    val q = quality ?: EpisodeQuality.checking()
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        modifier = Modifier.semantics {
+            contentDescription = when {
+                q.checking -> "Checking qualities"
+                q.failed -> "No quality available"
+                else -> buildList {
+                    if (q.has720) add("720p")
+                    if (q.has1080) add("1080p")
+                    if (q.has4k) add("4K")
+                }.joinToString(", ").ifEmpty { "No quality available" }
+            }
+        },
+    ) {
+        if (q.checking) {
+            SgSpinner(size = 10, color = SG.amber)
+            Spacer(Modifier.width(2.dp))
+        }
+        QualityMiniBadge("720", q, 720)
+        QualityMiniBadge("1080", q, 1080)
+        QualityMiniBadge("4K", q, 2160)
+    }
+}
+
+@Composable
+private fun QualityMiniBadge(short: String, q: EpisodeQuality, rung: Int) {
+    val ok = q.has(rung)
+    val text = if (ok) "\u2713$short" else short
+    Box(
+        Modifier
+            .border(1.dp, if (ok) SG.signal.copy(alpha = 0.85f) else SG.line)
+            .background(if (ok) SG.signal.copy(alpha = 0.14f) else Color.Transparent)
+            .padding(horizontal = 3.dp, vertical = 1.dp),
+    ) {
+        SgLabel(
+            text,
+            color = if (ok) SG.signal else SG.muted.copy(alpha = 0.65f),
+            size = 8,
+            maxLines = 1,
+        )
     }
 }
 
@@ -3966,9 +4346,8 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
             }
         }
     }
-    // 4K is "wanted" when the user explicitly picked 2160p, or the engine says this stream has a
-    // 2160p rendition. Recomputed once the rendition list is known (see the clamp block below).
-    var wants4k by remember { mutableStateOf((PlayerPrefs.quality(context) ?: 0) >= 2160) }
+    // 4K is "wanted" for Auto (null) and an explicit 2160 pin; an explicit lower pin stays capped.
+    var wants4k by remember { mutableStateOf(QualityMenuPolicy.allowsBest4k(PlayerPrefs.quality(context))) }
     // A 4K source is only worth minting/switching on a device that can DECODE 2160. The emulator
     // advertises the source but its software decoder rejects it, and the OSD read
     // "FAILED 2160p (4K)" (measured 2026-12-11). Detail already gates on this; the player must
@@ -3986,11 +4365,12 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // before the resume needs it. The mint lives in a process-wide cache, so the SwapCoordinator
     // path picks it up without the user touching anything.
     LaunchedEffect(request.tmdbId, request.season, request.episode, streamCeiling) {
-        val pref = PlayerPrefs.quality(context) ?: 0
+        val pref = PlayerPrefs.quality(context)
+        val best4k = QualityMenuPolicy.allowsBest4k(pref)
         // Any existing entry already carries a minted verdict for this episode (top=1040 means
-        // the master tops out at 1080): never re-mint for 4K beside it.
+        // the master tops out at 1080): never re-mint beside it for 4K.
         val cachedAny = VidfastMintCache.peek(request.tmdbId, request.type, request.season, request.episode) != null
-        if (request.allowProactive4k && deviceSupports4k && pref >= 2160 && streamCeiling in 1 until 1440 &&
+        if (request.allowProactive4k && deviceSupports4k && best4k && streamCeiling in 1 until 1440 &&
             !cachedAny
         ) {
             android.util.Log.i(
@@ -4001,7 +4381,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 context, request.tmdbId, request.type, request.season, request.episode,
                 target = 2160, source = "player",
             )
-        } else if (pref >= 2160 && streamCeiling >= 2160) {
+        } else if (best4k && streamCeiling >= 2160) {
             // Positive evidence that a native-4K source skipped the ~25 s WebView mint.
             android.util.Log.i(
                 "IvriirDiag",
@@ -4021,8 +4401,11 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
             PlayAttempt(it.backend, it.url, it.referer ?: "https://vixsrc.to/", it.mimeType, it.headers)
         }
     }
-    // Append [cand] and return its index in allAttempts. The caller sets `attempt` to this.
+    // Append [cand] and return its index in allAttempts. Dedupes identical backend+url so a
+    // failing source cannot be appended over and over by watchdog/fallback retries.
     fun pushCandidate(cand: EngineApi.Candidate): Int {
+        val existing = allAttempts.indexOfFirst { it.backend == cand.backend && it.url == cand.url }
+        if (existing >= 0) return existing
         extraCandidates = extraCandidates + cand
         return SwapPolicy.targetedIndex(attempts.size, extraCandidates.size)
     }
@@ -4045,6 +4428,11 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
      */
     fun runFallback(reason: String, cand: EngineApi.Candidate, handoffPos: Long) {
         android.util.Log.w(SwapTiming.TAG, "swap-fallback reason=$reason")
+        if (allAttempts.any { it.backend == cand.backend && it.url == cand.url }) {
+            android.util.Log.i("IvriirDiag", "swap-fallback skipped: source already tried backend=${cand.backend}")
+            status = "source failed - staying on this source"
+            return
+        }
         // A standby player that failed must not keep its overlay or decoder.
         coordinator?.release()
         standbyPlayerState = null
@@ -4096,7 +4484,25 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         }
     }
 
+    // Bounded retry state: once a vidfast switch target fails (probe tops out, standby rejects,
+    // or mint fails) the watchdog must not keep re-minting/falling back to the same thing forever.
+    var failedVidfastHeights by remember { mutableStateOf(setOf<Int>()) }
+
     fun startVidfastSwitch(requestedHeight: Int, trigger: String = "rescue") {
+        if (vidfastSwitching) {
+            android.util.Log.i(
+                "IvriirDiag",
+                "switch busy: ignoring trigger=$trigger asked=${requestedHeight}p (in-flight)",
+            )
+            return
+        }
+        if (trigger != "menu" && requestedHeight in failedVidfastHeights) {
+            android.util.Log.i(
+                "IvriirDiag",
+                "switch skipped: target=${requestedHeight}p already failed (trigger=$trigger)",
+            )
+            return
+        }
         // Clamp to what the mint proved: asking 2160 on a 1080-top title guarantees a blackout
         // and a "tops out" abort. The PlayRequest may predate the mint (PLAY pressed while it was
         // still spinning), so fall back to the process-wide cache entry when the request has no
@@ -4134,8 +4540,11 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
             status = "1080p is this source's maximum"
             return
         }
-        // The proactive upgrade must never override a pin the user made after pressing PLAY.
-        if (height >= 2160 && (PlayerPrefs.quality(context) ?: 0) < 2160) {
+        // The proactive upgrade must never override an explicit pin below 2160. Auto (null) and an
+        // explicit 2160 both want the best available quality.
+        if (trigger == "proactive" && height >= 2160 &&
+            !QualityMenuPolicy.allowsBest4k(PlayerPrefs.quality(context))
+        ) {
             android.util.Log.i("IvriirDiag", "proactive skipped: user pinned below 2160")
             return
         }
@@ -4151,6 +4560,10 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
             )
             return
         }
+        // Serialise: two callers (applyQuality's cold check and the quality-drop watchdog) can both
+        // decide to rescue in the same second. One mint, one swap; the early guard above already
+        // left an in-flight switch's UI untouched.
+        vidfastSwitching = true
         // Provisional resume point; replaced by the pre-cue target once the window is known.
         resumeAfterSwitchMs = latestPos
         prefetchTargetMs = 0L
@@ -4161,10 +4574,6 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         switchUi.value = SwitchUi(heightLabel(height), SwitchPhase.SWITCHING)
         status = if (height >= 2160) Str.resolving4k
                  else Str.resolvingSourceSwitch(heightLabel(height))
-        // Serialise: two separate callers (applyQuality's <6 Mbps check and the quality-drop
-        // watchdog) can both decide to rescue in the same second. One mint, one swap.
-        if (vidfastSwitching) return
-        vidfastSwitching = true
         val timing = SwapTiming(trigger)
         swapTiming = timing
         val triggerPos = latestPos
@@ -4223,6 +4632,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             "IvriirDiag",
                             "switch-failed reason=vidfast_max_${probeRung} asked=$height",
                         )
+                        failedVidfastHeights = failedVidfastHeights + height
                         SwapTiming.emit(timing, "aborted")
                         swapTiming = null
                         return@launch
@@ -4385,6 +4795,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                 "IvriirDiag",
                                 "switch-failed reason=standby_rung_${resolved} asked=$height",
                             )
+                            failedVidfastHeights = failedVidfastHeights + height
                             SwapTiming.emit(timing, "aborted")
                             swapTiming = null
                         },
@@ -4419,6 +4830,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                         "IvriirDiag",
                         "switch-failed target=$height detail=${got.detail.take(160)}",
                     )
+                    failedVidfastHeights = failedVidfastHeights + height
                     status = "no alternative source (${got.detail.take(40)})"
                     SwapTiming.emit(timing, "aborted")
                     swapTiming = null
@@ -4510,9 +4922,9 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     LaunchedEffect(creditsReached, next?.season, next?.episode) {
         if (!creditsReached || request.type != "tv" || request.tmdbId <= 0) return@LaunchedEffect
         val n = next ?: return@LaunchedEffect
-        val pref = PlayerPrefs.quality(context) ?: 0
-        if (pref == 720) return@LaunchedEffect
-        val target = if (pref >= 2160 && deviceSupports4k) 2160 else 1080
+        val prefs = PlayerPrefs.quality(context)
+        if (prefs == 720) return@LaunchedEffect
+        val target = if (deviceSupports4k && QualityMenuPolicy.allowsBest4k(prefs)) 2160 else 1080
         // Wait for any in-flight mint (e.g. this episode's own Detail mint on a deep link) to
         // finish: a warm must never supersede a real mint the player swap may be awaiting.
         var waited = 0
@@ -4553,6 +4965,12 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 climbRung = request.climbRung,
                 otherMaxRung = request.otherMaxRung,
                 vidfastPin = vidfastPin,
+                vidfastTopRung = maxOf(
+                    request.mintTopKnown,
+                    VidfastMintCache.peek(
+                        request.tmdbId, request.type, request.season, request.episode,
+                    )?.top ?: 0,
+                ),
                 adoptedPlayer = adoptedPlayer,
                 standbyPlayer = standbyPlayerState,
                 standbyVisible = standbyVisible,
@@ -4565,7 +4983,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     // Continue Watching route, which never visits Detail.
                     val detailTarget = request.proactiveTarget
                     val fallback4k = if (request.allowProactive4k && deviceSupports4k &&
-                        (PlayerPrefs.quality(context) ?: 0) >= 2160
+                        QualityMenuPolicy.allowsBest4k(PlayerPrefs.quality(context))
                     ) 2160 else 0
                     val target = when {
                         detailTarget >= 1080 && qualityRung(max) in 1 until detailTarget -> detailTarget
@@ -4604,11 +5022,19 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                 val deviceCap = if (DeviceCapabilities.supportsUhd24("video/avc") ||
                                     DeviceCapabilities.supportsUhd24("video/hevc")
                                 ) 2160 else 1080
+                                // Auto/default and 2160 open at the best rung this device can
+                                // decode; an explicit 720/1080 pin is respected.
+                                val prefNow = PlayerPrefs.quality(context)
+                                val targetCap = if (prefNow != null && prefNow > 0 && prefNow < deviceCap) {
+                                    qualityRung(prefNow)
+                                } else {
+                                    deviceCap
+                                }
                                 when {
-                                    knownTop >= 2160 -> deviceCap
-                                    request.climbRung in 1 until 2160 -> request.climbRung
-                                    knownTop > 0 -> minOf(qualityRung(knownTop), deviceCap)
-                                    else -> deviceCap
+                                    knownTop >= 2160 -> targetCap
+                                    request.climbRung in 1 until 2160 -> minOf(request.climbRung, targetCap)
+                                    knownTop > 0 -> minOf(qualityRung(knownTop), targetCap)
+                                    else -> targetCap
                                 }
                             }
                             else 0,
@@ -4739,9 +5165,22 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                                     vidfastTry = 2
                                     attempt = alternate
                                 } else {
-                                    status = Str.sourceStalledResolving(heightLabel(asked))
-                                    if (vidfastTry != 2) vidfastTry = 1
-                                    startVidfastSwitch(asked, "watchdog")
+                                    val currentBackend = allAttempts.getOrNull(attempt)?.backend
+                                    val stuckOnVidfast = currentBackend == "vidfast-direct"
+                                    if (asked in failedVidfastHeights || stuckOnVidfast || vidfastSwitching) {
+                                        // Bounded retries: never loop re-minting the same failed
+                                        // source/target forever. Stay on the healthy picture/rung.
+                                        android.util.Log.i(
+                                            "IvriirDiag",
+                                            "watchdog bounded asked=$asked backend=$currentBackend " +
+                                                "failed=$failedVidfastHeights switching=$vidfastSwitching",
+                                        )
+                                        status = "source stalled - staying on this source"
+                                    } else {
+                                        status = Str.sourceStalledResolving(heightLabel(asked))
+                                        if (vidfastTry != 2) vidfastTry = 1
+                                        startVidfastSwitch(asked, "watchdog")
+                                    }
                                 }
                             } else {
                                 status = Str.sourceStalledVixsrc
@@ -5529,333 +5968,6 @@ private fun android.content.Context.findActivity(): android.app.Activity? {
  * the WebView's own Referer/Origin/User-Agent on every request, not just a referer.
  */
 
-/**
- * A vidfast stream minted before the user presses PLAY, and reused for the session.
- *
- * vidfast is IP-bound and needs a WebView (~7-20 s), so minting only after PLAY can only produce a
- * mid-playback switch. Detail starts the mint; PLAY adopts the SAME entry. G6 adds two earlier
- * start points: Search warms the top result as soon as results settle, and the player warms the
- * next episode when the credits card appears. Entries live [TTL_MS] in a 6-slot LRU so a re-open,
- * replay or Next Episode inside that window skips the mint entirely.
- *
- * ONE MINT AT A TIME: a newer request supersedes the in-flight one (cooperative cancel within
- * 250 ms; the parked WebView is unloaded and reused). A Search warm can therefore never fight a
- * Detail mint over the same WebView, and a Detail request promotes a same-key warm instead of
- * restarting it.
- */
-private object VidfastMintCache {
-    private const val TTL_MS = 20 * 60_000L
-
-    data class Entry(
-        val tmdbId: Int,
-        val type: String,
-        val season: Int,
-        val episode: Int,
-        val url: String,
-        val referer: String,
-        val headers: Map<String, String>,
-        val top: Int,
-        val at: Long,
-        /** Target the mint was asked for, so a proved 1080 top is not re-minted for 1080 or 4K. */
-        val requested: Int = 0,
-    )
-
-    private data class Key(val tmdbId: Int, val type: String, val season: Int, val episode: Int)
-
-    private class Active(
-        val key: Key,
-        val job: kotlinx.coroutines.Job,
-        val source: String,
-        @Volatile var priority: Boolean,
-    )
-
-    private val scope = kotlinx.coroutines.CoroutineScope(
-        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO,
-    )
-
-    // A small LRU of minted episodes. One slot made an A -> B -> A sequence re-mint A, which is
-    // exactly the case a session cache exists for. Six covers a short binge without holding many
-    // IP-bound URLs.
-    private val lock = Any()
-    private val entries = object : LinkedHashMap<Key, Entry>(8, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Entry>?): Boolean =
-            size > 6
-    }
-
-    /** Bumped on every new request/cancel so a superseded mint stops at its next 250 ms poll. */
-    private val generation = java.util.concurrent.atomic.AtomicLong(0)
-    private var active: Active? = null
-    /** Last mint job, kept even after cancel so the next request can join its unwind first. */
-    private var lastJob: kotlinx.coroutines.Job? = null
-
-    @Volatile
-    private var lastKey: Key? = null
-
-    /** 0 idle, 1 running, 2 ready, 3 failed. Read by the Detail readiness pills. */
-    @Volatile
-    private var lastOutcome: Int = 0
-
-    fun status(tmdbId: Int, type: String, season: Int, episode: Int): Pair<Int, Int> {
-        val key = Key(tmdbId, type, season, episode)
-        peek(tmdbId, type, season, episode)?.let { return 2 to it.top }
-        val cur = synchronized(lock) { active }
-        if (cur != null && cur.key == key && cur.job.isActive) return 1 to 0
-        if (lastKey == key && lastOutcome == 3) return 3 to 0
-        return 0 to 0
-    }
-
-    fun isActive(tmdbId: Int, type: String, season: Int, episode: Int): Boolean {
-        val key = Key(tmdbId, type, season, episode)
-        val cur = synchronized(lock) { active } ?: return false
-        return cur.key == key && cur.job.isActive
-    }
-
-    /** True while any mint (priority or warm) is driving the parked WebView. */
-    fun anyActive(): Boolean {
-        val cur = synchronized(lock) { active } ?: return false
-        return cur.job.isActive
-    }
-
-    /** Back-out to Home/Search: cancel the in-flight mint job. A completed entry is kept (valid
-     *  IP-bound URL for this session, skips the mint on re-open inside [TTL_MS]) and the parked
-     *  WebView stays warm for the next mint instead of being destroyed. */
-    fun cancel() {
-        val cur: Active?
-        synchronized(lock) {
-            generation.incrementAndGet()
-            cur = active
-            if (active === cur) active = null
-        }
-        cur?.job?.cancel()
-        lastOutcome = if (synchronized(lock) { entries.isNotEmpty() }) 2 else 3
-        android.util.Log.i("IvriirDiag", "premint cancel (left Detail without playing)")
-    }
-
-    /** Drop an in-flight low-priority warm (Search / next episode) when Detail needs no mint. */
-    fun cancelWarm() {
-        val cur: Active = synchronized(lock) {
-            val c = active ?: return
-            if (c.priority) return
-            generation.incrementAndGet()
-            active = null
-            c
-        }
-        cur.job.cancel()
-        android.util.Log.i("IvriirDiag", "premint cancel warm (Detail needs no mint)")
-    }
-
-    /** Detail/Player request: high priority; joins a same-key warm or supersedes any other mint. */
-    fun start(
-        context: android.content.Context,
-        tmdbId: Int,
-        type: String,
-        season: Int,
-        episode: Int,
-        target: Int,
-        source: String = "detail",
-    ) = request(context, tmdbId, type, season, episode, target, priority = true, source = source)
-
-    /** Search / next-episode warm: low priority, superseded by any Detail request for another key. */
-    fun warm(
-        context: android.content.Context,
-        tmdbId: Int,
-        type: String,
-        season: Int,
-        episode: Int,
-        target: Int,
-        source: String = "search",
-    ) = request(context, tmdbId, type, season, episode, target, priority = false, source = source)
-
-    private fun request(
-        context: android.content.Context,
-        tmdbId: Int,
-        type: String,
-        season: Int,
-        episode: Int,
-        target: Int,
-        priority: Boolean,
-        source: String,
-    ) {
-        val key = Key(tmdbId, type, season, episode)
-        synchronized(lock) {
-            peekLocked(key)?.let { e ->
-                val want = target.coerceAtLeast(1)
-                if (qualityRung(e.top) >= want || e.requested >= want) {
-                    android.util.Log.i(
-                        "IvriirDiag",
-                        "premint cache tmdb=$tmdbId ep=$season/$episode top=${e.top}p " +
-                            "asked=${e.requested}p age=${System.currentTimeMillis() - e.at}ms src=$source",
-                    )
-                    lastKey = key
-                    lastOutcome = 2
-                    return
-                }
-            }
-            val cur = active
-            if (cur != null && cur.key == key && cur.job.isActive) {
-                if (priority && !cur.priority) {
-                    cur.priority = true
-                    android.util.Log.i(
-                        "IvriirDiag",
-                        "premint promote tmdb=$tmdbId ep=$season/$episode src=$source",
-                    )
-                } else {
-                    android.util.Log.i(
-                        "IvriirDiag",
-                        "premint join tmdb=$tmdbId ep=$season/$episode src=$source",
-                    )
-                }
-                lastKey = key
-                lastOutcome = 1
-                return
-            }
-            // A low-priority warm (Search / next episode) NEVER supersedes a real mint: the
-            // current episode's Detail mint may still be in flight and awaited by the player's
-            // proactive swap. A newer warm may replace an older warm (stale search query).
-            if (!priority && cur != null && cur.job.isActive && cur.priority) {
-                android.util.Log.i(
-                    "IvriirDiag",
-                    "premint skip warm tmdb=$tmdbId ep=$season/$episode src=$source " +
-                        "(active=${cur.source})",
-                )
-                return
-            }
-            val prev = lastJob
-            val myGen = generation.incrementAndGet()
-            lastKey = key
-            lastOutcome = 1
-            val newJob = scope.launch {
-                // Wait for the previous mint to unwind (its poll notices the new generation within
-                // 250 ms and unloads the page) before driving the same parked WebView.
-                prev?.cancelAndJoin()
-                if (generation.get() != myGen) return@launch
-                val t0 = System.currentTimeMillis()
-                android.util.Log.i(
-                    "IvriirDiag",
-                    "premint start tmdb=$tmdbId ep=$season/$episode target=${target}p src=$source",
-                )
-                android.util.Log.i("IvriirDiag", "premint mint-begin tmdb=$tmdbId src=$source")
-                val a = runCatching {
-                    // Pass the ACTIVITY, not applicationContext: resolveAttempt attaches the
-                    // WebView to the window, and an unattached one has its renderer reaped mid-mint.
-                    VidfastDirect.resolveAttempt(
-                        context, tmdbId, type, season, episode,
-                        cancel = { generation.get() != myGen },
-                    )
-                }.getOrNull()
-                if (generation.get() != myGen) {
-                    android.util.Log.i(
-                        "IvriirDiag",
-                        "premint superseded tmdb=$tmdbId dt=${System.currentTimeMillis() - t0}ms",
-                    )
-                    return@launch
-                }
-                val st = a?.stream
-                if (st != null) {
-                    // Normalize the minted master's top rendition by WIDTH+height through
-                    // standardRung: cinema 4K is 3840x1600 / 3840x2076 (not 2160 tall), wide
-                    // 1080 is 1920x802/1996x1080. A height-only threshold left Spider-Man
-                    // (top height 1600) as "1600p" -> clamped 2160 requests to 1440 and then
-                    // picked a 720 rendition (measured 2026-12-16).
-                    val top = VidfastDirect.topRung(st.url, st.headers)
-                    val e = Entry(
-                        tmdbId = tmdbId, type = type, season = season, episode = episode,
-                        url = st.url, referer = st.referer, headers = st.headers, top = top,
-                        at = System.currentTimeMillis(), requested = target,
-                    )
-                    synchronized(lock) { entries[key] = e }
-                    lastOutcome = 2
-                    android.util.Log.i(
-                        "IvriirDiag",
-                        "premint done tmdb=$tmdbId ep=$season/$episode top=${top}p " +
-                            "dt=${System.currentTimeMillis() - t0}ms src=$source",
-                    )
-                    // G6 instant start: write the new stream's master, variant playlist, init and
-                    // first segment into SwapCache through the exact captured headers, so the
-                    // player's startup reads are local HITs instead of ~1-2 s of cold CDN fetches.
-                    // Runs in the cache scope (not tied to a screen): a Search warm that finishes
-                    // while the user is still reading results is on disk before Detail/PLAY, and
-                    // the player's SwapCache.clear() skips clearing for a minted episode.
-                    val deviceCap = if (DeviceCapabilities.supportsUhd24("video/avc") ||
-                        DeviceCapabilities.supportsUhd24("video/hevc")
-                    ) 2160 else 1080
-                    val openRung = if (qualityRung(top) >= 2160) deviceCap
-                        else qualityRung(top).coerceIn(480, deviceCap)
-                    val pfKey = LadderPrefetch.key(tmdbId, type, season, episode, st.url)
-                    scope.launch {
-                        runCatching {
-                            LadderPrefetch.prefetch(
-                                context = context.applicationContext,
-                                cacheKey = pfKey,
-                                masterUrl = st.url,
-                                referer = st.referer,
-                                extraHeaders = st.headers,
-                                rung = openRung,
-                                // ONE segment: init + seg0 is all the first frame needs. Two
-                                // segments (measured 2026-12-15 on AFTMM: 15.5 MB, same 2.2 s TTFF,
-                                // READY no earlier) only adds ~7 MB and prefetch time.
-                                segments = 1,
-                            )
-                        }
-                    }
-                } else {
-                    lastOutcome = 3
-                    android.util.Log.i(
-                        "IvriirDiag",
-                        "premint failed tmdb=$tmdbId dt=${System.currentTimeMillis() - t0}ms " +
-                            "stage=${a?.stage} detail=${a?.detail} src=$source",
-                    )
-                }
-            }
-            active = Active(key, newJob, source, priority)
-            lastJob = newJob
-            newJob.invokeOnCompletion {
-                synchronized(lock) { if (active?.job === newJob) active = null }
-            }
-        }
-    }
-
-    /** Wait for the in-flight mint for this exact title, bounded. The user sees a short spinner. */
-    suspend fun await(
-        tmdbId: Int,
-        type: String,
-        season: Int,
-        episode: Int,
-        timeoutMs: Long,
-    ): Entry? {
-        val key = Key(tmdbId, type, season, episode)
-        val cur = synchronized(lock) { active }
-        if (cur != null && cur.key == key) {
-            kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
-                runCatching { cur.job.join() }
-            }
-        }
-        return peek(tmdbId, type, season, episode)
-    }
-
-    private fun peekLocked(key: Key): Entry? {
-        val e = entries[key] ?: return null
-        if (System.currentTimeMillis() - e.at > TTL_MS) {
-            // Drop an expired URL so a stale token is never handed to the player.
-            entries.remove(key)
-            return null
-        }
-        return e
-    }
-
-    fun peek(tmdbId: Int, type: String, season: Int, episode: Int): Entry? {
-        val key = Key(tmdbId, type, season, episode)
-        synchronized(lock) { return peekLocked(key) }
-    }
-
-    /**
-     * Adopt the ready stream for this title. The entry is KEPT (until [TTL_MS] or the next mint) so
-     * a re-open/replay of the same episode inside the session skips the WebView entirely.
-     */
-    fun take(tmdbId: Int, type: String, season: Int, episode: Int): Entry? =
-        peek(tmdbId, type, season, episode)
-}
-
 private data class PlayAttempt(
     /** Real backend name from the Candidate, so the OSD can name the source actually playing. */
     val backend: String,
@@ -5896,6 +6008,8 @@ private fun NativePlayer(
     otherMaxRung: Int = 0,
     /** Height requested by a vidfast source switch (0 = none), used to trust an adopted 4K pin. */
     vidfastPin: Int = 0,
+    /** Highest rung proven available via vidfast for this exact episode (0 = unknown). */
+    vidfastTopRung: Int = 0,
     /** QA only: apply a 2160 switch N ms into playback, through applyQuality (rail path). */
     qaQualityAfterMs: Int = 0,
     /** Shared with PlayerScreen so the quality menu / 4K switch can cancel a hung warm. */
@@ -5975,10 +6089,16 @@ private fun NativePlayer(
     // A saved preference is a CAP, not just an opening rung: with max = climbRung a device
     // pinned at 1080 climbed to 2160 anyway (measured on AFTMM: pin=1080, max=2160, rend
     // 3840x2160 at bw=68 Mbps). Only Auto/contract playback may use the climb ceiling.
+    val deviceBestCap = QualityMenuPolicy.deviceCapRung(
+        DeviceCapabilities.supportsUhd24("video/avc") ||
+            DeviceCapabilities.supportsUhd24("video/hevc"),
+    )
+    // Auto/best opens at the highest rung this device can decode (or the contract/climb ceiling
+    // when known); an explicit saved pin caps it. Auto is no longer capped to 720p.
     val maxRung: Int? = if (savedQuality != null) {
         savedQuality
     } else {
-        maxOf(contractRung, climbRung).takeIf { it > 0 } ?: openRung
+        maxOf(contractRung, climbRung).takeIf { it > 0 } ?: deviceBestCap
     }
     // 2160p-class playback needs different buffer/decoder treatment than 720p.
     val wantsUhd = (maxRung ?: 0) >= 1440
@@ -6335,15 +6455,25 @@ private fun NativePlayer(
         val target = currentQuality ?: return@LaunchedEffect
         val first = activeHeight ?: return@LaunchedEffect
         if (settleChecked || first >= target) return@LaunchedEffect
+        // A source switch (vidfast 1080/4K mint + handoff) can legitimately take ~20 s; never
+        // paint FAILED 4K while that switch is still in flight.
+        if (switchUi.value?.phase == SwitchPhase.SWITCHING ||
+            switchUi.value?.phase == SwitchPhase.PREPARING
+        ) return@LaunchedEffect
         var last = first
         var held = 0
         while (held < 12) {
             kotlinx.coroutines.delay(1_000)
+            if (switchUi.value?.phase == SwitchPhase.SWITCHING ||
+                switchUi.value?.phase == SwitchPhase.PREPARING ||
+                switchUi.value?.phase == SwitchPhase.READY
+            ) return@LaunchedEffect
             val now = activeHeight
             if (now == null || now >= target) return@LaunchedEffect
             // Only count healthy playback: a paused/buffering player cannot upshift.
             if (now == last && isPlaying) held++ else { last = now; held = 0 }
         }
+        if (settleChecked) return@LaunchedEffect
         settleChecked = true
         currentQuality = last
         switchUi.value = SwitchUi(
@@ -6418,6 +6548,9 @@ private fun NativePlayer(
     // been released (declared outside the player so a failover attempt resets it).
     var releasedStart by remember(attemptKey) { mutableStateOf(false) }
     var qualityChoices by remember { mutableStateOf<List<QualityChoice>>(emptyList()) }
+    // Actual master renditions parsed for this attempt (rungs + kbps + codecs); used by the
+    // quality picker so it only lists real variants of the stream being played.
+    var parsedRenditionsState by remember(attemptKey) { mutableStateOf<List<EngineApi.Rendition>>(emptyList()) }
     var subtitleChoices by remember { mutableStateOf<List<SubtitleChoice>>(emptyList()) }
     var audioChoices by remember { mutableStateOf<List<AudioChoice>>(emptyList()) }
     val menuListState = rememberLazyListState()
@@ -6621,6 +6754,7 @@ private fun NativePlayer(
         } else {
             emptyList()
         }
+        parsedRenditionsState = rendered
         val streamMax = if (ladderVariants.isNotEmpty()) {
             ladderVariants.maxOf { it.rung }
         } else {
@@ -6942,136 +7076,113 @@ private fun NativePlayer(
         bump()
     }
 
-    fun openQualityMenu() {
-        // Show what the STREAM actually has, parsed from its master playlist. A fixed ladder
-        // advertised 4K on sources that top out at 1080p, and selecting it silently played
-        // 1080p. Heights are still merged in from Tracks as a fallback.
-        val present = sortedSetOf<Int>()
-        // Engine rungs first: they are known before playback, so the menu does not need
-        // the master round trip that used to gate it.
-        ladderVariants.forEach { v -> if (v.rung > 0) present.add(v.rung) }
-        // The CURRENT rung must be listed too: a pre-minted vidfast 4K opens at 2160 before the
-        // tracks/master report it, so the menu used to show Auto/1080/720 with no 2160 row while
-        // the picture was already 4K (measured on AFTMM, Shawshank 2026-12-11).
-        currentQuality?.let { if (it > 0) present.add(it) }
-        activeHeight?.let { if (it > 0) present.add(it) }
+    fun codecTagFor(codec: String, rung: Int): String = when {
+        codec.contains("hvc1", true) || codec.contains("hev1", true) -> Str.codecHevcTag
+        codec.contains("av01", true) -> Str.codecAv1Tag
+        rung >= 2160 -> Str.codecAvcTag
+        else -> ""
+    }
+
+    /**
+     * Rebuild the quality picker from actual stream renditions + proven vidfast capabilities.
+     * The saved preference/current pin is NEVER inserted into the rendition list: that produced
+     * phantom 1080/4K rows and hid the 1080 upgrade row on vixsrc-only episodes.
+     */
+    fun rebuildQualityChoices() {
+        val devCap = QualityMenuPolicy.deviceCapRung(
+            DeviceCapabilities.supportsUhd24("video/avc") ||
+                DeviceCapabilities.supportsUhd24("video/hevc"),
+        )
+        val nativeRungs = LinkedHashSet<Int>()
+        val kbpsByRung = HashMap<Int, Int>()
+        val codecByRung = HashMap<Int, String>()
+        ladderVariants.forEach { v ->
+            val rung = QualityMenuPolicy.normalizeRung(v.rung)
+            if (rung > 0) {
+                nativeRungs.add(rung)
+                if (v.kbps > 0) kbpsByRung[rung] = v.kbps
+                if (v.codecs.isNotBlank()) codecByRung[rung] = v.codecs
+            }
+        }
+        parsedRenditionsState.forEach { r ->
+            val rung = PlaybackPolicy.standardRung(r.width, r.height) ?: r.height
+            if (rung > 0) {
+                nativeRungs.add(rung)
+                if (r.bitrateKbps > 0) kbpsByRung.putIfAbsent(rung, r.bitrateKbps)
+                codecByRung[rung] = r.codecs
+            }
+        }
         for (group in exoPlayer.currentTracks.groups) {
             if (group.type != C.TRACK_TYPE_VIDEO) continue
             for (i in 0 until group.length) {
                 val f = group.getTrackFormat(i)
-                // Classify by WIDTH too: a 3840x1600 4K master reports height 1600, which is not a
-                // standard rung and used to be listed (and clamped) as "1600p". Same for 1920x960.
-                PlaybackPolicy.standardRung(f.width, f.height)?.let(present::add)
+                PlaybackPolicy.standardRung(f.width, f.height)?.let { nativeRungs.add(it) }
             }
         }
-        // "Auto" is a MODE, not a rung: it shows what is decoding right now (so it agrees with
-        // the footer) and stays the selected row until the user pins a rung.
-        val activeLabel = activeHeight?.let(::heightLabel)
-        val auto = QualityChoice(
-            null,
-            Str.qualityAuto(activeLabel),
-            currentQuality == null,
+        val rows = QualityMenuPolicy.rows(
+            streamRungs = nativeRungs,
+            kbpsByRung = kbpsByRung,
+            activeRung = activeHeight,
+            currentPin = currentQuality,
+            deviceCapRung = devCap,
+            vidfastTopRung = vidfastTopRung,
+            alreadyVidfast = alreadyVidfast,
         )
-        qualityChoices = listOf(auto) + present.sortedDescending().map {
-            val suffix = if (activeLabel != null && activeHeight != it) {
-                Str.qualityPlaying(activeLabel)
-            } else {
-                ""
+        val activeLabel = activeHeight?.let(::heightLabel)
+        qualityChoices = rows.map { spec ->
+            val rung = spec.rung
+            when {
+                rung == null -> QualityChoice(
+                    height = null,
+                    label = Str.qualityAuto(activeLabel),
+                    selected = spec.selected,
+                )
+                spec.switchViaVidfast -> QualityChoice(
+                    height = rung,
+                    label = if (rung >= 2160) Str.switchRow2160 else Str.switchRow1080,
+                    selected = spec.selected,
+                    vidfast = true,
+                )
+                else -> {
+                    val codec = codecByRung[rung] ?: ""
+                    val tag = codecTagFor(codec, rung)
+                    val label = if (spec.kbps > 0) {
+                        Str.qualityVariant(heightLabel(rung), tag, spec.kbps)
+                    } else {
+                        heightLabel(rung)
+                    }
+                    QualityChoice(rung, label, spec.selected)
+                }
             }
-            QualityChoice(it, heightLabel(it) + suffix, currentQuality == it)
         }
-        // 1080p switch row, for the same reason as the 4K one below: a source that tops out at 720p
-        // (vixsrc) has NO 1080p rung, so a 1080 preference was unreachable - measured on the TV, the
-        // menu listed only Auto/720p/480p/2160p and there was nothing to pick for 1080.
-        //
-        // Condition keys on the ROWS already listed, not on ExoPlayer's tracks: tracks report what
-        // the DECODER can do (a 1080 format is present even on a 720p vixsrc stream), so a tracks
-        // check hid this row exactly where it was needed. No listed height >= 1080 means this stream
-        // genuinely cannot offer one.
-        val offers1080 = present.any { it >= 1080 }
-        // The rail's labels are what the viewer reads: log them so a label bug (Auto showing a
-        // stale rung, a row claiming a rung it is not playing) is visible without a screenshot.
-        if (!alreadyVidfast && !offers1080 && currentQuality != 2160 && otherMaxRung >= 1080) {
-            qualityChoices = qualityChoices + QualityChoice(
-                1080,
-                Str.switchRow1080,
-                currentQuality == 1080,
-                vidfast = true,
-            )
-        }
-        // The 4K row must be present IMMEDIATELY, not only after the master playlist parses.
-        //
-        // WHY: the row used to be appended inside the `if (parsed.isNotEmpty())` branch below, so a
-        // slow or failed renditions() call meant the menu never offered 4K at all - measured in the
-        // sweep as "2160p unreachable" on titles whose master fetch was slow. 4K comes from a
-        // DIFFERENT source (VidfastDirect), so it does not depend on this stream's variants and
-        // has no business waiting for them. Shown whenever we are not already on 4K.
-        // vidfast can supply 2160 even when the cached ladder tops at 1080 (measured:
-        // The Gallerist played 3840x2160 via vidfast-direct), so offer the row whenever 4K
-        // is not part of the current stream.
-        if (!alreadyVidfast && currentQuality != 2160) {
-            qualityChoices = qualityChoices + QualityChoice(
-                2160,
-                Str.switchRow2160,
-                currentQuality == 2160,
-                vidfast = true,
-            )
-        }
-        // Log AFTER the switch rows are appended: the rail is what the user reads, and the
-        // 4K/vidfast row is part of it.
+        val present = nativeRungs.map(QualityMenuPolicy::normalizeRung)
+            .filter { it > 0 && it <= devCap }.distinct().sortedDescending()
         android.util.Log.i(
             "IvriirDiag",
-            "qualitymenu present=$present vidfast=$alreadyVidfast offers1080=$offers1080 " +
-                "cur=$currentQuality active=$activeHeight labels=${qualityChoices.map { it.label }}",
+            "qualitymenu present=$present vidfast=$alreadyVidfast " +
+                "offers1080=${present.any { it >= 1080 }} cur=$currentQuality active=$activeHeight " +
+                "vidfastTop=$vidfastTopRung labels=${qualityChoices.map { it.label }}",
         )
-        subtitleChoices = emptyList()
-        // Open on the current rung, not Auto: the user needs to see where they are and walk from
-        // there to the switch rows.
         menuIndex = qualityChoices.indexOfFirst { it.selected }.coerceAtLeast(0)
+    }
+
+    fun openQualityMenu() {
+        subtitleChoices = emptyList()
         menu = PlayerMenu.Quality
+        rebuildQualityChoices()
         bump()
-        // Replace the provisional list with the parsed one as soon as the master arrives.
-        // Skipped entirely when the engine ladder already provided it.
-        if (ladderVariants.isEmpty()) scope.launch {
-            val parsed = withContext(Dispatchers.IO) {
-                EngineApi.renditions(hlsUrl, referer)
-            }
-            if (parsed.isNotEmpty()) {
-                val entries = parsed.map { r ->
-                    val rung = PlaybackPolicy.standardRung(r.width, r.height) ?: r.height
-                    val tag = when {
-                        r.codecs.contains("hvc1", true) || r.codecs.contains("hev1", true) -> Str.codecHevcTag
-                        r.codecs.contains("av01", true) -> Str.codecAv1Tag
-                        // A 2160p AVC rendition is the marginal path on this SoC: it decodes (measured
-                        // 180 s, 0 rebuffers, 0 dropped frames) but it is the heaviest ladder entry
-                        // and there is no HEVC 4K in this pipeline, so name the codec ("AVC") rather
-                        // than imply 4K is free. Keeps the row on one line; the footer carries the
-                        // re-buffer warning.
-                        rung >= 2160 -> Str.codecAvcTag
-                        else -> ""
-                    }
-                    QualityChoice(rung, Str.qualityVariant(heightLabel(rung), tag, r.bitrateKbps),
-                        currentQuality == rung)
-                }.toMutableList()
-                // Re-append the switch rows. They are source switches, not variants, so they stay
-                // available even when this stream tops out lower - and they must be re-added here
-                // because this block REPLACES the provisional list built above.
-                // vidfast can supply 2160 even when the cached ladder tops at 1080 (measured:
-        // The Gallerist played 3840x2160 via vidfast-direct), so offer the row whenever 4K
-        // is not part of the current stream.
-        if (!alreadyVidfast && currentQuality != 2160) {
-                    if (otherMaxRung >= 1080 && entries.none { (it.height ?: 0) >= 1080 }) {
-                        entries += QualityChoice(1080, Str.switchRow1080, currentQuality == 1080, vidfast = true)
-                    }
-                    if (!alreadyVidfast && entries.none { (it.height ?: 0) >= 2160 }) {
-                        entries += QualityChoice(2160, Str.switchRow2160, currentQuality == 2160, vidfast = true)
-                    }
+        if (ladderVariants.isEmpty() && parsedRenditionsState.isEmpty()) {
+            scope.launch {
+                val parsed = withContext(Dispatchers.IO) {
+                    EngineApi.renditions(hlsUrl, referer)
                 }
-                qualityChoices = listOf(auto) + entries
+                if (parsed.isNotEmpty()) {
+                    parsedRenditionsState = parsed
+                    if (menu == PlayerMenu.Quality) rebuildQualityChoices()
+                }
             }
         }
     }
-
     fun openSubtitleMenu() {
         // One row per text track the SOURCE actually exposes (HLS in-manifest tracks plus any
         // side-loaded subtitle configuration); labels are language names + source-declared
@@ -7272,7 +7383,15 @@ private fun NativePlayer(
         }
         val params = exoPlayer.trackSelectionParameters.buildUpon()
         if (height == null) {
-            params.setMaxVideoSize(1920, 1080).setMaxVideoBitrate(AUTO_MAX_BITRATE)
+            // Auto = best available on this device, not a 1080/720 cap. Clear any pin floor.
+            val cap = QualityMenuPolicy.deviceCapRung(
+                DeviceCapabilities.supportsUhd24("video/avc") ||
+                    DeviceCapabilities.supportsUhd24("video/hevc"),
+            )
+            val (cw, ch) = PlaybackPolicy.ceilingFor(cap)
+            params.setMaxVideoSize(cw, ch)
+                .setMinVideoSize(0, 0)
+                .setMaxVideoBitrate(Int.MAX_VALUE)
         } else {
             // Pin the CEILING, not an exact size.
             //
