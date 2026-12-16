@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture vixsrc embedded subtitle renditions + audio for Phase 0 offline analysis.
+"""Capture vixsrc embedded subtitle renditions + audio for Phase 0/1 offline analysis.
 
 vixsrc master playlists are IP-bound and device-minted in production (VixsrcDirect.kt); this
 host-side helper reuses the same HTTP mint from tools/probe/backends.py (VixsrcBackend) from
@@ -7,20 +7,26 @@ the current machine's IP so the embedded tracks can be pulled offline. It is res
 tooling only: no app/engine change, signed URLs are never printed or written to reports, and
 downloaded subtitle bytes/audio stay under the gitignored qa/runs/ output folder.
 
+Audio is fetched from the HLS audio rendition's segments in parallel (8 workers) into a local
+AES-128 HLS playlist cache, then decoded with ffmpeg; `--audio-seconds 0` extracts the full
+rendition (e.g. a whole episode) for full-track artifact runs.
+
 Usage:
   python tools/subtitle_sync/fetch_embedded.py --tmdb 107113 --season 3 --episode 1 \
       --audio-seconds 120 --out qa/runs/subtitle-sync-embedded/s3e1
-
-Then runs the existing offline estimator (baseline.run_offline) on each English rendition
-with --vad auto and writes one baseline.json per rendition under <out>/<slug>/.
 """
 from __future__ import annotations
 
 import argparse
+import concurrent.futures as cf
 import json
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
+import threading
+import time
 import urllib.parse
 
 import imageio_ffmpeg
@@ -37,6 +43,165 @@ UA = (
     "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+_tls = threading.local()
+
+
+def _session() -> requests.Session:
+    s = getattr(_tls, "session", None)
+    if s is None:
+        s = requests.Session(impersonate="chrome")
+        _tls.session = s
+    return s
+
+
+def _download_hls_audio_parallel(
+    playlist_url: str,
+    referer: str,
+    wav_path: pathlib.Path,
+    ffmpeg_exe: str,
+    max_seconds: float = 0.0,
+    timeout_s: float = 300.0,
+    workers: int = 8,
+) -> tuple[bool, str]:
+    """Download HLS audio segments in parallel to a local VOD playlist, decode with ffmpeg.
+
+    max_seconds <= 0 downloads all segments; otherwise only enough segments to cover the clip
+    plus a 2 s margin are downloaded and ffmpeg applies `-t`. Signed URLs stay in memory only.
+    """
+    headers = {"Referer": referer, "User-Agent": UA}
+    cache = wav_path.parent / (wav_path.stem + "_hls")
+    if cache.exists():
+        shutil.rmtree(cache, ignore_errors=True)
+    cache.mkdir(parents=True, exist_ok=True)
+    try:
+        pr = _session().get(playlist_url, headers=headers, timeout=25)
+        if pr.status_code != 200:
+            return False, f"audio playlist status={pr.status_code}"
+        lines = pr.text.splitlines()
+        want_all = not max_seconds or max_seconds <= 0
+        target_dur = 0.0 if want_all else float(max_seconds) + 2.0
+
+        out_lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:3",
+            "#EXT-X-TARGETDURATION:10",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+        ]
+        key_files: dict[str, str] = {}
+        local_lines: list[str] = []
+        jobs: list[tuple[int, str, str]] = []
+        pending_extinf: str | None = None
+        total_dur = 0.0
+        seg_idx = 0
+        for raw in lines:
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith("#EXTINF:"):
+                pending_extinf = line
+                continue
+            if line.startswith("#EXT-X-KEY:"):
+                m = re.search(r'URI="([^"]+)"', line)
+                if m:
+                    key_url = urllib.parse.urljoin(playlist_url, m.group(1))
+                    if key_url not in key_files:
+                        kname = f"key_{len(key_files)}.bin"
+                        kr = _session().get(key_url, headers=headers, timeout=25)
+                        if kr.status_code != 200 or not kr.content:
+                            return False, f"audio key status={kr.status_code}"
+                        (cache / kname).write_bytes(kr.content)
+                        key_files[key_url] = kname
+                    line = line.replace(m.group(0), f'URI="{key_files[key_url]}"', 1)
+                out_lines.append(line)
+                continue
+            if line.startswith("#"):
+                # Skip playlist-level tags (rebuilt above) and unknown tags; ENDLIST re-added.
+                continue
+            if pending_extinf is None:
+                continue
+            dur = 0.0
+            mm = re.match(r"#EXTINF:([0-9.]+)", pending_extinf)
+            if mm:
+                dur = float(mm.group(1))
+            seg_url = urllib.parse.urljoin(playlist_url, line)
+            fname = f"seg_{seg_idx:05d}.ts"
+            jobs.append((seg_idx, seg_url, fname))
+            local_lines.append(pending_extinf)
+            local_lines.append(fname)
+            seg_idx += 1
+            total_dur += dur
+            pending_extinf = None
+            if not want_all and total_dur >= target_dur:
+                break
+        if not jobs:
+            return False, "no audio segments in playlist"
+        out_lines.extend(local_lines)
+        out_lines.append("#EXT-X-ENDLIST")
+        local_m3u8 = cache / "local.m3u8"
+        local_m3u8.write_text("\n".join(out_lines) + "\n", encoding="utf-8", newline="\n")
+
+        def fetch(job: tuple[int, str, str]) -> tuple[int, int, str]:
+            idx, url, fname = job
+            try:
+                r = _session().get(url, headers=headers, timeout=30)
+                if r.status_code != 200 or not r.content:
+                    return idx, 0, f"status={r.status_code}"
+                (cache / fname).write_bytes(r.content)
+                return idx, len(r.content), ""
+            except Exception as e:  # noqa: BLE001
+                return idx, 0, type(e).__name__
+
+        done = 0
+        total = len(jobs)
+        workers = max(1, min(int(workers), total))
+        print(f"audio download {total} segments ({workers} workers)...", flush=True)
+        with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = [ex.submit(fetch, j) for j in jobs]
+            for fut in cf.as_completed(futures):
+                idx, size, err = fut.result()
+                if err:
+                    return False, f"audio segment {idx} failed: {err}"
+                done += 1
+                if done == total or done % 50 == 0:
+                    print(f"audio segments {done}/{total}", flush=True)
+
+        cmd = [
+            ffmpeg_exe,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-extension_picky",
+            "0",
+            "-allowed_extensions",
+            "ALL",
+            "-allowed_segment_extensions",
+            "ALL",
+        ]
+        if not want_all:
+            cmd += ["-t", str(max_seconds)]
+        cmd += [
+            "-i",
+            str(local_m3u8),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            str(base.SAMPLE_RATE),
+            "-c:a",
+            "pcm_s16le",
+            str(wav_path),
+        ]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            return False, f"ffmpeg timeout after {timeout_s}s"
+        if r.returncode != 0 or not wav_path.exists() or wav_path.stat().st_size <= 44:
+            err = (r.stderr or "").strip().splitlines()
+            return False, (err[-1] if err else f"ffmpeg rc={r.returncode}")[:240]
+        return True, ""
+    finally:
+        shutil.rmtree(cache, ignore_errors=True)
 
 
 def fetch_and_analyze(args: argparse.Namespace) -> int:
@@ -109,19 +274,24 @@ def fetch_and_analyze(args: argparse.Namespace) -> int:
     if audio_uri is None:
         print("no audio rendition in master")
         return 2
-    wav = out / "audio" / f"vixsrc-{args.tmdb}-s{args.season}e{args.episode}-en-{int(args.audio_seconds)}s.wav"
+    full_audio = float(args.audio_seconds) <= 0
+    label = "full" if full_audio else f"{int(args.audio_seconds)}s"
+    wav = out / "audio" / f"vixsrc-{args.tmdb}-s{args.season}e{args.episode}-en-{label}.wav"
     wav.parent.mkdir(parents=True, exist_ok=True)
-    ok, err = base.extract_audio(
+    timeout_s = float(args.audio_timeout) if full_audio else float(args.audio_seconds) + 90.0
+    ok, err = _download_hls_audio_parallel(
+        audio_uri,
+        embed_ref,
+        wav,
         imageio_ffmpeg.get_ffmpeg_exe(),
-        {"url": audio_uri, "referer": embed_ref},
-        str(wav),
-        float(args.audio_seconds),
-        float(args.audio_seconds) + 90.0,
+        max_seconds=0.0 if full_audio else float(args.audio_seconds),
+        timeout_s=max(120.0, timeout_s),
+        workers=int(args.workers),
     )
     if not ok:
         print(f"audio extract failed: {err}")
         return 2
-    print(f"audio ok seconds={args.audio_seconds} bytes={wav.stat().st_size}")
+    print(f"audio ok seconds={'full' if full_audio else args.audio_seconds} bytes={wav.stat().st_size}", flush=True)
 
     results = []
     if not args.no_analyze:
@@ -168,7 +338,9 @@ def main(argv=None) -> int:
     ap.add_argument("--episode", type=int, default=1)
     ap.add_argument("--title", default="")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--audio-seconds", type=float, default=120.0)
+    ap.add_argument("--audio-seconds", type=float, default=120.0, help="clip seconds; <=0 extracts the full rendition")
+    ap.add_argument("--audio-timeout", type=float, default=900.0, help="ffmpeg timeout for full audio")
+    ap.add_argument("--workers", type=int, default=8, help="parallel HLS segment workers")
     ap.add_argument("--window-seconds", type=float, default=60.0)
     ap.add_argument("--search-ms", type=int, default=15000)
     ap.add_argument("--all-langs", action="store_true", help="also download non-English subtitle renditions")

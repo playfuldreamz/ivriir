@@ -69,6 +69,7 @@ def _metrics(rec: dict[str, Any]) -> dict[str, Any]:
         "status",
         "analyzed_cues",
         "offset_ms",
+        "affine_intercept_ms",
         "slope_ms_per_min",
         "residual_p95_ms",
         "residual_max_ms",
@@ -137,11 +138,15 @@ def build_artifact(
         manifest["reason"] = f"gate_{gate1}"
     else:
         rewrite_cues = [c for c in cues if c.start_ms < audio_ms] if partial else cues
-        offset_ms = float(rec1["offset_ms"])
+        global_offset_ms = float(rec1["offset_ms"])
+        offset_ms = float(
+            rec1.get("affine_intercept_ms") if rec1.get("affine_intercept_ms") is not None else rec1["offset_ms"]
+        )
         slope_factor = 1.0 + float(rec1["slope_ms_per_min"]) / 60000.0
         rewritten = vt.transform_cues(rewrite_cues, offset_ms=offset_ms, slope=slope_factor, max_line_chars=wrap)
         manifest["rewrite"] = {
             "offset_ms": offset_ms,
+            "global_offset_ms": global_offset_ms,
             "slope_factor": round(slope_factor, 8),
             "slope_ms_per_min": float(rec1["slope_ms_per_min"]),
             "cues_in": len(rewrite_cues),
@@ -162,10 +167,10 @@ def build_artifact(
             gate2 = rec2.get("gate_estimate", "insufficient")
             if rec2.get("status") != "measured" or gate2 != "pass":
                 manifest["reason"] = f"verification_failed:{gate2}"
-            elif rec2.get("offset_ms") is not None and abs(float(rec2["offset_ms"])) > abs(offset_ms) + OFFSET_TOLERANCE_MS:
+            elif rec2.get("offset_ms") is not None and abs(float(rec2["offset_ms"])) > abs(global_offset_ms) + OFFSET_TOLERANCE_MS:
                 manifest["reason"] = (
                     f"verification_offset_worse:{abs(float(rec2['offset_ms'])):.1f}"
-                    f">abs({offset_ms:.1f})+{OFFSET_TOLERANCE_MS:.0f}"
+                    f">abs({global_offset_ms:.1f})+{OFFSET_TOLERANCE_MS:.0f}"
                 )
             else:
                 shutil.move(str(candidate), str(artifact))

@@ -121,3 +121,55 @@ manifest; clip-scoped when audio is shorter than the VTT; rejects when verificat
   28.9) but verification offset +225.0 ms > |38.2|+25 -> rejected `verification_offset_worse`;
   no candidate/artifact. Noisy short-clip slope caught by post-rewrite verification; full-track
   audio needed for a real artifact.
+
+
+## 2026-12-16 ? full-episode artifacts + verified-window estimator revision (supersedes earlier window numbers)
+
+**Estimator revision:** local windows are verified only when `score >= 0.5` and `cues >= 4`;
+unverified windows (`unverified_windows`) are excluded from affine fit/residual/piecewise and gate
+(plan 10.2: ambiguous/music/speech-overlap regions are unverified, not failures). Gate requires
+>=2 verified windows + matched ratio >=0.60. Rewrites use the fitted affine intercept at t=0
+(`affine_intercept_ms`), not the global average lag; artifact still guards
+`|verification.offset_ms| <= |analysis.offset_ms| + 25 ms`. `partition_windows`/`fit_windows`
+unit-tested; pytest tools/subtitle_sync + tools/probe/tests -> 90 passed, 1 skipped.
+
+**Full audio capture:** `fetch_embedded.py --audio-seconds 0` now downloads HLS audio segments in
+parallel (8 workers, local AES-128 key + local m3u8 cache, deleted after success) then decodes with
+ffmpeg. Only Murders S3E1 full rendition: 562 segments, 2244.2 s, 71.8 MB 16 kHz mono WAV in
+92.6 s (sequential ffmpeg extraction had exceeded 10 min and was replaced).
+
+**Full-scope artifacts (`qa/runs/subtitle-sync-embedded/artifacts-full-v3/`):**
+- Embedded English full (759 cues): analysis +93.4 ms (affine intercept +118.4), slope -1.13
+  ms/min, residual p95 91.3 ms, max 139.7, matched .996, verified windows 64/72 (8 low-score
+  unverified incl. 390/420/450 s -1100/-1175/-1049 ms outlier lags and 2160 s -936 ms) -> gate
+  pass. Corrected.vtt 47,834 B (759/759 cues), verification -4.7 ms / slope +0.10 / p95 89.9 ms,
+  matched .996, gate pass.
+- Embedded English [CC] full (871 cues): analysis +90.8 ms (intercept +116.0), slope -1.17,
+  p95 99.0 ms, max 131.6, matched .974, verified 68/73 -> pass. Corrected.vtt 55,216 B
+  (871/871 cues), verification -2.4 ms / +0.16 / p95 95.1 ms, matched .974, pass.
+
+**Updated slices (verified-window estimator):**
+- 120 s Only Murders embedded: English +112.4 ms/+5.6/p95 6.8/.976/pass (3/4); CC +106.6/+15.3/
+  2.0/.961/pass; vidrift EN +143.4/-72.9/6.7/.979/pass. Rewrite English pass2 -0.5 ms/-1.2/p95
+  1.3/pass.
+- 300 s Only Murders embedded: English +86.0/-10.53/p95 107.4/pass (9/10); CC +81.6/-9.26/p95
+  93.6/pass (9/10). Rewrite pass2 -11.8 ms/+2.27/p95 104.1/pass; artifact clip pass (verify -11.8).
+- Interstellar 157336 120 s embedded [CC]: 14 cues, +38.2 ms, 0/3 verified windows (scores
+  .286/.484/.228) -> gate insufficient; artifact rejected `gate_insufficient`; ASR sparse/weak
+  (8/14 .571, implied +112.5, diff +74.3).
+- The Matrix 603 120 s embedded [CC]: 22 cues, +358.7 ms (intercept +491.9), slope -108.9, p95
+  14.0, matched 1.000, 3/4 verified (105 s low-score/few-cues alias excluded) -> pass; artifact
+  clip pass, verify +8.7 ms/p95 10.8; ASR original implied +459.5 (diff +100.8).
+
+**Full-episode ASR cross-check (tiny.en, 4297/4313 words, ~45 s original / ~55 s rewritten):**
+- Original English: 700/759 matched (.922), median delta -132.5 ms -> implied correction +132.5 ms
+  vs VAD +93.4 ms (diff +39.1 ms).
+- Rewritten English v3: 701/759 (.924), median delta -47.0 ms -> implied +47.0 ms vs VAD -4.7 ms
+  (diff +51.7); ASR-implied correction cut by 85.5 ms, VAD by 98.1 ms. Residual ~40-50 ms is
+  ASR/VAD proxy bias; tiny.en residual p95 ~1.3 s outlier-heavy; not human labels.
+
+**Engineer note discovered:** full episode initially failed gate with all windows (p95 572.7 ms,
+piecewise true) solely due to 8 low-score windows; filtering produced 64 verified windows with
+p95 91.3 ms and piecewise false. Matrix likewise flipped fail->pass once the low-score alias
+window was unverified, and affine intercept made its verification +8.7 ms vs +130.6 ms with the
+global offset. Verify high-slope/cut tracks with verification + ASR, never trust raw gate alone.

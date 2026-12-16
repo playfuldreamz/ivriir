@@ -282,6 +282,56 @@ def _linear_fit(x: list[float], y: list[float]) -> tuple[float, float]:
     return ym - slope * xm, slope
 
 
+def partition_windows(
+    windows: list[dict],
+    min_window_score: float = 0.5,
+    min_window_cues: int = 4,
+) -> tuple[list[dict], list[dict]]:
+    """Split local windows into verified vs unverified (plan 10.2: ambiguous windows are not failures)."""
+    verified: list[dict] = []
+    unverified: list[dict] = []
+    for w in windows:
+        reasons = []
+        if float(w.get("score", 0.0)) < float(min_window_score):
+            reasons.append("low_score")
+        if int(w.get("cues", 0)) < int(min_window_cues):
+            reasons.append("few_cues")
+        if reasons:
+            unverified.append({**w, "reason": ",".join(reasons)})
+        else:
+            verified.append(w)
+    return verified, unverified
+
+
+def fit_windows(verified_windows: list[dict]) -> dict:
+    """Affine fit + residual/piecewise metrics over verified local windows."""
+    slope_per_min = 0.0
+    intercept = 0.0
+    residual_p95 = 0.0
+    residual_max = 0.0
+    piecewise = False
+    if len(verified_windows) >= 2:
+        xs = [w["center_s"] / 60.0 for w in verified_windows]  # minutes
+        ys = [w["offset_ms"] for w in verified_windows]
+        intercept, slope_per_min = _linear_fit(xs, ys)
+        res = [abs(y - (intercept + slope_per_min * x)) for x, y in zip(xs, ys)]
+        residual_p95 = float(np.percentile(res, 95))
+        residual_max = float(max(res))
+        jumps = [abs(ys[i] - ys[i - 1]) for i in range(1, len(ys))]
+        # residual to the GLOBAL constant model is also a useful piecewise signal
+        res_global = [abs(y - ys[0]) for y in ys]
+        if len(verified_windows) >= 3 and (max(res_global) > 300.0 or (jumps and max(jumps) > 300.0)):
+            if residual_max > 200.0 or (jumps and max(jumps) > 300.0):
+                piecewise = True
+    return {
+        "intercept": intercept,
+        "slope_ms_per_min": slope_per_min,
+        "residual_p95_ms": residual_p95,
+        "residual_max_ms": residual_max,
+        "piecewise_suspected": piecewise,
+    }
+
+
 def analyze_alignment(
     cues: list[Cue],
     speech_segments: list[Cue],
@@ -290,6 +340,8 @@ def analyze_alignment(
     window_seconds: float = 60.0,
     stride_seconds: Optional[float] = None,
     min_anchor_gap_ratio: float = 0.60,
+    min_window_score: float = 0.5,
+    min_window_cues: int = 4,
 ) -> dict:
     """Measure global offset, affine slope, local residual spread and gate estimate."""
     # Only cues that start inside the analyzed clip can be compared to this audio window.
@@ -364,29 +416,18 @@ def analyze_alignment(
         if overlap >= max(100.0, 0.2 * dur):
             matched += 1
     matched_ratio = matched / len(cues) if cues else 0.0
-    best_model = offset_ms or 0.0
-    slope_per_min = 0.0
-    residual_p95 = 0.0
-    residual_max = 0.0
-    piecewise = False
-    if len(windows) >= 2:
-        xs = [w["center_s"] / 60.0 for w in windows]  # minutes
-        ys = [w["offset_ms"] for w in windows]
-        intercept, slope_per_min = _linear_fit(xs, ys)
-        res = [abs(y - (intercept + slope_per_min * x)) for x, y in zip(xs, ys)]
-        residual_p95 = float(np.percentile(res, 95))
-        residual_max = float(max(res))
-        jumps = [abs(ys[i] - ys[i - 1]) for i in range(1, len(ys))]
-        # residual to the GLOBAL constant model is also a useful piecewise signal
-        res_global = [abs(y - ys[0]) for y in ys]
-        if len(windows) >= 3 and (max(res_global) > 300.0 or (jumps and max(jumps) > 300.0)):
-            if residual_max > 200.0 or (jumps and max(jumps) > 300.0):
-                piecewise = True
-    elif len(windows) == 1:
-        residual_p95 = 0.0
-        residual_max = 0.0
+    verified_windows, unverified_windows = partition_windows(
+        windows,
+        min_window_score=min_window_score,
+        min_window_cues=min_window_cues,
+    )
+    fit = fit_windows(verified_windows)
+    slope_per_min = fit["slope_ms_per_min"]
+    residual_p95 = fit["residual_p95_ms"]
+    residual_max = fit["residual_max_ms"]
+    piecewise = fit["piecewise_suspected"]
     gate = "insufficient"
-    if matched_ratio >= min_anchor_gap_ratio and len(cues) >= 5 and len(windows) >= 2:
+    if matched_ratio >= min_anchor_gap_ratio and len(cues) >= 5 and len(verified_windows) >= 2:
         gate = "pass" if (residual_p95 <= 150.0 and residual_max <= 300.0 and not piecewise) else "fail"
     if matched_ratio < 0.30:
         # Too few cues agree with speech to trust the global peak (often an opening-credits
@@ -397,7 +438,9 @@ def analyze_alignment(
             "offset_ms": None,
             "slope_ms_per_min": None,
             "local_windows": len(windows),
+            "verified_windows": len(verified_windows),
             "local_window_offsets": windows,
+            "unverified_windows": unverified_windows,
             "residual_p95_ms": None,
             "residual_max_ms": None,
             "matched_cue_ratio": round(matched_ratio, 3),
@@ -405,13 +448,17 @@ def analyze_alignment(
             "piecewise_suspected": False,
             "confidence": 0.0,
         }
+    affine_intercept = float(fit["intercept"]) if len(verified_windows) >= 2 else float(offset_ms or 0.0)
     return {
         "status": "measured",
         "analyzed_cues": len(cues),
         "offset_ms": offset_ms,
+        "affine_intercept_ms": round(affine_intercept, 1),
         "slope_ms_per_min": round(slope_per_min, 2),
         "local_windows": len(windows),
+        "verified_windows": len(verified_windows),
         "local_window_offsets": windows,
+        "unverified_windows": unverified_windows,
         "residual_p95_ms": round(residual_p95, 1),
         "residual_max_ms": round(residual_max, 1),
         "matched_cue_ratio": round(matched_ratio, 3),
@@ -565,7 +612,9 @@ def run_offline(args: argparse.Namespace) -> dict:
     if rewrite_out and rec.get("status") == "measured" and res.get("offset_ms") is not None and res.get("slope_ms_per_min") is not None:
         import vtt_transform as vt
 
-        offset_ms = float(res["offset_ms"])
+        # Affine rewrite uses the fitted intercept at t=0 (global offset is the average lag;
+        # when slope is non-zero the two differ by slope * midpoint_time).
+        offset_ms = float(res.get("affine_intercept_ms") if res.get("affine_intercept_ms") is not None else res["offset_ms"])
         slope_factor = 1.0 + float(res["slope_ms_per_min"]) / 60000.0
         out_text, n_in, n_out = vt.rewrite_vtt(
             vtt_path.read_text(encoding="utf-8", errors="replace"),

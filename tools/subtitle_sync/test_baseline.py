@@ -1,4 +1,4 @@
-"""Unit tests for the Phase 0 subtitle-sync baseline harness."""
+﻿"""Unit tests for the Phase 0 subtitle-sync baseline harness."""
 import math
 import sys
 import wave
@@ -201,3 +201,29 @@ def test_offline_rewrite_closes_loop(tmp_path: Path):
     assert abs(rec2["offset_ms"]) <= abs(rec["offset_ms"]) + 30, (rec, rec2)
     assert abs(rec2["offset_ms"]) <= 100, rec2
     assert rec2["gate_estimate"] == "pass", rec2
+
+def test_partition_windows_marks_low_score_and_few_cues_unverified():
+    wins = [
+        {"center_s": 30, "offset_ms": 100, "score": 0.8, "cues": 10},
+        {"center_s": 60, "offset_ms": -1100, "score": 0.2, "cues": 10},
+        {"center_s": 90, "offset_ms": 100, "score": 0.9, "cues": 3},
+        {"center_s": 120, "offset_ms": 102, "score": 0.7, "cues": 8},
+    ]
+    ver, unver = base.partition_windows(wins, min_window_score=0.5, min_window_cues=4)
+    assert len(ver) == 2 and len(unver) == 2
+    assert unver[0]["reason"] == "low_score" and unver[0]["offset_ms"] == -1100
+    assert unver[1]["reason"] == "few_cues"
+    fit = base.fit_windows(ver)
+    assert fit["piecewise_suspected"] is False
+    assert fit["residual_max_ms"] <= 5.0
+
+
+def test_fit_windows_piecewise_on_verified_jump():
+    wins = [
+        {"center_s": 30, "offset_ms": 100, "score": 0.9, "cues": 10},
+        {"center_s": 60, "offset_ms": 100, "score": 0.9, "cues": 10},
+        {"center_s": 90, "offset_ms": 700, "score": 0.9, "cues": 10},
+    ]
+    fit = base.fit_windows(wins)
+    assert fit["piecewise_suspected"] is True
+    assert fit["residual_max_ms"] > 150.0

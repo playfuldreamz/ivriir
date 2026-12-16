@@ -645,3 +645,25 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   120 s embedded [CC] analysis gate pass (+38.2/-153.37/p95 28.9) but verification offset +225.0
   > |38.2|+25 -> rejected verification_offset_worse (noisy short-clip slope caught; full-track
   needed). Local-only offline pipeline; no engine serving/re-hosting.
+- Subtitle Phase 0/1 full-episode artifact + verified-window estimator (2026-12-16): user "let knock
+  out the next thing on the queue" -> full-track artifact run. (a) `fetch_embedded.py` now
+  downloads HLS audio segments in parallel (8 workers via curl_cffi, local AES-128 key+m3u8 cache
+  deleted after decode) and `--audio-seconds 0` extracts full rendition; Only Murders S3E1 full
+  2244.2 s WAV (562 segs, 71.8 MB) captured in 92.6 s. (b) `baseline.py` verified-window revision:
+  windows with score >=0.5 and cues >=4 verified; low-score/low-cue windows recorded in
+  `unverified_windows`, excluded from fit/residual/piecewise/gate (plan 10.2); >=2 verified windows
+  required; new `partition_windows`/`fit_windows` tests; rewrites use fitted `affine_intercept_ms`
+  at t=0 rather than global mean lag (artifact offset guard uses original global offset +25 ms);
+  pytest tools/subtitle_sync + tools/probe/tests -> 90 passed, 1 skipped. (c) First full-scope
+  artifacts (`artifacts-full-v3`): English full 759 cues analysis +93.4 ms (intercept +118.4),
+  slope -1.13, p95 91.3, max 139.7, matched .996, 64/72 verified pass -> corrected.vtt 47,834 B ->
+  verification -4.7 ms / +0.10 / p95 89.9, matched .996 pass; English [CC] 871 cues +90.8
+  (intercept +116.0), -1.17, p95 99.0, max 131.6, matched .974, 68/73 pass -> corrected 55,216 B ->
+  verification -2.4/+0.16/p95 95.1/.974 pass. (d) Updated slices: 120s eng +112.4/+5.6/p95 6.8,
+  rewrite pass2 -0.5/-1.2/p95 1.3; 300s eng +86.0/-10.53/p95 107.4, artifact clip verify -11.8/
+  +2.27/p95 104.1; Interstellar 120s [CC] 0/3 verified -> gate insufficient (rejected); Matrix
+  120s [CC] 3/4 verified +358.7 (intercept +491.9)/-108.9/p95 14.0 pass -> artifact clip verify
+  +8.7/p95 10.8 (low-confidence alias window excluded). (e) Full ASR tiny.en: original 700/759
+  .922 implied +132.5 vs VAD +93.4 (diff 39.1); rewritten 701/759 .924 implied +47.0 vs VAD -4.7
+  (diff 51.7); ASR-implied cut 85.5 ms, VAD 98.1 ms; proxy bias ~40-50 ms; not human labels.
+  Local-only offline; no serving/re-hosting; device gk116 unchanged.
