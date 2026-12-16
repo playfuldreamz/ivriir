@@ -217,6 +217,33 @@ is outlier-heavy and should not be quoted as truth. Embedded renditions are cand
 gating (Interstellar 120 s has 0 verified windows -> insufficient; Matrix needed offset/slope
 correction, not immediate trust).
 
+## Full-runtime sweep round 2 (2026-12-16): The Office S1E1 + Interstellar full
+
+`fetch_embedded.py` gained 3-attempt retry with backoff per HLS segment for long jobs. Full audio
+downloads: The Office S1E1 (351 segments, 12 workers, 42.8 s -> 44.8 MB WAV, 1400.5 s); Interstellar
+157336 (1268 segments, 16 workers, 106 s -> 324.4 MB WAV, 10138.8 s). Both embedded English tracks
+were analyzed with the verified-window estimator and full `artifact.py`; **both failed gate and no
+artifact was published** (fail closed, no `corrected.vtt`/`candidate.vtt`):
+
+| Full title | Cues | Offset / affine intercept | Slope ms/min | Residual p95 / max | Matched | Verified | Gate | Artifact |
+|---|---:|---|---:|---|---:|---:|---|---|
+| The Office S1E1 English [CC] | 577 | +71.7 ms / -339.5 ms | +32.12 | 1361.4 / 1602.9 ms | .995 | 41/45 | fail (piecewise) | rejected `gate_fail` |
+| Interstellar 157336 English [CC] | 2102 | +63.7 ms / +137.9 ms | -0.96 | 210.7 / 1274.1 ms | .976 | 222/293 | fail (piecewise) | rejected `gate_fail` |
+
+- The Office: ASR tiny.en full (2932 words): 489/577 matched (.847), median delta -87.0 ms ->
+  implied correction +87.0 ms, implied slope +19.9 ms/min (tok>=4 filter: 314 matched, median
+  -12 ms, slope +19.0 ms/min); VAD +71.7 ms (diff +15.3 ms). Both proxies agree the track drifts
+  roughly +20-30 ms/min. Window offsets scatter (aliases at +/-1.3-1.5 s in rapid banter) and an
+  affine rewrite probe still fails (pass2 p95 1309 ms, piecewise), so it is not a pure constant
+  offset/fps fix.
+- Interstellar: ASR tiny.en full (8309 words, 304.6 s): only 982/2102 matched (.467; much of the
+  film is sparse dialogue/music) -> weak proxy, median delta -140.5 ms -> implied +140.5 ms,
+  implied slope -1.63 ms/min vs VAD +63.7 ms slope -0.96 (diff +76.8 ms). VAD windows are mostly
+  0-200 ms but have localized excursions (e.g. 4170 s +1345 ms score .825; 8610-8640 s -727/-688
+  ms; 9120 s -911 ms) -> piecewise/scatter; affine rewrite probe still fails (pass2 p95 225.2 ms,
+  max 1277 ms, piecewise). Fail-closed is intentional; Phase 2 structural DP/edition check is the
+  next tool for these cases.
+
 ## Phase 0 limits (explicit)
 
 - The default canary loop automates only the side-loaded vidrift English track; embedded vixsrc

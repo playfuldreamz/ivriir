@@ -667,3 +667,18 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   .922 implied +132.5 vs VAD +93.4 (diff 39.1); rewritten 701/759 .924 implied +47.0 vs VAD -4.7
   (diff 51.7); ASR-implied cut 85.5 ms, VAD 98.1 ms; proxy bias ~40-50 ms; not human labels.
   Local-only offline; no serving/re-hosting; device gk116 unchanged.
+- Subtitle full-runtime sweep round 2 (2026-12-16): user "agreed" -> full Interstellar movie + second
+  full TV episode. `fetch_embedded.py` per-segment retry (3 attempts, backoff). Captures: The Office
+  S1E1 (2316) 351 segs, 12 workers, 42.8 s -> 44.8 MB/1400.5 s WAV, 577-cue English [CC]; Interstellar
+  157336 full 1268 segs, 16 workers, 106 s -> 324.4 MB/10138.8 s WAV, 2102-cue English [CC]. Both
+  full artifacts (`artifacts-full-v3/`) REJECTED gate_fail, no corrected.vtt/candidate: The Office
+  offset +71.7 (intercept -339.5), slope +32.12 ms/min, p95 1361.4, max 1602.9, matched .995,
+  verified 41/45, piecewise true; ASR tiny.en 2932 words 489/577 .847 implied +87.0 ms/slope +19.9
+  (tok>=4 n=314 median -12 ms/slope +19.0) vs VAD +71.7 (diff +15.3); affine rewrite probe pass2
+  p95 1309/piecewise still fail. Interstellar offset +63.7 (intercept +137.9), slope -0.96, p95
+  210.7, max 1274.1, matched .976, verified 222/293, piecewise true; localized outliers (4170 s
+  +1345.5 score .825; 8610-8640 s -727/-688; 9120 s -911); ASR full 8309 words 304.6 s only
+  982/2102 .467 matched (sparse/music), implied +140.5 ms/slope -1.63 vs VAD +63.7/-0.96 (diff
+  +76.8); affine probe pass2 p95 225.2/max 1277/piecewise fail. Fail-closed intentional; Phase 2
+  structural DP/robust windows needed. pytest tools/subtitle_sync + tools/probe/tests -> 90 passed,
+  1 skipped. Offline only; no serving/re-hosting; gk116 unchanged.

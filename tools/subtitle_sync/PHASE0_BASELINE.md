@@ -173,3 +173,34 @@ piecewise true) solely due to 8 low-score windows; filtering produced 64 verifie
 p95 91.3 ms and piecewise false. Matrix likewise flipped fail->pass once the low-score alias
 window was unverified, and affine intercept made its verification +8.7 ms vs +130.6 ms with the
 global offset. Verify high-slope/cut tracks with verification + ASR, never trust raw gate alone.
+
+
+## 2026-12-16 ? full-runtime sweep round 2: The Office S1E1 + Interstellar full
+
+`fetch_embedded.py` added per-segment retry (3 attempts, backoff). Captures:
+- The Office S1E1 (tmdb 2316): 351 segments, 12 workers, 42.8 s -> 44,816,462 B WAV (1400.5 s),
+  577-cue English [CC] VTT.
+- Interstellar (tmdb 157336): 1268 segments, 16 workers, 106 s -> 324,442,190 B WAV (10138.8 s),
+  2102-cue English [CC] VTT.
+
+Full artifacts (`qa/runs/subtitle-sync-embedded/artifacts-full-v3/`), both **rejected gate_fail**
+(no corrected.vtt/candidate):
+- The Office S1E1: offset +71.7 ms (affine intercept -339.5), slope +32.12 ms/min, residual p95
+  1361.4 ms, max 1602.9, matched .995, verified 41/45 (4 low-score unverified), piecewise true,
+  gate fail. ASR tiny.en (2932 words): 489/577 matched (.847), median delta -87.0 ms -> implied
+  +87.0 ms, implied slope +19.9 ms/min vs VAD +71.7 (diff +15.3 ms); tok>=4 n=314 median -12 ms
+  implied slope +19.0. Both proxies indicate ~+20-30 ms/min drift plus window scatter/aliases;
+  affine rewrite probe pass2: offset +3.5 ms, slope +16.32 ms/min, p95 1309.0 ms, max 1486.8,
+  piecewise true, gate fail -> not fixed by global affine.
+- Interstellar full: offset +63.7 ms (intercept +137.9), slope -0.96 ms/min, p95 210.7 ms, max
+  1274.1, matched .976, verified 222/293 (71 low-score unverified), piecewise true, gate fail.
+  Outliers: 4170 s +1345.5 ms (score .825, 11 cues); 8610-8640 s -727.3/-688.2 ms (scores
+  .760/.732); 9120 s -910.9 ms; most windows 0-200 ms. ASR tiny.en full (8309 words, 304.6 s):
+  982/2102 matched (.467, sparse/music-limited), median delta -140.5 ms -> implied +140.5 ms
+  (weak), implied slope -1.63 vs VAD -0.96 ms/min; diff +76.8 ms. Affine rewrite probe pass2:
+  offset -5.6 ms, slope -0.02, p95 225.2 ms, max 1277.0, piecewise true, gate fail.
+
+Conclusion: full-runtime sweep now has two passing episodes (Only Murders S3E1 English/CC) and two
+fail-closed rejects (The Office S1E1 CC drifting/scatter; Interstellar CC localized structural-
+like excursions with sparse-dialogue ASR). Phase 2 structural DP / robust window gating / edition
+check is required before these can be trusted; no engine serving or re-hosting.

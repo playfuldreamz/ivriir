@@ -142,14 +142,19 @@ def _download_hls_audio_parallel(
 
         def fetch(job: tuple[int, str, str]) -> tuple[int, int, str]:
             idx, url, fname = job
-            try:
-                r = _session().get(url, headers=headers, timeout=30)
-                if r.status_code != 200 or not r.content:
-                    return idx, 0, f"status={r.status_code}"
-                (cache / fname).write_bytes(r.content)
-                return idx, len(r.content), ""
-            except Exception as e:  # noqa: BLE001
-                return idx, 0, type(e).__name__
+            last_err = ""
+            for attempt in range(3):
+                try:
+                    r = _session().get(url, headers=headers, timeout=30)
+                    if r.status_code == 200 and r.content:
+                        (cache / fname).write_bytes(r.content)
+                        return idx, len(r.content), ""
+                    last_err = f"status={r.status_code}"
+                except Exception as e:  # noqa: BLE001
+                    last_err = type(e).__name__
+                if attempt < 2:
+                    time.sleep(0.8 * (attempt + 1))
+            return idx, 0, last_err or "failed"
 
         done = 0
         total = len(jobs)
