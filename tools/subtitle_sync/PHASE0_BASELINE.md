@@ -204,3 +204,36 @@ Conclusion: full-runtime sweep now has two passing episodes (Only Murders S3E1 E
 fail-closed rejects (The Office S1E1 CC drifting/scatter; Interstellar CC localized structural-
 like excursions with sparse-dialogue ASR). Phase 2 structural DP / robust window gating / edition
 check is required before these can be trusted; no engine serving or re-hosting.
+
+
+## 2026-12-16 ? Phase 2: robust window gating, structural DP, edition check, sweep/queue
+
+**Robust gating (`baseline.py`):** `fit_windows` Theil-Sen seed + iterative trim >300 ms; gate
+fails if robust outlier ratio >0.15; record `robust_inliers/outliers/ratio`, `all_windows_p95_ms`.
+Only Murders full English/CC still pass (0 outliers; verify -4.2/-3.7 ms, p95 89.5/93.9); Office
+9/41 outliers .22, inlier p95 172.2 fail; Interstellar 7/222 outliers .032, inlier p95 164.4
+fail; Matrix 120s pass verify -10.2/p95 17.8.
+
+**Structural DP (`structural.py` + `artifact.py`):** segmented-DP constant/affine fits over
+verified windows, min 6 windows / 240 s per segment, split penalty 150000 ms2, segment affine only
+>=8 windows & >=480 s, outlier cap 300 ms; structural gate requires >=2 segments, outlier ratio
+<=0.15, every segment p95<=150/max<=300, >=25% p95 improvement over single untrimmed fit.
+Synthetic 600 s step (+100/+800 ms) passes structural artifact (2 segments, verification 0.0 ms,
+p95 0.0, corrected.vtt 11,857 B). Live: Office structural candidate 2 segments (p95 132.9,
+improvement .899) rejected outlier ratio .195>0.15; Interstellar candidate rejected segment_0 p95
+156.6>150; Only Murders/Matrix artifacts still pass via affine. `artifacts-phase2/` is the new
+canonical local output; tests `test_structural.py` 6.
+
+**Edition check (`asr_crosscheck.py`):** token stats + `edition.verdict` (match / mismatch_suspected
+/ sparse_or_unverified / partial / no_dialogue_text). Live: Only Murders 300s match (token .906,
+matched .958); Office full match (token .802, dialogue matched .876) -> right edition, timing
+failure; Interstellar 120s partial (token .479, dialogue .727, 29 words/min). Synthetic wrong-word
+-> mismatch_suspected; sound-only -> no_dialogue_text.
+
+**Sweep / queue (`sweep.py`):** groups manifests by content key, selects best passing candidate
+(full > clip, dialogue > CC > side-loaded, then residual/offset), fallback if preferred fails;
+unavailable titles queued with structural/edition review action. Live `sweep.json`: 4 titles /
+5 candidates -> 2 verified (Only Murders S3E1 chosen English full + CC alt; Matrix clip),
+2 unavailable queued (Interstellar, Office; structural_dp_or_edition_review). `test_sweep.py` 5.
+
+pytest tools/subtitle_sync + tools/probe/tests -> **106 passed, 1 skipped**.

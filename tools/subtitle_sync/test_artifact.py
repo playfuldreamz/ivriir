@@ -91,3 +91,38 @@ def test_artifact_partial_audio_scopes_to_clip(tmp_path: Path):
     out_text = (tmp_path / "clip_art" / "corrected.vtt").read_text(encoding="utf-8")
     assert "late cue outside clip" not in out_text
     assert "late cue outside clip" not in out_text and "00:00:40" not in out_text
+
+def test_artifact_structural_repair_on_piecewise_step(tmp_path: Path):
+    sr = base.SAMPLE_RATE
+    dur = 600.0
+    n = int(sr * dur)
+    x = np.zeros(n, dtype=np.float64)
+    rng = np.random.default_rng(31)
+    starts = [1.0 + 2.0 * i for i in range(299)]
+    for t in starts:
+        i0 = int(t * sr)
+        i1 = i0 + int(0.4 * sr)
+        x[i0:i1] = rng.normal(0, 4000, i1 - i0)
+    wav = tmp_path / "step.wav"
+    with wave.open(str(wav), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+        w.writeframes(np.clip(x, -32768, 32767).astype("<i2").tobytes())
+    lines = ["WEBVTT", ""]
+    for i, t in enumerate(starts):
+        corr = 100.0 if t < 300.0 else 800.0
+        s = t - corr / 1000.0
+        e = s + 0.4
+        m = int(s // 60); ss = s - 60 * m
+        m2 = int(e // 60); es = e - 60 * m2
+        lines += [f"{m:02d}:{ss:06.3f} --> {m2:02d}:{es:06.3f}", f"line {i}", ""]
+    vtt = tmp_path / "step.vtt"
+    vtt.write_text("\n".join(lines), encoding="utf-8")
+    m = art.build_artifact(vtt, wav, tmp_path / "struct_art", title="synthetic step", vad="energy", window_seconds=60.0)
+    assert m["decision"] == "pass" and m["strategy"] == "structural", m
+    assert m["structural"]["gate"] == "pass" and m["structural"]["split_count"] == 1
+    segs = m["structural"]["segments"]
+    assert len(segs) == 2
+    assert abs(segs[0]["offset_ms"] - 100.0) <= 5.0 and abs(segs[1]["offset_ms"] - 800.0) <= 5.0
+    assert m["verification"]["gate_estimate"] == "pass"
+    assert abs(m["verification"]["offset_ms"]) <= 5.0
+    assert (tmp_path / "struct_art" / "corrected.vtt").exists()

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Offline Phase 1 subtitle artifact gate: measure -> gate -> rewrite -> verify -> manifest.
+"""Offline Phase 1/2 subtitle artifact gate: measure -> gate/repair -> verify -> manifest.
 
 Local-only QA/research pipeline; no engine endpoint, serving or re-hosting. A track is
 published into the artifact directory only when:
-  * the original measurement is `measured` and the baseline gate says pass;
+  * the original measurement is `measured` and either the affine gate passes (strategy
+    `affine`) or a Phase 2 segmented-DP structural repair passes its conservative gate
+    (`outlier_ratio <= 0.15`, every segment p95 <= 150 ms / max <= 300 ms, >=25% p95
+    improvement over the single fit, strategy `structural`);
   * the rewritten track re-verifies with gate pass and does not make the absolute offset
     estimate worse than the original (+25 ms tolerance);
   * when the supplied audio covers only a clip of a longer subtitle track, the artifact is
@@ -27,6 +30,7 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import baseline as base  # noqa: E402
+import structural as st  # noqa: E402
 import vtt_transform as vt  # noqa: E402
 
 OFFSET_TOLERANCE_MS = 25.0
@@ -73,12 +77,18 @@ def _metrics(rec: dict[str, Any]) -> dict[str, Any]:
         "slope_ms_per_min",
         "residual_p95_ms",
         "residual_max_ms",
+        "all_windows_p95_ms",
         "matched_cue_ratio",
         "piecewise_suspected",
         "gate_estimate",
         "confidence",
         "speech_fraction",
         "vad",
+        "local_windows",
+        "verified_windows",
+        "robust_inliers",
+        "robust_outliers",
+        "robust_outlier_ratio",
     )
     return {k: rec.get(k) for k in keys if k in rec}
 
@@ -117,6 +127,8 @@ def build_artifact(
             "audio_name": audio_path.name,
         },
         "analysis": _metrics(rec1),
+        "strategy": None,
+        "structural": None,
         "rewrite": None,
         "verification": None,
         "decision": "rejected",
@@ -134,53 +146,96 @@ def build_artifact(
 
     if rec1.get("status") != "measured" or rec1.get("offset_ms") is None or rec1.get("slope_ms_per_min") is None:
         manifest["reason"] = "measurement_not_measured"
-    elif gate1 != "pass":
-        manifest["reason"] = f"gate_{gate1}"
     else:
-        rewrite_cues = [c for c in cues if c.start_ms < audio_ms] if partial else cues
-        global_offset_ms = float(rec1["offset_ms"])
-        offset_ms = float(
-            rec1.get("affine_intercept_ms") if rec1.get("affine_intercept_ms") is not None else rec1["offset_ms"]
-        )
-        slope_factor = 1.0 + float(rec1["slope_ms_per_min"]) / 60000.0
-        rewritten = vt.transform_cues(rewrite_cues, offset_ms=offset_ms, slope=slope_factor, max_line_chars=wrap)
-        manifest["rewrite"] = {
-            "offset_ms": offset_ms,
-            "global_offset_ms": global_offset_ms,
-            "slope_factor": round(slope_factor, 8),
-            "slope_ms_per_min": float(rec1["slope_ms_per_min"]),
-            "cues_in": len(rewrite_cues),
-            "cues_out": len(rewritten),
-        }
-        if not rewritten:
-            manifest["reason"] = "rewrite_empty"
-        else:
-            out_text = vt.emit_vtt(rewritten)
-            candidate.write_text(out_text, encoding="utf-8", newline="\n")
-            manifest["rewrite"]["output_sha256"] = base.short_hash(out_text)
-            verify_out = out_dir / "verification"
-            res2 = base.run_offline(
-                _offline_args(verify_out, candidate, audio_path, f"{title} (verification)", vad, search_ms, window_seconds)
-            )
-            rec2 = res2["records"][0]
-            manifest["verification"] = _metrics(rec2)
-            gate2 = rec2.get("gate_estimate", "insufficient")
-            if rec2.get("status") != "measured" or gate2 != "pass":
-                manifest["reason"] = f"verification_failed:{gate2}"
-            elif rec2.get("offset_ms") is not None and abs(float(rec2["offset_ms"])) > abs(global_offset_ms) + OFFSET_TOLERANCE_MS:
-                manifest["reason"] = (
-                    f"verification_offset_worse:{abs(float(rec2['offset_ms'])):.1f}"
-                    f">abs({global_offset_ms:.1f})+{OFFSET_TOLERANCE_MS:.0f}"
-                )
+        plan: dict[str, Any] | None = None
+        if gate1 == "pass":
+            manifest["strategy"] = "affine"
+        elif rec1.get("matched_cue_ratio", 0.0) >= 0.3 and int(rec1.get("verified_windows") or 0) >= 2:
+            sr = st.analyze_structural_from_record(rec1)
+            manifest["structural"] = sr
+            if sr.get("gate") == "pass":
+                manifest["strategy"] = "structural"
+                plan = {"segments": sr["segments"]}
             else:
-                shutil.move(str(candidate), str(artifact))
-                manifest["decision"] = "pass"
-                manifest["reason"] = "gate_pass_verified"
-                manifest["artifact"] = {
-                    "file": artifact.name,
-                    "sha256": _sha256_file(artifact),
-                    "bytes": artifact.stat().st_size,
+                manifest["reason"] = f"gate_{gate1}"
+        else:
+            manifest["reason"] = f"gate_{gate1}"
+
+        if manifest["strategy"] is not None:
+            rewrite_cues = [c for c in cues if c.start_ms < audio_ms] if partial else cues
+            global_offset_ms = float(rec1["offset_ms"])
+            rewritten = None
+            if manifest["strategy"] == "affine":
+                offset_ms = float(
+                    rec1.get("affine_intercept_ms")
+                    if rec1.get("affine_intercept_ms") is not None
+                    else rec1["offset_ms"]
+                )
+                slope_factor = 1.0 + float(rec1["slope_ms_per_min"]) / 60000.0
+                rewritten = vt.transform_cues(
+                    rewrite_cues, offset_ms=offset_ms, slope=slope_factor, max_line_chars=wrap
+                )
+                manifest["rewrite"] = {
+                    "strategy": "affine",
+                    "offset_ms": offset_ms,
+                    "global_offset_ms": global_offset_ms,
+                    "slope_factor": round(slope_factor, 8),
+                    "slope_ms_per_min": float(rec1["slope_ms_per_min"]),
+                    "cues_in": len(rewrite_cues),
+                    "cues_out": len(rewritten),
                 }
+            else:
+                vtt_text = vtt_path.read_text(encoding="utf-8", errors="replace")
+                out_text, n_in, n_out = st.apply_segment_rewrite(
+                    vtt_text,
+                    plan["segments"],
+                    max_line_chars=wrap,
+                    max_cue_start_ms=audio_ms if partial else None,
+                )
+                manifest["rewrite"] = {
+                    "strategy": "structural",
+                    "segments": len(plan["segments"]),
+                    "split_count": max(0, len(plan["segments"]) - 1),
+                    "cues_in": n_in,
+                    "cues_out": n_out,
+                }
+                candidate.write_text(out_text, encoding="utf-8", newline="\n")
+                manifest["rewrite"]["output_sha256"] = base.short_hash(out_text)
+
+            if manifest["strategy"] == "affine":
+                if not rewritten:
+                    manifest["reason"] = "rewrite_empty"
+                else:
+                    out_text = vt.emit_vtt(rewritten)
+                    candidate.write_text(out_text, encoding="utf-8", newline="\n")
+                    manifest["rewrite"]["output_sha256"] = base.short_hash(out_text)
+
+            if manifest["rewrite"] and manifest["rewrite"].get("cues_out", 0) > 0 and candidate.exists():
+                verify_out = out_dir / "verification"
+                res2 = base.run_offline(
+                    _offline_args(
+                        verify_out, candidate, audio_path, f"{title} (verification)", vad, search_ms, window_seconds
+                    )
+                )
+                rec2 = res2["records"][0]
+                manifest["verification"] = _metrics(rec2)
+                gate2 = rec2.get("gate_estimate", "insufficient")
+                if rec2.get("status") != "measured" or gate2 != "pass":
+                    manifest["reason"] = f"verification_failed:{gate2}"
+                elif rec2.get("offset_ms") is not None and abs(float(rec2["offset_ms"])) > abs(global_offset_ms) + OFFSET_TOLERANCE_MS:
+                    manifest["reason"] = (
+                        f"verification_offset_worse:{abs(float(rec2['offset_ms'])):.1f}"
+                        f">abs({global_offset_ms:.1f})+{OFFSET_TOLERANCE_MS:.0f}"
+                    )
+                else:
+                    shutil.move(str(candidate), str(artifact))
+                    manifest["decision"] = "pass"
+                    manifest["reason"] = "gate_pass_verified"
+                    manifest["artifact"] = {
+                        "file": artifact.name,
+                        "sha256": _sha256_file(artifact),
+                        "bytes": artifact.stat().st_size,
+                    }
 
     if manifest["decision"] != "pass":
         candidate.unlink(missing_ok=True)

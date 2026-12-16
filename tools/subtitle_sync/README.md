@@ -244,6 +244,80 @@ artifact was published** (fail closed, no `corrected.vtt`/`candidate.vtt`):
   max 1277 ms, piecewise). Fail-closed is intentional; Phase 2 structural DP/edition check is the
   next tool for these cases.
 
+## Phase 2: robust window gating, structural DP, edition check, sweep/queue
+
+### Robust window gating (`baseline.py`)
+
+`fit_windows` now seeds an affine fit with a leverage-resistant Theil-Sen fit (median pairwise
+slope + median residual intercept), then iteratively trims verified windows whose residual exceeds
+`outlier_cap_ms=300 ms` down to a minimum inlier core (3 constant / 4 affine). Trimmed windows are
+recorded separately (`robust_outliers`, `robust_outlier_ratio`) and **never silently accepted**:
+the gate fails when `outlier_ratio > max_outlier_ratio=0.15`, and requires `inlier_count >= 2` with
+inlier p95 <=150 ms, max <=300 ms and no piecewise flag. `all_windows_p95_ms` records the untrimmed
+fit residual for structural-improvement comparisons. `partition_windows` still excludes low-score/
+few-cue windows first (verified means score>=0.5 and cues>=4).
+
+Effect on real runs (`artifacts-phase2/`):
+- Only Murders S3E1 full English: robust +0% outliers, p95 93.5, gate pass -> verify **-4.2 ms**,
+  p95 89.5, matched .996; CC: p95 102.0 pass -> verify **-3.7 ms**, p95 93.9, matched .974.
+- The Office S1E1 CC: 9/41 robust outliers (22% > 15%), inlier p95 172.2 ms (>150), gate fail
+  (untrimmed p95 1319.2) ? still rejected.
+- Interstellar full CC: 7/222 robust outliers (3.2%), inlier p95 164.4 ms (>150), gate fail ?
+  still rejected (untrimmed p95 206.7).
+- Matrix 120s CC: pass, verification offset -10.2 ms, p95 17.8 ms.
+
+### Segmented-DP structural repair (`structural.py` + `artifact.py`)
+
+`structural.py` implements a dynamic-programming partition over verified windows: each segment has
+a robust constant or affine fit (affine only when the segment has >=8 windows and >=480 s span),
+contiguous segments must have >=6 windows and >=240 s span, and each split costs
+`split_penalty_ms2=150000`. Outlier windows cost `outlier_cap_ms^2` so isolated aliases stay
+bounded. A structural model passes only when: `gate=pass`, >=2 segments, outlier ratio <=0.15,
+**every** segment p95 <=150 ms and max <=300 ms, and overall inlier p95 improves >=25% over the
+single-fit untrimmed p95. It rewrites cues through per-segment affine maps using breakpoints midway
+between adjacent segment windows.
+
+`artifact.py` now tries structural repair when the single-fit gate fails (matched ratio >=0.3,
+verified windows >=2), records `strategy: "affine" | "structural"` + `structural` details in the
+manifest, and still runs the independent baseline verification + offset guard. Synthetic step test
+(600 s, offsets +100 ms first half / +800 ms second half): single gate fails, DP finds 2 segments
+(9 + 11 windows), structural gate pass (improvement 1.0, outlier ratio .05), verification offset
+**0.0 ms**, p95 0.0, matched .977, `corrected.vtt` 11,857 B. `test_structural.py` 6 tests.
+
+Live Phase 2 artifact results (`artifacts-phase2/`):
+- Only Murders full English/CC: pass via **affine** strategy (values above).
+- The Office S1E1 CC: structural DP found 2 segments (inlier p95 132.9, improvement .899) but
+  **outlier ratio .195 > .15 -> structural gate fail**, so the track stays **rejected** (`gate_fail`).
+- Interstellar full CC: structural DP found 2 segments but segment 0 p95 **156.6 > 150** ->
+  **rejected** (`gate_fail`); the marginal pass was prevented by the per-segment gate.
+- Matrix 120s CC: pass via affine (clip scope).
+
+### Edition/transcript check (`asr_crosscheck.py`)
+
+`asr_crosscheck.py` now reports token-level agreement and an independent `edition` block:
+`token_match_ratio`, `dialogue_cues`, `skipped_no_text`, `skipped_no_match`,
+`no_match_with_nearby_asr` (dialogue cues that have ASR tokens nearby but no token match) and
+`edition.verdict` in `{match, mismatch_suspected, sparse_or_unverified, partial, no_dialogue_text}`.
+This is independent of timing: a track can be the right edition but out of sync (Office), or
+lacking enough ASR evidence (partial/sparse). Live: Only Murders 300s -> `match` (matched .958,
+token .906, nearby mismatch share .042); The Office full -> `match` (dialogue matched .876, token
+.802, nearby share .124) proving its failure is timing/outliers, not wrong edition; Interstellar
+120s -> `partial` (dialogue matched .727, token .479, 29 ASR words/min). Wrong-word synthetic
+cases return `mismatch_suspected`; sound-only cues return `no_dialogue_text`.
+
+### Per-title status + candidate strategy + backfill queue (`sweep.py`)
+
+`sweep.py --artifacts <dir> --out sweep.json` scans artifact manifests recursively, groups by
+content key (`vixsrc-<tmdb>-s<season>e<episode>`), ranks passing candidates by scope (full > clip),
+then role (embedded dialogue-only > embedded CC/SDH > side-loaded), then verification residual/
+offset, and selects a fallback when the preferred candidate fails. Unverified titles go to
+`backfill_queue` with candidate reasons and a `recommended_action`
+(`structural_dp_or_edition_review`, `acquire_dense_or_full_audio_and_retry`, ...). Live scan of
+`artifacts-phase2/` (`phase2-structural/sweep.json`): 4 titles, 5 candidates, **2 verified**
+(vixsrc-107113-s3e1 -> full English dialogue, CC alternative; vixsrc-603-s0e0 -> Matrix clip) and
+**2 unavailable queued** (vixsrc-157336-s0e0 Interstellar, vixsrc-2316-s1e1 The Office; both
+`structural_dp_or_edition_review` with their structural reasons). `test_sweep.py` 5 tests.
+
 ## Phase 0 limits (explicit)
 
 - The default canary loop automates only the side-loaded vidrift English track; embedded vixsrc

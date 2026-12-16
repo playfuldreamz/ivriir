@@ -86,3 +86,34 @@ def test_compare_with_baseline_diff(tmp_path: Path):
     assert cmp["slope_diff_ms_per_min"] == 10.05
     assert cmp["baseline_gate"] == "pass"
     assert ac.compare_with_baseline(summary, str(tmp_path / "missing.json")) is None
+
+def test_edition_assessment_verdict_thresholds():
+    base = {
+        "dialogue_cues": 10, "matched": 9, "tokens_total": 50, "matched_tokens_total": 40,
+        "no_match_with_nearby_asr": 0,
+    }
+    assert ac.edition_assessment(base, 60.0, 150)["verdict"] == "match"
+    assert ac.edition_assessment(base, 60.0, 150)["asr_words_per_min"] == 150.0
+    mismatch = {**base, "matched": 1, "matched_tokens_total": 1, "no_match_with_nearby_asr": 8}
+    assert ac.edition_assessment(mismatch)["verdict"] == "mismatch_suspected"
+    sparse = {**base, "matched": 2, "matched_tokens_total": 2, "no_match_with_nearby_asr": 1}
+    assert ac.edition_assessment(sparse)["verdict"] == "sparse_or_unverified"
+    partial = {**base, "matched": 6, "matched_tokens_total": 25, "no_match_with_nearby_asr": 2}
+    assert ac.edition_assessment(partial)["verdict"] == "partial"
+    none = {"dialogue_cues": 0, "matched": 0, "tokens_total": 0, "matched_tokens_total": 0}
+    assert ac.edition_assessment(none)["verdict"] == "no_dialogue_text"
+
+
+def test_crosscheck_edition_fields_match_and_mismatch():
+    words = ac.tokens_from_asr_words([
+        {"start_ms": 1000, "word": "alpha"}, {"start_ms": 1200, "word": "beta"},
+    ])
+    good = ac.crosscheck_cues_with_words([vt.VttCue(1000, 1800, "alpha beta")], words)
+    assert good["token_match_ratio"] == 1.0 and good["no_match_with_nearby_asr"] == 0
+    assert ac.edition_assessment(good)["verdict"] == "match"
+    bad = ac.crosscheck_cues_with_words([vt.VttCue(1000, 1800, "zebra yak")], words)
+    assert bad["matched"] == 0 and bad["no_match_with_nearby_asr"] == 1
+    assert bad["token_match_ratio"] == 0.0
+    assert ac.edition_assessment(bad)["verdict"] == "mismatch_suspected"
+    sound = ac.crosscheck_cues_with_words([vt.VttCue(1000, 1800, "[music]")], words)
+    assert ac.edition_assessment(sound)["verdict"] == "no_dialogue_text"

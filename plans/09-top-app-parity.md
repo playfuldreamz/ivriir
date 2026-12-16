@@ -682,3 +682,28 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   +76.8); affine probe pass2 p95 225.2/max 1277/piecewise fail. Fail-closed intentional; Phase 2
   structural DP/robust windows needed. pytest tools/subtitle_sync + tools/probe/tests -> 90 passed,
   1 skipped. Offline only; no serving/re-hosting; gk116 unchanged.
+- Subtitle Phase 2 (2026-12-16): user "go on to Phase 2 structural DP / robust window gating / edition
+  check". (a) `baseline.py` robust gating: Theil-Sen seed + trim outliers >300 ms; gate fail if
+  outlier ratio >0.15; fields robust_inliers/outliers/ratio + all_windows_p95_ms; 3 new tests.
+  Only Murders full English/CC still pass; Office inlier p95 172.2 // 9/41 outliers .22 fail;
+  Interstellar inlier p95 164.4 // 7/222 outliers .032 fail; Matrix pass verify -10.2/p95 17.8.
+  (b) new `structural.py`: segmented DP with split penalty 150000 ms2, min 6 windows/240 s per
+  segment, per-segment affine only >=8 windows & >=480 s, outlier cap 300, structural gate requires
+  >=2 segments, outlier ratio <=0.15, every segment p95<=150/max<=300, >=25% p95 improvement over
+  single untrimmed fit; apply_segment_rewrite per-segment affine; artifact integrates structural
+  repair when single gate fails, records strategy+structural, still verifies + offset guard;
+  synthetic 600 s +100/+800 ms step passes structural artifact (verify 0.0 ms/p95 0.0/corrected
+  11,857 B); Office structural candidate rejected outlier ratio .195; Interstellar rejected
+  segment_0 p95 156.6>150; 6 structural tests + 1 artifact structural test. (c) `asr_crosscheck.py`
+  edition check: token_match_ratio, dialogue_cues, skipped_no_text/no_match, no_match_with_nearby_asr,
+  edition verdicts match/mismatch_suspected/sparse_or_unverified/partial/no_dialogue_text; live
+  Only Murders 300s match (token .906/matched .958), Office full match (.802/.876 -> edition right,
+  timing wrong), Interstellar 120s partial (.479/.727, 29 wpm); 2 new tests. (d) new `sweep.py`:
+  content-key grouping; candidate ranking full > clip then dialogue > CC > side-loaded then
+  residual/offset; fallback selection; per-title verified/unavailable status + backfill_queue with
+  recommended_action; live artifacts-phase2 sweep 4 titles/5 candidates -> 2 verified (Only
+  Murders S3E1 English full + CC alt; Matrix clip), 2 queued unavailable (Interstellar, Office
+  structural_dp_or_edition_review); 5 tests. (e) reran canonical artifacts-phase2: Only Murders
+  full English verify -4.2 ms/p95 89.5, CC verify -3.7/p95 93.9; Office/Interstellar rejected
+  gate_fail with structural details; Matrix pass. pytest tools/subtitle_sync + tools/probe/tests
+  -> 106 passed, 1 skipped. Offline only; no serving/re-hosting; app/TV gk116 unchanged.

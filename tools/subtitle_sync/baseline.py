@@ -303,32 +303,89 @@ def partition_windows(
     return verified, unverified
 
 
-def fit_windows(verified_windows: list[dict]) -> dict:
-    """Affine fit + residual/piecewise metrics over verified local windows."""
+def _theil_sen_fit(xs: np.ndarray, ys: np.ndarray) -> tuple[float, float]:
+    """Robust affine fit (median pairwise slope, median residual intercept)."""
+    n = len(xs)
+    if n == 0:
+        return 0.0, 0.0
+    if n == 1:
+        return float(ys[0]), 0.0
+    slopes: list[float] = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            dx = float(xs[j] - xs[i])
+            if abs(dx) > 1e-9:
+                slopes.append(float((ys[j] - ys[i]) / dx))
+    slope = float(np.median(slopes)) if slopes else 0.0
+    intercept = float(np.median(ys - slope * xs))
+    return intercept, slope
+
+
+def fit_windows(
+    verified_windows: list[dict],
+    outlier_cap_ms: float = 300.0,
+    max_outlier_ratio: float = 0.15,
+) -> dict:
+    """Robust affine fit + residual/piecewise metrics over verified local windows.
+
+    Uses a Theil-Sen seed (leverage-resistant) and iteratively trims windows whose residual
+    exceeds `outlier_cap_ms` (down to a minimum inlier core) so an isolated alias window cannot
+    distort the model. Outliers are returned separately and gate via `max_outlier_ratio`; they
+    are never silently accepted.
+    """
+    n = len(verified_windows)
     slope_per_min = 0.0
     intercept = 0.0
     residual_p95 = 0.0
     residual_max = 0.0
     piecewise = False
-    if len(verified_windows) >= 2:
-        xs = [w["center_s"] / 60.0 for w in verified_windows]  # minutes
-        ys = [w["offset_ms"] for w in verified_windows]
-        intercept, slope_per_min = _linear_fit(xs, ys)
-        res = [abs(y - (intercept + slope_per_min * x)) for x, y in zip(xs, ys)]
-        residual_p95 = float(np.percentile(res, 95))
-        residual_max = float(max(res))
-        jumps = [abs(ys[i] - ys[i - 1]) for i in range(1, len(ys))]
-        # residual to the GLOBAL constant model is also a useful piecewise signal
-        res_global = [abs(y - ys[0]) for y in ys]
-        if len(verified_windows) >= 3 and (max(res_global) > 300.0 or (jumps and max(jumps) > 300.0)):
+    robust_outliers: list[dict] = []
+    all_windows_p95 = 0.0
+    inliers: list[dict] = list(verified_windows)
+    if n >= 2:
+        xs = np.array([w["center_s"] / 60.0 for w in verified_windows], dtype=np.float64)
+        ys = np.array([w["offset_ms"] for w in verified_windows], dtype=np.float64)
+        mask = np.ones(n, dtype=bool)
+        min_keep = 3 if n >= 3 else n
+        while int(mask.sum()) > min_keep:
+            idx = np.where(mask)[0]
+            intercept, slope_per_min = _theil_sen_fit(xs[idx], ys[idx])
+            res_idx = np.abs(ys[idx] - (intercept + slope_per_min * xs[idx]))
+            worst = int(np.argmax(res_idx))
+            if float(res_idx[worst]) <= outlier_cap_ms:
+                break
+            mask[idx[worst]] = False
+        idx = np.where(mask)[0]
+        inliers = [verified_windows[i] for i in idx]
+        intercept, slope_per_min = _theil_sen_fit(xs[idx], ys[idx])
+        res_all = np.abs(ys - (intercept + slope_per_min * xs))
+        res_in = res_all[idx]
+        residual_p95 = float(np.percentile(res_in, 95))
+        residual_max = float(res_in.max())
+        all_windows_p95 = float(np.percentile(res_all, 95))
+        for i in np.where(~mask)[0]:
+            robust_outliers.append(
+                {**verified_windows[int(i)], "residual_ms": round(float(res_all[int(i)]), 1), "reason": "robust_outlier"}
+            )
+        ys_in = ys[idx].tolist()
+        jumps = [abs(ys_in[i] - ys_in[i - 1]) for i in range(1, len(ys_in))]
+        res_global = [abs(y - ys_in[0]) for y in ys_in]
+        if len(inliers) >= 3 and (max(res_global) > 300.0 or (jumps and max(jumps) > 300.0)):
             if residual_max > 200.0 or (jumps and max(jumps) > 300.0):
                 piecewise = True
+    outlier_ratio = len(robust_outliers) / n if n else 0.0
     return {
         "intercept": intercept,
         "slope_ms_per_min": slope_per_min,
         "residual_p95_ms": residual_p95,
         "residual_max_ms": residual_max,
+        "all_windows_p95_ms": all_windows_p95,
         "piecewise_suspected": piecewise,
+        "inlier_count": len(inliers),
+        "outlier_count": len(robust_outliers),
+        "outlier_ratio": outlier_ratio,
+        "outlier_ratio_exceeded": bool(outlier_ratio > max_outlier_ratio),
+        "robust_outliers": robust_outliers,
     }
 
 
@@ -342,6 +399,8 @@ def analyze_alignment(
     min_anchor_gap_ratio: float = 0.60,
     min_window_score: float = 0.5,
     min_window_cues: int = 4,
+    outlier_cap_ms: float = 300.0,
+    max_outlier_ratio: float = 0.15,
 ) -> dict:
     """Measure global offset, affine slope, local residual spread and gate estimate."""
     # Only cues that start inside the analyzed clip can be compared to this audio window.
@@ -421,14 +480,28 @@ def analyze_alignment(
         min_window_score=min_window_score,
         min_window_cues=min_window_cues,
     )
-    fit = fit_windows(verified_windows)
+    fit = fit_windows(
+        verified_windows,
+        outlier_cap_ms=outlier_cap_ms,
+        max_outlier_ratio=max_outlier_ratio,
+    )
     slope_per_min = fit["slope_ms_per_min"]
     residual_p95 = fit["residual_p95_ms"]
     residual_max = fit["residual_max_ms"]
     piecewise = fit["piecewise_suspected"]
     gate = "insufficient"
     if matched_ratio >= min_anchor_gap_ratio and len(cues) >= 5 and len(verified_windows) >= 2:
-        gate = "pass" if (residual_p95 <= 150.0 and residual_max <= 300.0 and not piecewise) else "fail"
+        gate = (
+            "pass"
+            if (
+                residual_p95 <= 150.0
+                and residual_max <= 300.0
+                and not piecewise
+                and not fit["outlier_ratio_exceeded"]
+                and fit["inlier_count"] >= 2
+            )
+            else "fail"
+        )
     if matched_ratio < 0.30:
         # Too few cues agree with speech to trust the global peak (often an opening-credits
         # sparse clip or a boundary alias): fail closed and do not publish a misleading offset.
@@ -459,8 +532,13 @@ def analyze_alignment(
         "verified_windows": len(verified_windows),
         "local_window_offsets": windows,
         "unverified_windows": unverified_windows,
+        "robust_inliers": fit["inlier_count"],
+        "robust_outliers": fit["outlier_count"],
+        "robust_outlier_ratio": round(float(fit["outlier_ratio"]), 3),
+        "robust_outlier_windows": fit["robust_outliers"][:20],
         "residual_p95_ms": round(residual_p95, 1),
         "residual_max_ms": round(residual_max, 1),
+        "all_windows_p95_ms": round(float(fit["all_windows_p95_ms"]), 1),
         "matched_cue_ratio": round(matched_ratio, 3),
         "gate_estimate": gate,
         "piecewise_suspected": piecewise,

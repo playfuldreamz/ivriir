@@ -81,11 +81,18 @@ def crosscheck_cues_with_words(
     matched: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     n = len(tokens)
+    total_cue_tokens = 0
+    total_matched_tokens = 0
+    no_text_count = 0
+    no_match_count = 0
+    no_match_with_nearby = 0
     for cue in cues:
         ct = tokenize(getattr(cue, "text", ""))[:max_tokens_per_cue]
         if not ct:
             skipped.append({"start_ms": cue.start_ms, "reason": "no_text_tokens"})
+            no_text_count += 1
             continue
+        total_cue_tokens += len(ct)
         lo = 0
         while lo < n and tokens[lo]["start_ms"] < cue.start_ms - tol_ms:
             lo += 1
@@ -121,9 +128,21 @@ def crosscheck_cues_with_words(
                 best_score = score
                 best_j = j
         if best_j is None:
-            skipped.append({"start_ms": cue.start_ms, "reason": "no_asr_match", "text": getattr(cue, "text", "")[:60]})
+            nearby = max(0, hi - lo)
+            skipped.append(
+                {
+                    "start_ms": cue.start_ms,
+                    "reason": "no_asr_match",
+                    "text": getattr(cue, "text", "")[:60],
+                    "nearby_asr_tokens": nearby,
+                }
+            )
+            no_match_count += 1
+            if nearby > 0:
+                no_match_with_nearby += 1
             continue
         word_start = tokens[best_j]["start_ms"]
+        total_matched_tokens += int(best_score[0])
         matched.append(
             {
                 "cue_start_ms": cue.start_ms,
@@ -143,6 +162,13 @@ def crosscheck_cues_with_words(
         "matched": len(matched),
         "skipped": len(skipped),
         "matched_ratio": round(len(matched) / total_cues, 3) if total_cues else 0.0,
+        "dialogue_cues": total_cues - no_text_count,
+        "skipped_no_text": no_text_count,
+        "skipped_no_match": no_match_count,
+        "no_match_with_nearby_asr": no_match_with_nearby,
+        "tokens_total": total_cue_tokens,
+        "matched_tokens_total": total_matched_tokens,
+        "token_match_ratio": round(total_matched_tokens / total_cue_tokens, 3) if total_cue_tokens else 0.0,
         "median_delta_ms": None,
         "p25_delta_ms": None,
         "p75_delta_ms": None,
@@ -182,6 +208,49 @@ def crosscheck_cues_with_words(
     summary["_matched"] = matched
     summary["_skipped"] = skipped
     return summary
+
+
+def edition_assessment(
+    summary: dict[str, Any],
+    duration_s: float | None = None,
+    asr_word_count: int | None = None,
+) -> dict[str, Any]:
+    """Lightweight edition/transcript check from cue-text vs ASR-token agreement.
+
+    Distinguishes a matching transcript from a wrong-edition/transcript suspicion (dialogue
+    cues have ASR words nearby but almost none of the cue tokens match) and from sparse/music
+    audio with no evidence. Independent of timing offset; not human ground truth.
+    """
+    dialogue = int(summary.get("dialogue_cues") or 0)
+    matched = int(summary.get("matched") or 0)
+    matched_ratio = float(matched / dialogue) if dialogue else 0.0
+    total = int(summary.get("tokens_total") or 0)
+    matched_tokens = int(summary.get("matched_tokens_total") or 0)
+    token_ratio = float(matched_tokens / total) if total else 0.0
+    nearby_nm = int(summary.get("no_match_with_nearby_asr") or 0)
+    nearby_share = float(nearby_nm / dialogue) if dialogue else 0.0
+    asr_wpm = None
+    if duration_s and duration_s > 0 and asr_word_count is not None:
+        asr_wpm = round(float(asr_word_count) / (float(duration_s) / 60.0), 1)
+    if dialogue == 0 or total == 0:
+        verdict = "no_dialogue_text"
+    elif matched_ratio >= 0.5 and token_ratio >= 0.65:
+        verdict = "match"
+    elif nearby_share >= 0.30 and token_ratio < 0.6:
+        verdict = "mismatch_suspected"
+    elif matched_ratio < 0.35 or token_ratio < 0.35:
+        verdict = "sparse_or_unverified"
+    else:
+        verdict = "partial"
+    return {
+        "verdict": verdict,
+        "dialogue_cues": dialogue,
+        "matched_ratio_dialogue": round(matched_ratio, 3),
+        "token_match_ratio": round(token_ratio, 3),
+        "no_match_with_nearby_asr": nearby_nm,
+        "nearby_mismatch_share": round(nearby_share, 3),
+        "asr_words_per_min": asr_wpm,
+    }
 
 
 def load_wav_16k_mono(path: str) -> np.ndarray:
@@ -282,6 +351,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "audio": str(args.audio),
         "asr": meta,
         "summary": {k: v for k, v in res.items() if not k.startswith("_")},
+        "edition": edition_assessment(
+            res,
+            duration_s=meta.get("duration_s"),
+            asr_word_count=meta.get("asr_words"),
+        ),
     }
     if args.baseline:
         cmp = compare_with_baseline(res, args.baseline)

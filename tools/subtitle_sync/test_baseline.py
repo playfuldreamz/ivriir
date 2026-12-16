@@ -227,3 +227,26 @@ def test_fit_windows_piecewise_on_verified_jump():
     fit = base.fit_windows(wins)
     assert fit["piecewise_suspected"] is True
     assert fit["residual_max_ms"] > 150.0
+
+def test_fit_windows_robust_trims_isolated_outlier_and_flags_ratio():
+    wins = [
+        {"center_s": 30, "offset_ms": 100, "score": 0.9, "cues": 10},
+        {"center_s": 60, "offset_ms": 98, "score": 0.9, "cues": 10},
+        {"center_s": 90, "offset_ms": 102, "score": 0.9, "cues": 10},
+        {"center_s": 120, "offset_ms": 101, "score": 0.9, "cues": 10},
+        {"center_s": 150, "offset_ms": 900, "score": 0.9, "cues": 10},
+    ]
+    fit = base.fit_windows(wins, outlier_cap_ms=300.0, max_outlier_ratio=0.15)
+    assert fit["outlier_count"] == 1 and fit["inlier_count"] == 4
+    assert abs(fit["outlier_ratio"] - 0.2) < 1e-9
+    assert fit["outlier_ratio_exceeded"] is True
+    assert fit["residual_max_ms"] <= 5.0
+    assert fit["robust_outliers"][0]["offset_ms"] == 900
+
+
+def test_fit_windows_robust_low_outlier_ratio_not_exceeded():
+    wins = [{"center_s": 30 * i, "offset_ms": 100 + (0 if i < 19 else 900), "score": 0.9, "cues": 10} for i in range(20)]
+    fit = base.fit_windows(wins, outlier_cap_ms=300.0, max_outlier_ratio=0.15)
+    assert fit["outlier_count"] == 1
+    assert abs(fit["outlier_ratio"] - 0.05) < 1e-9
+    assert fit["outlier_ratio_exceeded"] is False
