@@ -60,6 +60,34 @@ mint) with the same estimator. `--label-offset-ms` adds simple labelled calibrat
 (`offset_error_ms`, `false_pass` / `false_reject` vs the gate) and summary counts; canary entries
 may carry `ground_truth_offset_ms` / `ground_truth_slope_ms_per_min` for a labelled sweep.
 
+## Embedded vixsrc capture (host-side proxy slice)
+
+```powershell
+& $py tools/subtitle_sync/fetch_embedded.py --tmdb 107113 --type tv --season 3 --episode 1 `
+    --title "Only Murders in the Building" --out qa/runs/subtitle-sync-embedded/s3e1 `
+    --audio-seconds 120 --window-seconds 60
+```
+
+`fetch_embedded.py` reuses the host-side HTTP mint in `tools/probe/backends.py` (same curl_cffi
+flow as `VixsrcDirect.kt`, from the current machine's IP) to fetch the vixsrc master, all embedded
+subtitle VTTs and the English audio rendition (via ffmpeg), then runs the offline estimator on
+each English rendition (`--no-analyze` to capture only). Output stays under the gitignored
+`qa/runs/` path; signed URLs are never printed or saved in reports.
+
+### Initial embedded proxy slice (Only Murders S3E1, 120 s clip, 2026-12-15/16 UTC)
+
+Same vixsrc English audio, three subtitle tracks, self-consistency estimator (not labels):
+
+| Track | Cues in clip | Offset (add to cues) | Slope ms/min | Local residual p95 | Matched cues | Gate estimate |
+|---|---:|---:|---:|---:|---:|---|
+| Embedded English (dialogue) | 41 | +112.4 ms | -19.05 | 16.1 ms | 0.976 | pass |
+| Embedded English [CC] | 51 | +106.6 ms | -9.27 | 16.7 ms | 0.961 | pass |
+| Side-loaded vidrift EN | 48 | +143.4 ms | -81.21 | 9.0 ms | 0.979 | pass |
+
+Caveats: 120 s only; last window has low cue count/sparse score; positive offset reflects VAD
+segment-onset vs cue-start convention and may include a constant ~100 ms detector bias; this is
+a proxy reference slice, not human-labelled ground truth. Full-episode/labels remain open.
+
 ## Phase 0 limits (explicit)
 
 - The default canary loop automates only the side-loaded vidrift English track; embedded vixsrc

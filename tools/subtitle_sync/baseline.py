@@ -345,13 +345,23 @@ def analyze_alignment(
                     }
                 )
         t += stride
-    # matched cue ratio: cues whose corrected onset is within 300ms of a speech onset
-    corrected = [c.start_ms + (offset_ms or 0.0) for c in cues]
-    tol_ms = 300.0
-    speech_arr = np.array(speech_starts, dtype=np.float64)
+    # Matched cue ratio: fraction of corrected cue intervals that overlap verified speech
+    # (>=100 ms or 20% of the cue). Cue onsets need not coincide with VAD segment starts:
+    # continuous dialogue is often one merged VAD segment and cues can begin mid-segment.
+    off = offset_ms or 0.0
     matched = 0
-    for c in corrected:
-        if len(speech_arr) and float(np.min(np.abs(speech_arr - c))) <= tol_ms:
+    for c in cues:
+        cs = c.start_ms + off
+        ce = c.end_ms + off
+        dur = max(1.0, ce - cs)
+        overlap = 0.0
+        for seg in speech_segments:
+            ov = min(ce, float(seg.end_ms)) - max(cs, float(seg.start_ms))
+            if ov > 0:
+                overlap += ov
+                if overlap >= max(100.0, 0.2 * dur):
+                    break
+        if overlap >= max(100.0, 0.2 * dur):
             matched += 1
     matched_ratio = matched / len(cues) if cues else 0.0
     best_model = offset_ms or 0.0

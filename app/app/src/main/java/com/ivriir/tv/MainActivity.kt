@@ -5414,17 +5414,6 @@ private data class QualityChoice(
 /** One subtitle choice: a text track, indexable back into `Tracks.groups`. */
 private data class SubtitleChoice(val groupIndex: Int, val trackIndex: Int, val label: String, val selected: Boolean)
 
-/**
- * Explicit subtitle choice for this playback, remembered across source/player failover.
- * null = AUTO (never touched the SUBTITLES menu; default language selection applies).
- */
-private data class SubtitlePref(
-    val off: Boolean = false,
-    val language: String? = null,
-    val rawLabel: String? = null,
-    val menuLabel: String? = null,
-    val tags: String = "",
-)
 
 /** One audio choice: an audio track, indexable back into `Tracks.groups`. */
 private data class AudioChoice(val groupIndex: Int, val trackIndex: Int, val label: String, val selected: Boolean)
@@ -8289,9 +8278,6 @@ private fun currentSubtitlesOn(player: ExoPlayer): Boolean {
     return false
 }
 
-private fun normSubtitleText(s: String?): String =
-    s?.trim()?.lowercase(java.util.Locale.ROOT)?.replace(Regex("\\s+"), " ") ?: ""
-
 /**
  * Re-apply an explicit subtitle choice to [player] once its text tracks are known.
  * Matching ladder: exact raw label -> exact menu label -> same language + same tags -> same
@@ -8310,30 +8296,27 @@ private fun restoreSubtitlePref(player: ExoPlayer, pref: SubtitlePref?) {
         android.util.Log.i("IvriirDiag", "subs restore off")
         return
     }
-    data class Cand(val g: Int, val t: Int, val f: androidx.media3.common.Format, val menu: String)
-    val cands = ArrayList<Cand>()
     val groups = player.currentTracks.groups
+    val cands = ArrayList<SubtitleCandidate>()
     for ((g, group) in groups.withIndex()) {
         if (group.type != C.TRACK_TYPE_TEXT) continue
         for (i in 0 until group.length) {
             val f = group.getTrackFormat(i)
-            cands.add(Cand(g, i, f, normSubtitleText(trackLabel(f, true, i))))
+            cands.add(
+                SubtitleCandidate(
+                    groupIndex = g,
+                    trackIndex = i,
+                    language = f.language,
+                    rawLabel = f.label,
+                    menuLabel = normSubtitleText(trackLabel(f, true, i)),
+                    tags = trackTags(f, true),
+                ),
+            )
         }
     }
     if (cands.isEmpty()) return
-    val wantRaw = normSubtitleText(pref.rawLabel)
-    val wantMenu = normSubtitleText(pref.menuLabel)
-    val wantLang = pref.language?.trim()?.lowercase(java.util.Locale.ROOT).orEmpty()
-    var target = cands.firstOrNull { wantRaw.isNotEmpty() && normSubtitleText(it.f.label) == wantRaw }
-    if (target == null) target = cands.firstOrNull { wantMenu.isNotEmpty() && it.menu == wantMenu }
-    if (target == null && wantLang.isNotEmpty()) {
-        val sameLang = cands.filter {
-            it.f.language?.trim()?.lowercase(java.util.Locale.ROOT) == wantLang
-        }
-        target = sameLang.firstOrNull { pref.tags.isNotEmpty() && trackTags(it.f, true) == pref.tags }
-            ?: sameLang.firstOrNull()
-    }
-    if (target == null) {
+    val targetIdx = chooseSubtitleCandidateIndex(cands, pref)
+    if (targetIdx == null) {
         // Not offered on the new source: restore default selector selection.
         if (!params.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)) {
             val selectedAny = groups.any { g ->
@@ -8345,20 +8328,21 @@ private fun restoreSubtitlePref(player: ExoPlayer, pref: SubtitlePref?) {
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .build()
-        android.util.Log.i("IvriirDiag", "subs restore unavailable lang=$wantLang -> auto")
+        android.util.Log.i("IvriirDiag", "subs restore unavailable lang=${pref.language ?: "-"} -> auto")
         return
     }
-    val g = groups[target.g]
-    if (!params.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT) && g.isTrackSelected(target.t)) return
+    val target = cands[targetIdx]
+    val g = groups[target.groupIndex]
+    if (!params.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT) && g.isTrackSelected(target.trackIndex)) return
     player.trackSelectionParameters = params.buildUpon()
         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
         .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-        .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, target.t))
+        .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, target.trackIndex))
         .build()
     android.util.Log.i(
         "IvriirDiag",
-        "subs restore label=${pref.menuLabel ?: wantRaw} -> g=${target.g} t=${target.t} " +
-            "lang=${target.f.language ?: "-"} sel=${target.menu}",
+        "subs restore label=${pref.menuLabel ?: pref.rawLabel ?: "-"} -> g=${target.groupIndex} " +
+            "t=${target.trackIndex} lang=${target.language ?: "-"} sel=${target.menuLabel}",
     )
 }
 

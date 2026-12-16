@@ -578,3 +578,26 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   slope +426 ms/min p95 1231 ms; 5 insufficient incl. 157336 offset +238 ms p95 58 ms matched
   .492; 155/550 low-match; 680/278/13/1399 piecewise/large offsets); confirms need for labelled
   ground truth, embedded-track capture and robust cinesrc/edition checks before Phase 1.
+
+- Subtitle Phase 0 embedded proxy capture + exact-label matcher tests (2026-12-15/16, gk116):
+  (a) new `tools/subtitle_sync/fetch_embedded.py` reuses host-side vixsrc mint
+  (`tools/probe/backends.py` VixsrcBackend, curl_cffi), fetches master + embedded subtitle VTTs
+  + English audio rendition via ffmpeg, runs offline estimator per English rendition; secret
+  URLs not printed/saved; tracks/audio local gitignored. Initial embedded proxy slice Only
+  Murders S3E1 120 s audio: embedded English offset +112.4 ms, slope -19.05 ms/min, residual
+  p95 16.1 ms, matched .976, gate pass; embedded English [CC] +106.6 ms, -9.27 ms/min, p95
+  16.7 ms, matched .961, pass; side-loaded vidrift EN +143.4 ms, -81.21 ms/min, p95 9.0 ms,
+  matched .979, pass (self-consistency proxy only, 120 s clip, no labels; VAD onset bias
+  possible). `analyze_alignment` matched-cue ratio now uses cue/speech interval overlap >= max
+  (100 ms, 20% cue) instead of near-onset-only (was undercounting continuous dialogue).
+  (b) exact embedded-label multi-track matcher extracted to `SubtitlePrefs.kt`
+  (`SubtitlePref`, `SubtitleCandidate`, `chooseSubtitleCandidateIndex`) with matching ladder
+  exact raw label (disambiguate duplicate raw labels via menu label/tags) -> menu label ->
+  same language+tags -> same language -> null (auto fallback); `MainActivity.restoreSubtitlePref`
+  uses it; new `app/src/test/.../SubtitlePrefsTest.kt` 6 tests (CC vs default vs dialogue,
+  menu match, tags disambiguation, unavailable language, off/empty, normalization). `gradle
+  testReleaseUnitTest` -> 72 tests pass; release APK built + installed on emulator-5554 (clean
+  main) and TV AFTMM (Home main YOU, only YOU, PIN off, 5 Continue unchanged) = gk116.
+  (c) Accepted defaults: no vidrift re-hosting (baseline/verification only), embedded proxy +
+  optional local ASR reference (canary labels still unpopulated), Fire OS TalkBack N/A,
+  G5 AD/SDH source-bound N/A.

@@ -44,3 +44,19 @@ Command: `python tools/subtitle_sync/baseline.py --out qa/runs/subtitle-sync-pha
 - Embedded vixsrc tracks are not fetched automatically yet (device-minted, IP-bound token); use `--vtt`/offline files or a device-side mint hook in Phase 0/1.
 - `no_audio_candidate` means the live engine cache has no portable candidate for that title right now; `no_audio` means ffmpeg could not extract the candidate (dead origin / 5xx).
 - Gate estimate requires >=60% matched cue onsets and checks window residual p95 <=150 ms, max <=300 ms, and no piecewise jump; insufficient evidence fails closed.
+
+
+## Embedded vixsrc proxy slice (2026-12-15/16 UTC)
+
+Captured with `tools/subtitle_sync/fetch_embedded.py` (host-side vixsrc mint via
+`tools/probe/backends.py`; tracks/audio stay under gitignored `qa/runs/subtitle-sync-embedded/`)
+and analyzed offline on Only Murders S3E1, 120 s English audio clip:
+
+| Track | Cues in clip | Offset (add to cues) | Slope ms/min | Local residual p95 | Matched cues | Gate estimate |
+|---|---:|---:|---:|---:|---:|---|
+| Embedded English (dialogue) | 41 | +112.4 ms | -19.05 | 16.1 ms | 0.976 | pass |
+| Embedded English [CC] | 51 | +106.6 ms | -9.27 | 16.7 ms | 0.961 | pass |
+| Side-loaded vidrift EN | 48 | +143.4 ms | -81.21 | 9.0 ms | 0.979 | pass |
+
+Self-consistency proxy slice only (not labels; 120 s clip; last window low cue count); exact
+~+110 ms offset may include VAD onset convention bias. Full-episode labelled run remains open.
