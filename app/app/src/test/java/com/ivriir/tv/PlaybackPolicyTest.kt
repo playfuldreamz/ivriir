@@ -94,6 +94,25 @@ class PlaybackPolicyTest {
     }
 
     @Test
+    fun `cinema wide 4K and vidfast wide 1080 normalize to the right rung`() {
+        // Sidesteps the 2076->1440/1080 height-only misclassification: 3840x2076 is a 4K
+        // rendition, 1996x1080 is 1080-class, 1332x720 is 720-class.
+        assertEquals(2160, PlaybackPolicy.standardRung(3840, 2076))
+        assertEquals(1080, PlaybackPolicy.standardRung(1996, 1080))
+        assertEquals(720, PlaybackPolicy.standardRung(1332, 720))
+    }
+
+    @Test
+    fun `standby ceiling admits wide encodes at every rung`() {
+        val c1080 = PlaybackPolicy.ceilingFor(1080)
+        val c720 = PlaybackPolicy.ceilingFor(720)
+        val c2160 = PlaybackPolicy.ceilingFor(2160)
+        assertTrue(c1080.first >= 1996 && c1080.second >= 1080)
+        assertTrue(c720.first >= 1332 && c720.second >= 720)
+        assertTrue(c2160.first >= 3840 && c2160.second >= 2076)
+    }
+
+    @Test
     fun `4K pin gets the 1080-class floor so 720 is excluded but 1080 stays eligible`() {
         // Measured on the TV: a 3840 floor excluded the 1080 the source served and the frame never
         // left 1920x1080.

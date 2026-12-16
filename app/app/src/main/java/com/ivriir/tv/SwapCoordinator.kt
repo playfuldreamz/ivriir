@@ -205,8 +205,9 @@ class SwapCoordinator(
                 // and the frame would never climb (measured: a 2160p switch stayed at 1920x1080).
                 val (fw, fh) = PlaybackPolicy.pinFloor(height)
                 if (height > 0) {
+                    val (maxW, maxH) = PlaybackPolicy.ceilingFor(height)
                     val params = trackSelectionParameters.buildUpon()
-                        .setMaxVideoSize(height * 16 / 9, height)
+                        .setMaxVideoSize(maxW, maxH)
                         .setMinVideoSize(fw, fh)
                         .setMaxVideoBitrate(Int.MAX_VALUE)
                         .setForceLowestBitrate(false)

@@ -236,8 +236,19 @@ object EngineApi {
         val tier: String,
     )
 
-    /** What a minted URL actually offers: status, playlist kind, and the best resolution. */
-    data class MasterProbe(val http: Int, val kind: String, val maxHeight: Int)
+    /**
+     * What a minted URL actually offers: status, playlist kind, and the best resolution.
+     * `maxRung` is normalized through PlaybackPolicy.standardRung(width, height) so a cinema
+     * 3840x2076 master is 2160-class and a 1996x1080 master is 1080-class (height-only parsing
+     * returned 2076 -> misclassified as 1440 and aborted the 2160 swap with vidfast_max_2076).
+     */
+    data class MasterProbe(
+        val http: Int,
+        val kind: String,
+        val maxHeight: Int,
+        val maxWidth: Int = 0,
+        val maxRung: Int = 0,
+    )
 
     /**
      * Probe a freshly minted URL WITH the captured headers. A vidfast mint returns a URL that only
@@ -264,10 +275,24 @@ object EngineApi {
                     text.contains("#EXTINF") -> "media"
                     else -> "unknown"
                 }
-                val heights = Regex("RESOLUTION=\\d+x(\\d+)").findAll(text)
-                    .mapNotNull { it.groupValues[1].toIntOrNull() }
+                val resolutions = Regex("RESOLUTION=(\\d+)x(\\d+)").findAll(text)
+                    .mapNotNull { m ->
+                        val w = m.groupValues[1].toIntOrNull()
+                        val h = m.groupValues[2].toIntOrNull()
+                        if (w != null && h != null) w to h else null
+                    }
                     .toList()
-                return MasterProbe(res.code, kind, heights.maxOrNull() ?: 0)
+                val maxRung = resolutions
+                    .map { (w, h) -> PlaybackPolicy.standardRung(w, h) ?: h }
+                    .maxOrNull() ?: 0
+                val top = resolutions.maxByOrNull { (w, h) -> PlaybackPolicy.standardRung(w, h) ?: h }
+                return MasterProbe(
+                    res.code,
+                    kind,
+                    top?.second ?: 0,
+                    top?.first ?: 0,
+                    if (kind == "master") maxRung else 0,
+                )
             }
         } catch (e: Exception) {
             return MasterProbe(0, "error", 0)

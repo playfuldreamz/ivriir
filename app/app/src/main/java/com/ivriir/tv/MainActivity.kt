@@ -4193,32 +4193,35 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     }
                     android.util.Log.i(
                         "IvriirDiag",
-                        "swap-mint asked=${height}p top=${probe.maxHeight}p kind=${probe.kind} http=${probe.http}",
+                        "swap-mint asked=${height}p top=${probe.maxRung}p raw=${probe.maxWidth}x${probe.maxHeight} " +
+                            "kind=${probe.kind} http=${probe.http}",
                     )
-                    // Settle at the best rung the mint actually has instead of aborting: a 4K ask
+                    // Settle at the best RUNG the mint actually has instead of aborting: a 4K ask
                     // on a 1080-top title should still upgrade 720 -> 1080. A 1080 ask on a 720
-                    // mirror has nothing to gain and falls through to the abort below.
-                    if (probe.kind == "master" && qualityRung(probe.maxHeight) in 1080 until height) {
+                    // mirror has nothing to gain and falls through to the abort below. Compare
+                    // normalized rungs (2076-height cinema 4K is 2160, 1996-wide 1080 is 1080).
+                    val probeRung = probe.maxRung
+                    if (probe.kind == "master" && probeRung in 1080 until height) {
                         android.util.Log.i(
                             "IvriirDiag",
-                            "swap-mint retarget asked=${height}p -> ${probe.maxHeight}p",
+                            "swap-mint retarget asked=${height}p -> ${probeRung}p",
                         )
-                        height = probe.maxHeight
+                        height = probeRung
                         vidfastPin = height
                         switchUi.value = SwitchUi(heightLabel(height), SwitchPhase.PREPARING)
                     }
                     // Fail BEFORE spinning up a standby decoder when the mint demonstrably cannot
                     // reach a useful rung. On a 1.75 GB box the decoder instances are precious.
-                    if (probe.kind == "master" && qualityRung(probe.maxHeight) in 1 until height) {
+                    if (probe.kind == "master" && probeRung in 1 until height) {
                         switchUi.value = SwitchUi(
                             heightLabel(height),
                             SwitchPhase.FAILED,
-                            message = "This source tops out at ${heightLabel(probe.maxHeight)} - staying on current",
+                            message = "This source tops out at ${heightLabel(probeRung)} - staying on current",
                         )
-                        status = "vidfast tops out at ${heightLabel(probe.maxHeight)} - staying on this source"
+                        status = "vidfast tops out at ${heightLabel(probeRung)} - staying on this source"
                         android.util.Log.i(
                             "IvriirDiag",
-                            "switch-failed reason=vidfast_max_${probe.maxHeight} asked=$height",
+                            "switch-failed reason=vidfast_max_${probeRung} asked=$height",
                         )
                         SwapTiming.emit(timing, "aborted")
                         swapTiming = null
