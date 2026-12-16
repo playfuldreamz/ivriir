@@ -737,3 +737,20 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   + CC alt; Interstellar full CC; Matrix clip), 1 queued (Office edition match
   structural_dp_or_edition_review). pytest tools/subtitle_sync + tools/probe/tests -> 110 passed,
   1 skipped. Offline only; no serving/re-hosting; gk116 unchanged.
+- Device checks (2026-12-16, emulator-5554): (a) Cold-title failover: Avatar Aang 980431 uncached real
+  flow PASS ttff 1535 ms (attempt0 vidfast-direct 1728x720, 0 incidents, run
+  check-cold-avatar-20261216-2047); `qa/app_flow.py` result_rows digit-title filter fixed so
+  "12 Angry Men" cards parse (test_nav 5 pass). 12 Angry Men 389 opened via query "Twelve Angry Men"
+  (no search-warm pre-mint) -> attempt0 cinesrc 1080p; picking 1080p on cold cinesrc revealed rescue
+  skip bug: `startVidfastSwitch` guard `streamCeiling >= height` now only for trigger=="proactive".
+  Rebuilt APK (gradle testReleaseUnitTest assembleRelease success) installed emulator only; rerun:
+  rescue fires -> `swap-mint asked=1080p top=2076p` -> `swap-handoff 1920x1080 instances=32
+  allowStandby=true` -> `standby rejected resolved=720p target=1080p - keeping current player` ->
+  `switch-failed reason=standby_rung_720 asked=1080` (emulator decoder can't decode vidfast
+  1996x1080; fail-closed; falls back to vixsrc 720). TV sign-off needed for committed 1080p rescue.
+  Also observed `qualityRung(2076)=1080` height-only bug aborting vidfast 2160 menu swap
+  (`vidfast_max_2076`); not fixed. (b) Standby ~2.6 s blackout trim: not measurable on emulator
+  (no committed standby swap; vidfast 1080/4K decode rejected). Code inspection points at
+  `NativePlayer` `seekTo(startPositionMs)` on adopted standby also; trim (skip seek for adoptedPlayer
+  + stamp/emit SwapTiming at onCommitted) left unimplemented pending TV verification. Emulator reset
+  to clean Home main; TV untouched gk116; new APK gk117 on emulator only.

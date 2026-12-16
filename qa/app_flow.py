@@ -182,7 +182,10 @@ def result_rows(xml: str) -> list[tuple[str, int | None, int, int]]:
             if n[0] < y and y - n[0] < 140
             and abs(n[1] - x) < 160
             and n[3].upper() not in side_menu
-            and not re.match(r"^\d", n[3])
+            # Exclude metadata lines (year/rating), not titles that START with a digit:
+            # "12 Angry Men" was dropped because of a bare ^\d filter (measured 2026-12-16).
+            and not re.match(r"^\d{4}\s*[\u00b7*]", n[3])
+            and not re.fullmatch(r"[\d.]+", n[3])
             and len(n[3]) > 3
         ]
         if above:

@@ -4139,9 +4139,12 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
             android.util.Log.i("IvriirDiag", "proactive skipped: user pinned below 2160")
             return
         }
-        // Defense in depth: swapping to a rung the current source already holds only costs the
-        // blackout (~2.6 s measured) and changes nothing.
-        if (streamCeiling >= height || qualityRung(streamCeiling) >= height) {
+        // Defense in depth: a PROACTIVE upgrade to a rung the current source already holds only
+        // costs the blackout and changes nothing. Do NOT apply this to an explicit rescue, watchdog
+        // or menu source switch: switching CDN at the SAME rung (cold cinesrc 1080 -> vidfast 1080)
+        // is the whole point. Measured 2026-12-16: a cold-cinesrc 1080p ask was skipped with
+        // "source already 1080p", the origin then errored and the viewer fell to vixsrc 720p.
+        if (trigger == "proactive" && (streamCeiling >= height || qualityRung(streamCeiling) >= height)) {
             android.util.Log.i(
                 "IvriirDiag",
                 "switch skipped: source already ${streamCeiling}p (target=${height}p)",
