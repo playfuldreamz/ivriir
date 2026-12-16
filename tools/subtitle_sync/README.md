@@ -109,6 +109,38 @@ slope `-19.05 ms/min`, residual p95 `16.1 ms`, matched `.976`, gate pass -> rewr
 -> pass 2 `+33.1 ms`, slope `+32.51 ms/min`, residual p95 `10.5 ms`, matched `.976`, gate pass
 (residual improved; 120 s slope is noisy, proxy only).
 
+## Independent ASR cross-check (faster-whisper, optional)
+
+```powershell
+& $py -m pip install -r tools/subtitle_sync/requirements-asr.txt
+& $py tools/subtitle_sync/asr_crosscheck.py --vtt track.vtt --audio audio.wav `
+    --max-seconds 120 --baseline qa/runs/subtitle-sync-embedded/eng/baseline.json `
+    --out qa/runs/subtitle-sync-embedded/asr-crosscheck/embedded-english.json
+```
+
+`asr_crosscheck.py` transcribes the same 16 kHz mono WAV with faster-whisper word timestamps
+(`tiny.en` default, CPU int8), matches cue text tokens to chronological ASR words near each cue,
+and reports `delta_ms = cue.start_ms - matched_word.start_ms` / implied correction to ADD to cues
+(`-median(delta)`), plus slope/residual and an optional comparison against a `baseline.json`.
+It strips `<i>` markup, bracketed/parenthesized sound descriptions and punctuation, skips speaker
+labels cleanly, and records skipped cues. Model cache lives under `qa/runs/whisper-models`
+(gitignored). This is a corroborating proxy anchor (ASR word boundaries are estimates), not human
+ground truth; slope/residual p95 is noisy on tiny.en/120 s clips.
+
+### ASR cross-check slice (Only Murders S3E1, 120 s, 2026-12-15/16 UTC)
+
+| Track | Cues | Matched | Median cue-word delta | Implied correction | VAD offset | Diff vs VAD |
+|---|---:|---:|---:|---:|---:|---:|
+| Embedded English | 41 | 39 (.951) | -153.0 ms | +153.0 ms | +112.4 ms | +40.6 ms |
+| Embedded English [CC] | 51 | 37 (.725) | -145.0 ms | +145.0 ms | +106.6 ms | +38.4 ms |
+| Side-loaded vidrift EN | 48 | 35 (.729) | -153.0 ms | +153.0 ms | +143.4 ms | +9.6 ms |
+| Embedded English (rewritten) | 41 | 38 (.927) | -57.0 ms | +57.0 ms | +33.1 ms | +23.9 ms |
+
+Median ASR and VAD estimates agree within ~10-41 ms on this slice, and the rewrite reduced the
+ASR-implied correction from +153 ms to +57 ms. Matched ratio is lower for SDH/CC tracks because
+sound descriptions and speaker labels do not correspond to spoken words; tiny.en slope/residual
+p95 (48-117 ms/min, ~700 ms) is noisy and should not be quoted as truth.
+
 ## Phase 0 limits (explicit)
 
 - The default canary loop automates only the side-loaded vidrift English track; embedded vixsrc

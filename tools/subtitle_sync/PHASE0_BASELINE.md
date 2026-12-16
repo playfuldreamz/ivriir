@@ -69,3 +69,16 @@ rewrite) run against the embedded Only Murders S3E1 120 s proxy slice: pass 1 of
 slope -19.05 ms/min, p95 16.1 ms -> corrected VTT (759/759 cues) -> pass 2 offset +33.1 ms, slope
 +32.51 ms/min, p95 10.5 ms, matched .976, gate pass. Residual improved; the 120 s slope estimate is
 noisy and this remains a self-consistency proxy, not labels. Offline only; no serving/re-hosting.
+
+
+## Independent ASR cross-check (faster-whisper tiny.en, 2026-12-15/16)
+
+`asr_crosscheck.py` (optional, `requirements-asr.txt`) transcribes the same 120 s Only Murders
+S3E1 audio with Whisper word timestamps and matches cue text tokens to spoken words:
+embedded English matched 39/41 (.951), median cue-word delta -153.0 ms, implied correction
++153.0 ms vs VAD +112.4 ms (diff +40.6 ms); embedded English [CC] matched 37/51 (.725),
+-145.0 ms -> +145.0 ms vs VAD +106.6 ms (diff +38.4 ms); side-loaded vidrift EN matched 35/48
+(.729), -153.0 ms -> +153.0 ms vs VAD +143.4 ms (diff +9.6 ms); embedded English rewritten
+matched 38/41 (.927), -57.0 ms -> +57.0 ms vs VAD pass2 +33.1 ms (diff +23.9 ms). Median
+agreement ~10-41 ms corroborates the VAD offset and the direction/magnitude of the rewrite;
+tiny.en slope/residual p95 is noisy and this is a proxy cross-check, not human ground truth.

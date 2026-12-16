@@ -610,3 +610,13 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   Only Murders S3E1 120 s: pass1 +112.4 ms/-19.05 ms/min p95 16.1 -> rewrite 759/759 cues ->
   pass2 +33.1 ms/+32.51 ms/min p95 10.5, matched .976, gate pass (proxy only, 120 s noise).
   Local-only; no artifact serving/re-hosting (accepted default).
+- Subtitle Phase 0 ASR cross-check (2026-12-15/16): new optional `tools/subtitle_sync/asr_crosscheck.py`
+  (faster-whisper 1.2.1 tiny.en CPU int8, `requirements-asr.txt`; word-timestamp cue-text token
+  matching, skipped-cue accounting, implied correction = -median(cue-word delta), slope/residual,
+  optional baseline.json diff) + `test_asr_crosscheck.py` 6 tests. pytest tools/subtitle_sync +
+  tools/probe/tests -> 84 passed, 1 skipped. Capability search "subtitle speech recognition whisper
+  asr alignment" -> NO MATCH (new script). Only Murders S3E1 120 s: embedded English matched
+  39/41 .951, median delta -153 ms -> implied +153 ms vs VAD +112.4 ms (diff +40.6); English [CC]
+  37/51 .725, -145 -> +145 vs VAD +106.6 (+38.4); vidrift EN 35/48 .729, -153 -> +153 vs VAD
+  +143.4 (+9.6); embedded rewritten 38/41 .927, -57 -> +57 vs VAD pass2 +33.1 (+23.9). Median
+  agreement 10-41 ms corroborates offset + rewrite; tiny.en slope/p95 noisy; proxy only, no labels.

@@ -1,0 +1,3 @@
+# Optional faster-whisper ASR cross-check (tools/subtitle_sync/asr_crosscheck.py).
+# Models are downloaded on first use into a gitignored cache (default qa/runs/whisper-models).
+faster-whisper>=1.2
