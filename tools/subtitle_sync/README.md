@@ -260,10 +260,11 @@ few-cue windows first (verified means score>=0.5 and cues>=4).
 Effect on real runs (`artifacts-phase2/`):
 - Only Murders S3E1 full English: robust +0% outliers, p95 93.5, gate pass -> verify **-4.2 ms**,
   p95 89.5, matched .996; CC: p95 102.0 pass -> verify **-3.7 ms**, p95 93.9, matched .974.
-- The Office S1E1 CC: 9/41 robust outliers (22% > 15%), inlier p95 172.2 ms (>150), gate fail
-  (untrimmed p95 1319.2) ? still rejected.
-- Interstellar full CC: 7/222 robust outliers (3.2%), inlier p95 164.4 ms (>150), gate fail ?
-  still rejected (untrimmed p95 206.7).
+- The Office S1E1 CC: with Viterbi local-lag stabilization (below), 4/40 robust outliers (10%,
+  within ratio) but inlier p95 **193.7 ms** (>150), untrimmed p95 352.0 -> gate fail; still
+  rejected.
+- Interstellar full CC: 4/221 robust outliers (1.8%), inlier p95 **168.4 ms** (>150), untrimmed
+  p95 186.3 -> gate fail; still rejected.
 - Matrix 120s CC: pass, verification offset -10.2 ms, p95 17.8 ms.
 
 ### Segmented-DP structural repair (`structural.py` + `artifact.py`)
@@ -286,10 +287,11 @@ manifest, and still runs the independent baseline verification + offset guard. S
 
 Live Phase 2 artifact results (`artifacts-phase2/`):
 - Only Murders full English/CC: pass via **affine** strategy (values above).
-- The Office S1E1 CC: structural DP found 2 segments (inlier p95 132.9, improvement .899) but
-  **outlier ratio .195 > .15 -> structural gate fail**, so the track stays **rejected** (`gate_fail`).
-- Interstellar full CC: structural DP found 2 segments but segment 0 p95 **156.6 > 150** ->
-  **rejected** (`gate_fail`); the marginal pass was prevented by the per-segment gate.
+- The Office S1E1 CC: structural DP found 2 segments but p95 **200.0 > 150** and segment 0 p95
+  **243.9 > 150** (improvement .432, outlier ratio .025) -> structural gate fail; track stays
+  **rejected** (`gate_fail`).
+- Interstellar full CC: structural DP found 2 segments but p95 **157.0 > 150**, segment 0 p95
+  **157.7 > 150**, improvement **.157 < .25** -> structural gate fail; **rejected** (`gate_fail`).
 - Matrix 120s CC: pass via affine (clip scope).
 
 ### Edition/transcript check (`asr_crosscheck.py`)
@@ -307,16 +309,33 @@ cases return `mismatch_suspected`; sound-only cues return `no_dialogue_text`.
 
 ### Per-title status + candidate strategy + backfill queue (`sweep.py`)
 
-`sweep.py --artifacts <dir> --out sweep.json` scans artifact manifests recursively, groups by
-content key (`vixsrc-<tmdb>-s<season>e<episode>`), ranks passing candidates by scope (full > clip),
-then role (embedded dialogue-only > embedded CC/SDH > side-loaded), then verification residual/
-offset, and selects a fallback when the preferred candidate fails. Unverified titles go to
-`backfill_queue` with candidate reasons and a `recommended_action`
-(`structural_dp_or_edition_review`, `acquire_dense_or_full_audio_and_retry`, ...). Live scan of
-`artifacts-phase2/` (`phase2-structural/sweep.json`): 4 titles, 5 candidates, **2 verified**
-(vixsrc-107113-s3e1 -> full English dialogue, CC alternative; vixsrc-603-s0e0 -> Matrix clip) and
-**2 unavailable queued** (vixsrc-157336-s0e0 Interstellar, vixsrc-2316-s1e1 The Office; both
-`structural_dp_or_edition_review` with their structural reasons). `test_sweep.py` 5 tests.
+`sweep.py --artifacts <dir> [--edition-dir <asr-json-dir>] --out sweep.json` scans artifact
+manifests recursively, groups by content key (`vixsrc-<tmdb>-s<season>e<episode>`), ranks passing
+candidates by scope (full > clip), then role (embedded dialogue-only > embedded CC/SDH >
+side-loaded), then verification residual/offset, and selects a fallback when the preferred
+candidate fails. `--edition-dir` indexes ASR JSON `edition` blocks by content key and attaches
+`edition_checks` / `edition_verdicts`; a `mismatch_suspected` verdict overrides the backfill action
+to `find_alternate_edition_candidate`. Unverified titles go to `backfill_queue` with candidate
+reasons and a `recommended_action` (`structural_dp_or_edition_review`,
+`acquire_dense_or_full_audio_and_retry`, ...). Live scan of `artifacts-phase2/` + edition JSONs
+(`phase2-structural/sweep.json`): 4 titles, 5 candidates, **2 verified** (vixsrc-107113-s3e1 ->
+full English dialogue, CC alternative, edition `match`; vixsrc-603-s0e0 -> Matrix clip) and **2
+unavailable queued** (vixsrc-157336-s0e0 Interstellar edition `partial`, vixsrc-2316-s1e1 The
+Office edition `match` -> timing/structure failure not edition; both
+`structural_dp_or_edition_review` with structural reasons). `test_sweep.py` 6 tests.
+
+### Viterbi local-lag stabilization (alias-resistant)
+
+Local window lag estimation now collects the top local maxima of the onset correlation curve
+(`_xcorr_peaks_ms`: max 6 peaks, >=20% of max, >=250 ms apart) and runs a Viterbi path
+(`stabilize_window_lags`) with emission = peak score and transition cost =
+`0.0005 * |delta offset_ms|`. An isolated periodic-dialogue alias (e.g. Office's ?1.3-1.5 s peaks)
+loses to continuity; a persistent structural shift is still followed because one transition cost is
+amortized over repeated windows. Windows record `n_peaks` and `ambiguous`; unit test
+`test_stabilize_window_lags_avoids_isolated_alias_and_follows_persistent_shift`. Effect: Office
+verified windows dropped from 45 to 40 but removed all ?1.5 s alias jumps (range -633..+465 ms),
+yet residual p95 is still 193.7 ms -> fail closed; Interstellar 221 verified, range -727..+399,
+p95 168.4 -> fail closed; Only Murders and Matrix results unchanged.
 
 ## Phase 0 limits (explicit)
 

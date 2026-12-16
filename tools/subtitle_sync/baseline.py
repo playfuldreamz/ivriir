@@ -219,21 +219,17 @@ def _onset_impulse(starts_ms: Iterable[float], n: int, frame_ms: int, sigma_fram
     return arr
 
 
-def _xcorr_lag_ms(
+def _xcorr_curve(
     speech_starts_ms: list[float],
     cue_starts_ms: list[float],
     duration_ms: float,
-    search_ms: int = 15000,
+    search_ms: int,
     frame_ms: int = 50,
     sigma_frames: float = 2.0,
-) -> tuple[Optional[float], float, int]:
-    """Estimate offset (ms) to ADD to cue times so cue onsets meet speech onsets.
-
-    Uses Gaussian-smoothed onset impulses. Returns (lag_ms, peak_score, n_pairs_hint).
-    Positive lag means cues were early; negative lag means cues were late.
-    """
+) -> tuple[Optional[np.ndarray], int]:
+    """Gaussian-smoothed onset cross-correlation curve over -search..+search ms."""
     if len(speech_starts_ms) < 2 or len(cue_starts_ms) < 2 or duration_ms <= 0:
-        return None, 0.0, 0
+        return None, 0
     n_t = int(math.ceil((duration_ms + search_ms * 2) / frame_ms)) + 16
     pad = int(math.ceil(search_ms / frame_ms)) + 4
     speech = _onset_impulse(speech_starts_ms, n_t, frame_ms, sigma_frames)
@@ -255,10 +251,11 @@ def _xcorr_lag_ms(
 
     search_frames = int(round(search_ms / frame_ms))
     vals = np.array([at(k) for k in range(-search_frames, search_frames + 1)])
-    idx = int(np.argmax(vals))
-    lag_frames = idx - search_frames
-    peak = float(vals[idx])
-    lag_ms = lag_frames * frame_ms
+    return vals, search_frames
+
+
+def _interp_lag_ms(vals: np.ndarray, idx: int, search_frames: int, frame_ms: int) -> float:
+    lag_ms = (idx - search_frames) * frame_ms
     if 0 < idx < len(vals) - 1:
         y0, y1, y2 = float(vals[idx - 1]), float(vals[idx]), float(vals[idx + 1])
         denom = y0 - 2 * y1 + y2
@@ -266,7 +263,135 @@ def _xcorr_lag_ms(
             delta = 0.5 * (y0 - y2) / denom
             if abs(delta) <= 0.5:
                 lag_ms += delta * frame_ms
-    return round(lag_ms, 1), round(peak, 3), len(cue_starts_ms)
+    return lag_ms
+
+
+def _xcorr_lag_ms(
+    speech_starts_ms: list[float],
+    cue_starts_ms: list[float],
+    duration_ms: float,
+    search_ms: int = 15000,
+    frame_ms: int = 50,
+    sigma_frames: float = 2.0,
+) -> tuple[Optional[float], float, int]:
+    """Estimate offset (ms) to ADD to cue times so cue onsets meet speech onsets.
+
+    Uses Gaussian-smoothed onset impulses. Returns (lag_ms, peak_score, n_pairs_hint).
+    Positive lag means cues were early; negative lag means cues were late.
+    """
+    vals, search_frames = _xcorr_curve(
+        speech_starts_ms, cue_starts_ms, duration_ms, search_ms, frame_ms, sigma_frames
+    )
+    if vals is None:
+        return None, 0.0, 0
+    idx = int(np.argmax(vals))
+    return round(_interp_lag_ms(vals, idx, search_frames, frame_ms), 1), round(float(vals[idx]), 3), len(cue_starts_ms)
+
+
+def _xcorr_peaks_ms(
+    speech_starts_ms: list[float],
+    cue_starts_ms: list[float],
+    duration_ms: float,
+    search_ms: int = 1500,
+    frame_ms: int = 50,
+    sigma_frames: float = 2.0,
+    max_peaks: int = 6,
+    min_sep_ms: float = 250.0,
+    min_rel: float = 0.20,
+) -> list[dict]:
+    """Top local maxima of the onset correlation curve (candidate lags for stabilization)."""
+    vals, search_frames = _xcorr_curve(
+        speech_starts_ms, cue_starts_ms, duration_ms, search_ms, frame_ms, sigma_frames
+    )
+    if vals is None:
+        return []
+    mx = float(vals.max())
+    if mx <= 0:
+        return []
+    cand: list[tuple[float, float]] = []
+    for i in range(1, len(vals) - 1):
+        if vals[i] >= vals[i - 1] and vals[i] >= vals[i + 1] and vals[i] >= min_rel * mx:
+            cand.append((_interp_lag_ms(vals, i, search_frames, frame_ms), float(vals[i])))
+    idx = int(np.argmax(vals))
+    best_lag = _interp_lag_ms(vals, idx, search_frames, frame_ms)
+    if not any(abs(best_lag - lag) < frame_ms for lag, _ in cand):
+        cand.append((best_lag, mx))
+    cand.sort(key=lambda x: -x[1])
+    chosen: list[dict] = []
+    for lag, score in cand:
+        if all(abs(lag - p["offset_ms"]) >= min_sep_ms for p in chosen):
+            chosen.append({"offset_ms": round(lag, 1), "score": round(score, 3)})
+            if len(chosen) >= max_peaks:
+                break
+    return chosen
+
+
+def stabilize_window_lags(
+    windows: list[dict],
+    jump_penalty_per_ms: float = 0.0005,
+) -> list[dict]:
+    """Viterbi-track local window lags across candidate peaks to avoid isolated aliases.
+
+    Emission reward = peak score; transition cost = jump_penalty_per_ms * |delta lag|.
+    A persistent structural shift is still followed (one transition cost vs repeated gain);
+    an isolated alias window is rejected unless its score gain exceeds the jump cost.
+    """
+    usable = [w for w in windows if w.get("peaks")]
+    if not usable:
+        return []
+    dp: list[list[float]] = []
+    prev: list[list[int]] = []
+    peaks0 = usable[0]["peaks"]
+    dp.append([-float(p["score"]) for p in peaks0])
+    prev.append([-1] * len(peaks0))
+    for wi in range(1, len(usable)):
+        peaks = usable[wi]["peaks"]
+        prev_peaks = usable[wi - 1]["peaks"]
+        cur: list[float] = []
+        pr: list[int] = []
+        for p in peaks:
+            best_cost = None
+            best_j = 0
+            for j, pp in enumerate(prev_peaks):
+                cost = (
+                    dp[wi - 1][j]
+                    - float(p["score"])
+                    + jump_penalty_per_ms * abs(float(p["offset_ms"]) - float(pp["offset_ms"]))
+                )
+                if best_cost is None or cost < best_cost:
+                    best_cost = cost
+                    best_j = j
+            cur.append(float(best_cost))
+            pr.append(best_j)
+        dp.append(cur)
+        prev.append(pr)
+    idx = int(np.argmin(dp[-1]))
+    out: list[dict] = []
+    selected: list[tuple[dict, dict, int]] = []
+    for wi in range(len(usable) - 1, -1, -1):
+        peaks = usable[wi]["peaks"]
+        selected.append((usable[wi], peaks[idx], idx))
+        idx = prev[wi][idx]
+    selected.reverse()
+    for w, peak, _chosen_idx in selected:
+        peaks = w["peaks"]
+        sel_lag = float(peak["offset_ms"])
+        sel_score = float(peak["score"])
+        ambiguous = any(
+            abs(float(p["offset_ms"]) - sel_lag) >= 300.0 and float(p["score"]) >= 0.85 * sel_score
+            for p in peaks
+        )
+        out.append(
+            {
+                "center_s": w["center_s"],
+                "offset_ms": peak["offset_ms"],
+                "score": peak["score"],
+                "cues": w["cues"],
+                "n_peaks": len(peaks),
+                "ambiguous": ambiguous,
+            }
+        )
+    return out
 
 
 def _linear_fit(x: list[float], y: list[float]) -> tuple[float, float]:
@@ -401,6 +526,10 @@ def analyze_alignment(
     min_window_cues: int = 4,
     outlier_cap_ms: float = 300.0,
     max_outlier_ratio: float = 0.15,
+    stabilize_lags: bool = True,
+    lag_jump_penalty_per_ms: float = 0.0005,
+    max_local_peaks: int = 6,
+    peak_min_sep_ms: float = 250.0,
 ) -> dict:
     """Measure global offset, affine slope, local residual spread and gate estimate."""
     # Only cues that start inside the analyzed clip can be compared to this audio window.
@@ -438,24 +567,29 @@ def analyze_alignment(
         w_cues = [c for c in cues if w_start <= c.start_ms < w_end]
         w_speech = [s for s in speech_segments if w_start <= s.start_ms < w_end]
         if len(w_cues) >= 3 and len(w_speech) >= 3:
-            local_off, local_peak, _ = _xcorr_lag_ms(
+            peaks = _xcorr_peaks_ms(
                 [float(s.start_ms - w_start) for s in w_speech],
                 [float(c.start_ms - w_start) for c in w_cues],
                 w_end - w_start,
                 # Narrow local search: a window should only need small drift/cut
                 # corrections; a wide search aliases on regularly spaced dialogue.
                 search_ms=min(search_ms, 1500),
+                max_peaks=max_local_peaks,
+                min_sep_ms=peak_min_sep_ms,
             )
-            if local_off is not None:
+            if peaks:
                 windows.append(
                     {
                         "center_s": round((w_start + w_end) / 2000.0, 1),
-                        "offset_ms": local_off,
-                        "score": local_peak,
+                        "offset_ms": peaks[0]["offset_ms"],
+                        "score": peaks[0]["score"],
                         "cues": len(w_cues),
+                        "peaks": peaks,
                     }
                 )
         t += stride
+    if stabilize_lags and windows:
+        windows = stabilize_window_lags(windows, jump_penalty_per_ms=lag_jump_penalty_per_ms)
     # Matched cue ratio: fraction of corrected cue intervals that overlap verified speech
     # (>=100 ms or 20% of the cue). Cue onsets need not coincide with VAD segment starts:
     # continuous dialogue is often one merged VAD segment and cues can begin mid-segment.

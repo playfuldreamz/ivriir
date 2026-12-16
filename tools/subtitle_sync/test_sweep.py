@@ -79,3 +79,32 @@ def test_insufficient_recommends_more_audio():
     manifests = [_manifest("vixsrc-157336-s0e0-english_cc.vtt", "rejected", reason="gate_insufficient")]
     q = sw.build_status(manifests)["backfill_queue"][0]
     assert q["recommended_action"] == "acquire_dense_or_full_audio_and_retry"
+
+def test_edition_checks_attach_and_mismatch_overrides_action():
+    manifests = [_manifest("vixsrc-2316-s1e1-english_cc.vtt", "rejected", reason="gate_fail")]
+    checks = [{
+        "content_key": "vixsrc-2316-s1e1", "vtt_name": "vixsrc-2316-s1e1-english_cc.vtt",
+        "verdict": "match", "token_match_ratio": 0.802, "matched_ratio_dialogue": 0.876,
+    }]
+    st = sw.build_status(manifests, edition_checks=checks)
+    q = st["backfill_queue"][0]
+    assert q["edition_verdicts"] == ["match"]
+    assert q["recommended_action"] == "structural_dp_or_edition_review"
+    bad = [{**checks[0], "verdict": "mismatch_suspected"}]
+    q2 = sw.build_status(manifests, edition_checks=bad)["backfill_queue"][0]
+    assert q2["recommended_action"] == "find_alternate_edition_candidate"
+
+def test_load_edition_checks_scans_and_indexes(tmp_path):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "x.json").write_text(
+        '{"vtt": "C:/x/vixsrc-2316-s1e1-english_cc.vtt", "asr": {"model": "tiny.en", "duration_s": 1400.5}, '
+        '"edition": {"verdict": "match", "token_match_ratio": 0.802, "matched_ratio_dialogue": 0.876, '
+        '"nearby_mismatch_share": 0.124, "asr_words_per_min": 125.9}}',
+        encoding="utf-8",
+    )
+    (tmp_path / "irrelevant.json").write_text('{"foo": 1}', encoding="utf-8")
+    checks = sw.load_edition_checks(tmp_path)
+    assert len(checks) == 1
+    c = checks[0]
+    assert c["content_key"] == "vixsrc-2316-s1e1" and c["verdict"] == "match"
+    assert c["token_match_ratio"] == 0.802 and c["model"] == "tiny.en"

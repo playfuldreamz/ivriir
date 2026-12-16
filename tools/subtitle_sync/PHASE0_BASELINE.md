@@ -237,3 +237,25 @@ unavailable titles queued with structural/edition review action. Live `sweep.jso
 2 unavailable queued (Interstellar, Office; structural_dp_or_edition_review). `test_sweep.py` 5.
 
 pytest tools/subtitle_sync + tools/probe/tests -> **106 passed, 1 skipped**.
+
+
+## 2026-12-16 ? Viterbi local-lag alias stabilization + edition-aware sweep
+
+- `baseline.py`: top local peaks per window (`_xcorr_peaks_ms`, max 6, >=20% of max, >=250 ms
+  apart) + Viterbi `stabilize_window_lags` (emission peak score, transition 0.0005/ms); windows
+  record `n_peaks`/`ambiguous`. Unit test avoids isolated alias (1200 vs 100) and follows persistent
+  shift (100 -> 700). Effect on canonical `artifacts-phase2` refresh: Only Murders full English/CC
+  unchanged pass (verify -4.2/p95 89.5; -3.7/93.9); Matrix pass (-10.2/17.8); Office verified 40
+  windows range -632.9..465.0, robust intercept -336.9, slope +30.0, inlier p95 193.7 (outliers
+  4/40 .10, all p95 352.0), gate fail; structural 2 segs p95 200.0, segment 0 p95 243.9,
+  improvement .432, outlier .025 -> rejected p95; Interstellar 221 windows, intercept 118.0, slope
+  -0.69, inlier p95 168.4 (outliers 4/221 .018, all 186.3), gate fail; structural p95 157.0,
+  segment 0 157.7, improvement .157 -> rejected p95/improvement. Both full titles remain
+  fail-closed but now fail on genuine residual scatter rather than alias jumps.
+- `sweep.py --edition-dir`: indexes ASR JSON edition blocks by content key, attaches
+  `edition_checks`/`edition_verdicts`, mismatch_suspected -> `find_alternate_edition_candidate`.
+  Live refreshed `phase2-structural/sweep.json`: 4 titles/5 candidates -> 2 verified (Only
+  Murders S3E1 chosen full English dialogue + CC alt, edition match; Matrix clip), 2 queued
+  (Interstellar edition partial, Office edition match; structural_dp_or_edition_review).
+  Tests `test_sweep.py` 6 (added load_edition_checks).
+- pytest tools/subtitle_sync + tools/probe/tests -> **109 passed, 1 skipped**.

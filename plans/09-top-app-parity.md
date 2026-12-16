@@ -707,3 +707,18 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   full English verify -4.2 ms/p95 89.5, CC verify -3.7/p95 93.9; Office/Interstellar rejected
   gate_fail with structural details; Matrix pass. pytest tools/subtitle_sync + tools/probe/tests
   -> 106 passed, 1 skipped. Offline only; no serving/re-hosting; app/TV gk116 unchanged.
+- Subtitle Phase 2 follow-up (2026-12-16): user "go on" -> alias-resistant local lag estimation +
+  edition-aware queue. (a) `baseline.py`: `_xcorr_peaks_ms` (top 6 local peaks >=20% max >=250ms
+  apart) + Viterbi `stabilize_window_lags` (emission peak score, transition 0.0005*abs(delta_ms));
+  windows n_peaks/ambiguous; test avoids 1200 alias/follows 100->700 shift. Refreshed
+  artifacts-phase2: Only Murders full English/CC pass unchanged; Matrix pass; Office 40 verified
+  range -633..+465 robust p95 193.7 (outliers 4/40 .10, all 352.0) gate fail; structural p95
+  200.0/segment0 243.9/improvement .432/outlier .025 -> rejected p95; Interstellar 221 verified
+  robust p95 168.4 (outliers 4/221 .018, all 186.3) fail; structural p95 157.0/segment0 157.7/
+  improvement .157 -> rejected p95+improvement; both remain fail-closed without alias jumps.
+  (b) `sweep.py --edition-dir` loads ASR edition JSONs by content key, attaches edition_checks/
+  verdicts, mismatch overrides action find_alternate_edition_candidate; live sweep 4 titles/5
+  candidates -> 2 verified (Only Murders S3E1 English full + CC alt edition match; Matrix clip),
+  2 queued (Interstellar partial; Office match -> timing/structure failure);
+  test_sweep.py 6. pytest tools/subtitle_sync + tools/probe/tests -> 109 passed, 1 skipped.
+  Offline only; no serving/re-hosting; gk116 unchanged.

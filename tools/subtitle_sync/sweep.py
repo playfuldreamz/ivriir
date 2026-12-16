@@ -90,11 +90,46 @@ def recommended_action(failures: list[dict[str, Any]]) -> str:
     return "manual_review"
 
 
-def build_status(manifests: list[dict[str, Any]]) -> dict[str, Any]:
+def load_edition_checks(root: Path) -> list[dict[str, Any]]:
+    """Scan ASR JSON outputs containing an `edition` block and index them by content key."""
+    out: list[dict[str, Any]] = []
+    for path in sorted(root.rglob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("edition"), dict) or "vtt" not in data:
+            continue
+        vtt_name = Path(str(data.get("vtt"))).name
+        e = data["edition"]
+        out.append(
+            {
+                "content_key": content_key_from_name(vtt_name),
+                "vtt_name": vtt_name,
+                "json": str(path),
+                "model": (data.get("asr") or {}).get("model"),
+                "duration_s": (data.get("asr") or {}).get("duration_s"),
+                "verdict": e.get("verdict"),
+                "token_match_ratio": e.get("token_match_ratio"),
+                "matched_ratio_dialogue": e.get("matched_ratio_dialogue"),
+                "nearby_mismatch_share": e.get("nearby_mismatch_share"),
+                "asr_words_per_min": e.get("asr_words_per_min"),
+            }
+        )
+    return out
+
+
+def build_status(
+    manifests: list[dict[str, Any]],
+    edition_checks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     groups: dict[str, list[dict[str, Any]]] = {}
     for m in manifests:
         key = content_key_from_name(((m.get("inputs") or {}).get("vtt_name")) or m.get("title", ""))
         groups.setdefault(key, []).append(m)
+    editions_by_key: dict[str, list[dict[str, Any]]] = {}
+    for e in edition_checks or []:
+        editions_by_key.setdefault(e.get("content_key", "unknown"), []).append(e)
 
     titles: dict[str, Any] = {}
     queue: list[dict[str, Any]] = []
@@ -104,6 +139,7 @@ def build_status(manifests: list[dict[str, Any]]) -> dict[str, Any]:
         failed = [m for m in items if m not in passed]
         passed_sorted = sorted(passed, key=candidate_rank)
         summaries = [_candidate_summary(m) for m in sorted(items, key=candidate_rank)]
+        checks = editions_by_key.get(key, [])
         if passed_sorted:
             chosen = passed_sorted[0]
             titles[key] = {
@@ -111,13 +147,20 @@ def build_status(manifests: list[dict[str, Any]]) -> dict[str, Any]:
                 "chosen": _candidate_summary(chosen),
                 "alternatives": [_candidate_summary(m) for m in passed_sorted[1:]],
                 "rejected_candidates": [_candidate_summary(m) for m in failed],
+                "edition_checks": checks,
             }
         else:
+            action = recommended_action(summaries)
+            verdicts = [c.get("verdict") for c in checks]
+            if "mismatch_suspected" in verdicts:
+                action = "find_alternate_edition_candidate"
             entry = {
                 "content_key": key,
                 "status": "unavailable",
                 "reason": "all_candidates_rejected" if items else "no_candidates",
-                "recommended_action": recommended_action(summaries),
+                "recommended_action": action,
+                "edition_verdicts": verdicts,
+                "edition_checks": checks,
                 "candidates": summaries,
             }
             titles[key] = entry
@@ -151,10 +194,12 @@ def load_manifests(root: Path) -> list[dict[str, Any]]:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Build per-title subtitle status + backfill queue from manifests")
     ap.add_argument("--artifacts", required=True, help="directory scanned recursively for manifest.json")
+    ap.add_argument("--edition-dir", default="", help="optional directory of ASR edition-check JSON outputs")
     ap.add_argument("--out", required=True, help="output sweep JSON path")
     args = ap.parse_args(argv)
     manifests = load_manifests(Path(args.artifacts))
-    status = build_status(manifests)
+    checks = load_edition_checks(Path(args.edition_dir)) if args.edition_dir else []
+    status = build_status(manifests, edition_checks=checks)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(status, indent=2), encoding="utf-8")

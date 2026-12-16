@@ -250,3 +250,20 @@ def test_fit_windows_robust_low_outlier_ratio_not_exceeded():
     assert fit["outlier_count"] == 1
     assert abs(fit["outlier_ratio"] - 0.05) < 1e-9
     assert fit["outlier_ratio_exceeded"] is False
+
+def test_stabilize_window_lags_avoids_isolated_alias_and_follows_persistent_shift():
+    ws = []
+    for i in range(3):
+        ws.append({"center_s": 30 * (i + 1), "cues": 10, "peaks": [{"offset_ms": 100.0, "score": 1.0}]})
+    # persistent structural step to +700
+    for i in range(3):
+        ws.append({"center_s": 30 * (i + 4), "cues": 10, "peaks": [{"offset_ms": 700.0, "score": 1.0}, {"offset_ms": 100.0, "score": 0.2}]})
+    out = base.stabilize_window_lags(ws, jump_penalty_per_ms=0.0005)
+    assert [w["offset_ms"] for w in out] == [100.0, 100.0, 100.0, 700.0, 700.0, 700.0]
+
+    alias = [dict(w, peaks=[{"offset_ms": 1200.0, "score": 1.1}]) for w in ws[:3]]
+    ws2 = [dict(w) for w in ws]
+    ws2[1] = dict(ws2[1], peaks=[{"offset_ms": 1200.0, "score": 1.15}, {"offset_ms": 100.0, "score": 1.0}])
+    out2 = base.stabilize_window_lags(ws2, jump_penalty_per_ms=0.0005)
+    assert out2[1]["offset_ms"] == 100.0
+    assert out2[1]["n_peaks"] == 2 and out2[1]["ambiguous"] is True
