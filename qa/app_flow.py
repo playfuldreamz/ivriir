@@ -32,6 +32,10 @@ OCR = os.path.join(ROOT, "qa", "ocr.ps1")
 
 ENGINE = "https://ivriir-engine.oboseuwadiale.workers.dev"
 
+# --keep-data: TV-safe signoff mode. Skips the pm clear that wipes living-room profiles and
+# Continue Watching; the real Home/Search/Detail/PLAY flow and every verifier assertion stay.
+KEEP_DATA = False
+
 
 def engine_get(path: str) -> dict:
     from curl_cffi import requests as crequests
@@ -451,8 +455,12 @@ def launch_search(r: Runner) -> None:
     r.adb("shell", "am", "force-stop", "com.ivriir.tv")
     # Deterministic clean state: the Search field persists its query in app prefs, and clearing
     # it through key events proved unreliable on this TV (queries accumulated: "dune...8hr8h").
-    # pm clear guarantees an empty field; it also resets Continue Watching, which is fine for QA.
-    r.adb("shell", "pm", "clear", "com.ivriir.tv")
+    # pm clear guarantees an empty field; it also resets Continue Watching, which is fine for
+    # emulator QA but NOT for living-room TV signoff (use --keep-data there).
+    if not KEEP_DATA:
+        r.adb("shell", "pm", "clear", "com.ivriir.tv")
+    else:
+        r.log.append("keep-data: skipped pm clear (living-room profile/Continue preserved)")
     r.adb("shell", "logcat", "-c")
     # `--es screen search` is not a title deep link: the app's own Search screen is opened and the
     # query is typed into the real field, exactly like a user.
@@ -1027,12 +1035,16 @@ def main(argv: list[str]) -> int:
                     help="pick a title the engine has NOT resolved (request-queue path)")
     ap.add_argument("--no-switch", action="store_true",
                     help="obs mode: play and DO NOT touch the quality rail (auto-upgrade proof)")
+    ap.add_argument("--keep-data", action="store_true",
+                    help="TV-safe: skip pm clear (keep living-room profiles/Continue); real flow still enforced")
     ap.add_argument("--visual", action="store_true",
                     help="6-step screenshot-gated flow: ~45-75 s per title")
     ap.add_argument("--allow-short", action="store_true",
                     help="iteration only: <300 s soak is NOT acceptance-grade")
     ap.add_argument("--out", default=os.path.join(ROOT, "qa", "runs", time.strftime("%Y%m%d-%H%M%S")))
     args = ap.parse_args(argv)
+    global KEEP_DATA
+    KEEP_DATA = bool(args.keep_data)
 
     # MACHINE GATE: even if the agent skipped qa/README.md, the grid model must be proven before a
     # single key reaches the TV (a wrong model presses ENTER on the wrong card).
@@ -1209,10 +1221,13 @@ def main(argv: list[str]) -> int:
         except Exception:  # noqa: BLE001
             pass
 
-    try:
-        reset_quality(r)
-    except Exception:  # noqa: BLE001
-        pass
+    if not args.keep_data:
+        try:
+            reset_quality(r)
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        r.log.append("keep-data: left quality preference untouched (no Auto teardown)")
     release_lock()
     report["log"] = r.log
     report["launch"] = r.launch_cmd

@@ -39,7 +39,14 @@ python qa/app_flow.py --serial <ip>:5555 --soak-seconds 300 --prefer-4k --out qa
 
 # a specific title while debugging
 python qa/app_flow.py --serial <ip>:5555 --soak-seconds 60 --title Gallerist --allow-short
+
+# living-room TV signoff without wiping profile/Continue (skips pm clear + Auto teardown)
+python qa/app_flow.py --serial 192.168.1.195:5555 --title "Bad Day" --prefer-4k --keep-data --soak-seconds 300
 ```
+
+`--keep-data` is the TV-safe mode: it still opens the app's own Search screen and runs the full real
+flow, and every `verify_run.py` assertion applies. `verify_run.py` accepts a 4K decode when either
+width >= 3840 or height >= 2160 (native 3840x2160 and cinema 3840x1600/3840x2076).
 
 Then, always:
 

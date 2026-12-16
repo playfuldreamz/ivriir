@@ -79,15 +79,18 @@ def main(argv: list[str]) -> int:
     # 4. quality proven from decode, not claimed
     tail = " ".join(soak.get("tail") or [])
     m = re.search(r"rend=(\d+)x(\d+)", tail)
+    final_w = int(m.group(1)) if m else None
     final_h = int(m.group(2)) if m else None
+    # 4K is width OR height: native 3840x2160 and cinema 3840x1600/3840x2076 are both 4K.
+    final_is_4k = bool(final_w is not None and final_h is not None and (final_w >= 3840 or final_h >= 2160))
     verdicts: list[dict] = []
     for key in ("switch", "switch_down", "switch_up"):
         s = r.get(key)
         if isinstance(s, dict):
             verdicts.append(s)
     if args.get("prefer_4k"):
-        if final_h != 2160 and not any(s.get("rend") == 2160 or s.get("want") == 2160 for s in verdicts):
-            v.append(f"4K run but decode was {final_h}p and no switch reached 2160")
+        if not final_is_4k and not any(s.get("rend") == 2160 or s.get("want") == 2160 for s in verdicts):
+            v.append(f"4K run but decode was {final_w}x{final_h} and no switch reached 2160")
     elif final_h is None:
         v.append("no player line with rend= in the soak tail; quality not proven")
 
