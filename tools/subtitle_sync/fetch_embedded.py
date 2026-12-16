@@ -71,6 +71,10 @@ def fetch_and_analyze(args: argparse.Namespace) -> int:
     for m in subs:
         name = m.get("NAME", "sub").strip()
         slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "sub"
+        lang = (m.get("LANGUAGE") or "").lower()
+        is_en = lang.startswith("en") or name.lower().startswith("english")
+        if not args.all_langs and not is_en:
+            continue
         uri = m.get("URI") or ""
         if not uri:
             continue
@@ -90,8 +94,6 @@ def fetch_and_analyze(args: argparse.Namespace) -> int:
             continue
         fname = f"vixsrc-{args.tmdb}-s{args.season}e{args.episode}-{slug}.vtt"
         (tracks / fname).write_bytes(vr.content)
-        lang = (m.get("LANGUAGE") or "").lower()
-        is_en = lang.startswith("en") or name.lower().startswith("english")
         saved.append({"name": name, "slug": slug, "lang": lang, "path": str(tracks / fname), "en": is_en})
         print(f"vtt {name} status=200 bytes={len(vr.content)} en={is_en}")
 
@@ -169,6 +171,7 @@ def main(argv=None) -> int:
     ap.add_argument("--audio-seconds", type=float, default=120.0)
     ap.add_argument("--window-seconds", type=float, default=60.0)
     ap.add_argument("--search-ms", type=int, default=15000)
+    ap.add_argument("--all-langs", action="store_true", help="also download non-English subtitle renditions")
     ap.add_argument("--no-analyze", action="store_true")
     args = ap.parse_args(argv)
     return fetch_and_analyze(args)

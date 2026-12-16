@@ -82,3 +82,26 @@ embedded English matched 39/41 (.951), median cue-word delta -153.0 ms, implied 
 matched 38/41 (.927), -57.0 ms -> +57.0 ms vs VAD pass2 +33.1 ms (diff +23.9 ms). Median
 agreement ~10-41 ms corroborates the VAD offset and the direction/magnitude of the rewrite;
 tiny.en slope/residual p95 is noisy and this is a proxy cross-check, not human ground truth.
+
+
+## 300 s embedded slice + movie slices + ASR rewrite check (2026-12-16)
+
+Only Murders S3E1 300 s embedded vixsrc proxy (English-only fetch default; 2 renditions):
+- Embedded English: 95 cues, offset +86.0 ms, slope -6.75 ms/min, residual p95 107.7 ms, matched
+  1.000, gate pass. ASR tiny.en: 91/95 matched (.958), median delta -102.0 ms -> implied +102.0 ms
+  vs VAD +86.0 ms (diff +16.0 ms); implied slope -5.36 vs -6.75 ms/min (diff +1.39).
+- Embedded English [CC]: 113 cues, offset +81.6 ms, slope -5.73 ms/min, residual p95 94.4 ms,
+  matched .973, gate pass. ASR: 90/113 (.796), -99.0 ms -> +99.0 ms vs VAD +81.6 ms (diff
+  +17.4 ms); slope -13.25 vs -5.73 (diff -7.52).
+- Rewrite loop English: pass1 +86.0 ms/-6.75/p95 107.7 -> corrected VTT 759/759 cues -> pass2
+  +18.0 ms/-2.39/p95 99.5, matched 1.000, pass. ASR rewritten: 86/95 (.905), median delta
+  -16.5 ms -> implied +16.5 ms vs VAD +18.0 ms (diff -1.5 ms).
+
+Movies 120 s embedded vixsrc English [CC] (only English rendition on both; Interstellar master
+exposed 30 total tracks, Matrix 3):
+- Interstellar 157336: 14 cues, +38.2 ms, slope -153.37 ms/min (3 windows, noisy), p95 28.9 ms,
+  matched .929, gate pass; ASR sparse/weak (8/14 .571, implied +112.5 ms, diff +74.3 ms; 71 ASR
+  words in 120 s).
+- The Matrix 603: 22 cues, +358.7 ms, slope -918.16 ms/min, p95 584.0 ms, matched 1.000, gate
+  FAIL; ASR 14/22 .636, implied +459.5 ms (diff +100.8 ms) -> embedded renditions are candidates,
+  not automatically trusted; gating still required.

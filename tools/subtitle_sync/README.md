@@ -88,6 +88,26 @@ Caveats: 120 s only; last window has low cue count/sparse score; positive offset
 segment-onset vs cue-start convention and may include a constant ~100 ms detector bias; this is
 a proxy reference slice, not human-labelled ground truth. Full-episode/labels remain open.
 
+### Embedded proxy slice, 300 s (Only Murders S3E1, 2026-12-15/16 UTC)
+
+| Track | Cues in clip | Offset (add to cues) | Slope ms/min | Local residual p95 | Matched cues | Gate estimate |
+|---|---:|---:|---:|---:|---:|---|
+| Embedded English (dialogue) | 95 | +86.0 ms | -6.75 | 107.7 ms | 1.000 | pass |
+| Embedded English [CC] | 113 | +81.6 ms | -5.73 | 94.4 ms | 0.973 | pass |
+
+Longer slice stabilizes the offset (~+82-86 ms) and slope (~-6 ms/min) vs the 120 s numbers;
+rewrite loop on English: pass1 +86.0 ms / -6.75 ms/min / p95 107.7 -> corrected 759/759 cues ->
+pass2 +18.0 ms / -2.39 ms/min / p95 99.5, matched 1.000, pass.
+
+`fetch_embedded.py` now downloads English renditions by default (pass `--all-langs` to fetch other
+languages; Interstellar 157336 exposed 30 subtitle tracks, Matrix 603 exposed 3, of which English
+[CC] was the only English rendition on both). Movie 120 s embedded English [CC] slices:
+Interstellar 14 cues, offset +38.2 ms, slope -153.37 ms/min (3 windows, noisy), residual p95
+28.9 ms, matched .929, gate pass (ASR sparse/weak: 8/14 matched, implied +112.5 ms, +74.3 ms diff;
+71 ASR words in 120 s); The Matrix 22 cues, +358.7 ms, slope -918.16 ms/min, residual p95 584.0 ms,
+matched 1.000, **gate fail** (ASR 14/22 matched, implied +459.5 ms, +100.8 ms diff) -> embedded
+renditions are candidates, not automatically trusted; gating still required.
+
 ## Offline VTT normaliser + affine rewrite (Phase 1 groundwork)
 
 ```powershell
@@ -127,27 +147,35 @@ labels cleanly, and records skipped cues. Model cache lives under `qa/runs/whisp
 (gitignored). This is a corroborating proxy anchor (ASR word boundaries are estimates), not human
 ground truth; slope/residual p95 is noisy on tiny.en/120 s clips.
 
-### ASR cross-check slice (Only Murders S3E1, 120 s, 2026-12-15/16 UTC)
+### ASR cross-check slices (faster-whisper tiny.en, 2026-12-15/16 UTC)
 
-| Track | Cues | Matched | Median cue-word delta | Implied correction | VAD offset | Diff vs VAD |
+| Slice / track | Cues | Matched | Median cue-word delta | Implied correction | VAD offset | Diff vs VAD |
 |---|---:|---:|---:|---:|---:|---:|
-| Embedded English | 41 | 39 (.951) | -153.0 ms | +153.0 ms | +112.4 ms | +40.6 ms |
-| Embedded English [CC] | 51 | 37 (.725) | -145.0 ms | +145.0 ms | +106.6 ms | +38.4 ms |
-| Side-loaded vidrift EN | 48 | 35 (.729) | -153.0 ms | +153.0 ms | +143.4 ms | +9.6 ms |
-| Embedded English (rewritten) | 41 | 38 (.927) | -57.0 ms | +57.0 ms | +33.1 ms | +23.9 ms |
+| Only Murders S3E1 300s English | 95 | 91 (.958) | -102.0 ms | +102.0 ms | +86.0 ms | +16.0 ms |
+| Only Murders S3E1 300s English [CC] | 113 | 90 (.796) | -99.0 ms | +99.0 ms | +81.6 ms | +17.4 ms |
+| Only Murders S3E1 300s English (rewritten) | 95 | 86 (.905) | -16.5 ms | +16.5 ms | +18.0 ms | -1.5 ms |
+| Only Murders S3E1 120s English | 41 | 39 (.951) | -153.0 ms | +153.0 ms | +112.4 ms | +40.6 ms |
+| Only Murders S3E1 120s English [CC] | 51 | 37 (.725) | -145.0 ms | +145.0 ms | +106.6 ms | +38.4 ms |
+| Only Murders S3E1 120s vidrift EN | 48 | 35 (.729) | -153.0 ms | +153.0 ms | +143.4 ms | +9.6 ms |
+| Only Murders S3E1 120s English (rewritten) | 41 | 38 (.927) | -57.0 ms | +57.0 ms | +33.1 ms | +23.9 ms |
+| Interstellar 157336 120s English [CC] | 14 | 8 (.571) | -112.5 ms | +112.5 ms | +38.2 ms | +74.3 ms |
+| The Matrix 603 120s English [CC] | 22 | 14 (.636) | -459.5 ms | +459.5 ms | +358.7 ms | +100.8 ms |
 
-Median ASR and VAD estimates agree within ~10-41 ms on this slice, and the rewrite reduced the
-ASR-implied correction from +153 ms to +57 ms. Matched ratio is lower for SDH/CC tracks because
-sound descriptions and speaker labels do not correspond to spoken words; tiny.en slope/residual
-p95 (48-117 ms/min, ~700 ms) is noisy and should not be quoted as truth.
+Longer 300 s slice tightens median ASR/VAD agreement to ~16-17 ms and the rewritten English track
+to ~1.5 ms (implied correction cut from +102 to +16.5 ms). Matched ratio is lower for SDH/CC
+tracks because sound descriptions and speaker labels do not correspond to spoken words; tiny.en
+slope and residual p95 remain noisy (outliers) and should not be quoted as truth. Interstellar was
+sparse (71 ASR words in 120 s) and ASR weak; Matrix 120 s embedded [CC] **failed** both VAD
+(residual p95 584 ms, gate fail) and ASR (+459.5 ms) ? embedded renditions are candidates, not
+automatically trusted tracks.
 
 ## Phase 0 limits (explicit)
 
 - The default canary loop automates only the side-loaded vidrift English track; embedded vixsrc
-  renditions can be analyzed offline via `--vtt`/`--audio` but are not auto-captured yet. vixsrc's embedded renditions
-  (dialogue-only / CC / forced) are device-minted with an IP-bound short-lived token, so the
-  engine/host cannot fetch them; they need a device-mint hook or offline VTT/audio inputs
-  (Phase 0/1). Until then this baseline covers one of the three candidate classes.
+  renditions are captured separately by `fetch_embedded.py` (host-side vixsrc mint via
+  `tools/probe/backends.py`; English-only by default, `--all-langs` optional) or analyzed offline
+  via `--vtt`/`--audio`. In production the device mints its own IP-bound token; engine-side
+  gating still needs its own mint or a device path.
 - Local clips (`--max-seconds`) test the alignment estimator end-to-end quickly; full-runtime
   baselines need `--max-seconds 0` and longer wall time.
 - The estimator reports *self-consistency residual*, not true onset error; human-labelled

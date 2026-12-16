@@ -620,3 +620,16 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   37/51 .725, -145 -> +145 vs VAD +106.6 (+38.4); vidrift EN 35/48 .729, -153 -> +153 vs VAD
   +143.4 (+9.6); embedded rewritten 38/41 .927, -57 -> +57 vs VAD pass2 +33.1 (+23.9). Median
   agreement 10-41 ms corroborates offset + rewrite; tiny.en slope/p95 noisy; proxy only, no labels.
+- Subtitle embedded/ASR breadth (2026-12-16): `fetch_embedded.py` defaults to English-only
+  renditions (new `--all-langs` for others; avoids fetching 30 movie tracks). 300 s Only Murders
+  S3E1 embedded English: 95 cues, +86.0 ms, slope -6.75 ms/min, p95 107.7, matched 1.000, pass;
+  English [CC]: 113 cues, +81.6 ms, -5.73, p95 94.4, matched .973, pass. Rewrite loop English:
+  pass1 +86.0/-6.75/p95 107.7 -> corrected 759/759 cues -> pass2 +18.0/-2.39/p95 99.5, matched
+  1.000, pass. ASR tiny.en 300 s: English 91/95 .958 implied +102.0 vs VAD +86.0 (diff +16.0),
+  slope -5.36 vs -6.75 (diff +1.39); CC 90/113 .796 implied +99.0 vs VAD +81.6 (+17.4), slope
+  -13.25 vs -5.73; rewritten English 86/95 .905 implied +16.5 vs VAD +18.0 (diff -1.5). Movie
+  120 s embedded English [CC]: Interstellar 157336 14 cues +38.2/p95 28.9/matched .929 pass (ASR
+  sparse 8/14 .571 implied +112.5 diff +74.3, 71 words); Matrix 603 22 cues +358.7/p95 584.0/
+  matched 1.0 GATE FAIL, ASR 14/22 .636 implied +459.5 diff +100.8 -> embedded renditions are
+  candidates, gating required. Proxy/self-consistency + tiny.en ASR only, not human labels;
+  slope/p95 noisy on short slices; no serving/re-hosting.
