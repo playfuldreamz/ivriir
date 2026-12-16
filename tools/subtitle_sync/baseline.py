@@ -293,8 +293,8 @@ def _xcorr_peaks_ms(
     cue_starts_ms: list[float],
     duration_ms: float,
     search_ms: int = 1500,
-    frame_ms: int = 50,
-    sigma_frames: float = 2.0,
+    frame_ms: int = 30,
+    sigma_frames: float = 2.5,
     max_peaks: int = 6,
     min_sep_ms: float = 250.0,
     min_rel: float = 0.20,
@@ -450,6 +450,7 @@ def fit_windows(
     verified_windows: list[dict],
     outlier_cap_ms: float = 300.0,
     max_outlier_ratio: float = 0.15,
+    max_piecewise_gap_s: float = 120.0,
 ) -> dict:
     """Robust affine fit + residual/piecewise metrics over verified local windows.
 
@@ -493,11 +494,21 @@ def fit_windows(
                 {**verified_windows[int(i)], "residual_ms": round(float(res_all[int(i)]), 1), "reason": "robust_outlier"}
             )
         ys_in = ys[idx].tolist()
-        jumps = [abs(ys_in[i] - ys_in[i - 1]) for i in range(1, len(ys_in))]
-        res_global = [abs(y - ys_in[0]) for y in ys_in]
-        if len(inliers) >= 3 and (max(res_global) > 300.0 or (jumps and max(jumps) > 300.0)):
-            if residual_max > 200.0 or (jumps and max(jumps) > 300.0):
-                piecewise = True
+        centers_in = [float(verified_windows[i]["center_s"]) for i in idx]
+        # A jump only indicates a structural break if the windows are time-adjacent; a long
+        # gap means unverified/low-confidence windows between them (e.g. music/space scenes),
+        # not an abrupt edit.
+        jumps = [
+            abs(ys_in[i] - ys_in[i - 1])
+            for i in range(1, len(ys_in))
+            if (centers_in[i] - centers_in[i - 1]) <= max_piecewise_gap_s
+        ]
+        # An abrupt edit shows as a >300 ms jump between time-adjacent windows (or a
+        # >300 ms residual against the affine model, which already fails the max gate).
+        piecewise = bool(
+            len(inliers) >= 3
+            and ((jumps and max(jumps) > 300.0) or residual_max > 300.0)
+        )
     outlier_ratio = len(robust_outliers) / n if n else 0.0
     return {
         "intercept": intercept,

@@ -722,3 +722,18 @@ no unlabeled icon-only controls; visual pass shows no clipping at the largest te
   2 queued (Interstellar partial; Office match -> timing/structure failure);
   test_sweep.py 6. pytest tools/subtitle_sync + tools/probe/tests -> 109 passed, 1 skipped.
   Offline only; no serving/re-hosting; gk116 unchanged.
+- Subtitle Phase 2 residual-scatter diagnosis (2026-12-16): user "go on" -> finer resolution + gap
+  aware piecewise. Tested window widths 45..300 s (Office/Interstellar fail short 45-180 s; Office
+  only passes 240 s+ -> keep 60 s per plan <=2 min) and frame/sigma grid (30 ms/2.5 best calibrated;
+  30/3.0 dropped synthetic score below .5). baseline local peaks default frame_ms=30 sigma=2.5;
+  fit_windows piecewise now only time-adjacent jumps <=120 s >300 ms or residual_max >300 ms
+  (removed res_global>300 & residual_max>200 rule; new gap-jump test). Synthetic artifact test
+  offset tolerance 15 ms. Current artifacts-phase2: Only Murders full English verify -1.9/p95
+  84.6/.996, CC -2.1/101.0/.974; **Interstellar full CC PASS affine** analysis +63.7/intercept
+  +118.7/slope -0.67/p95 139.7/max 256.8/matched .976/189 verified/0 outliers -> rewrite 2102 cues
+  -> verify -6.9/+0.02/p95 137.3/max 274.8/.976 pass (ASR full proxy weak matched .467; 120s
+  edition partial); Office rejected gate_fail p95 208.8/max 219.7/34 verified/1 outlier, structural
+  no split; Matrix clip pass verify -5.3/p95 0.0. Sweep: 3 verified (Only Murders S3E1 English full
+  + CC alt; Interstellar full CC; Matrix clip), 1 queued (Office edition match
+  structural_dp_or_edition_review). pytest tools/subtitle_sync + tools/probe/tests -> 110 passed,
+  1 skipped. Offline only; no serving/re-hosting; gk116 unchanged.

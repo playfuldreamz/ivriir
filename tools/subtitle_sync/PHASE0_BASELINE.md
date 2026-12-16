@@ -259,3 +259,26 @@ pytest tools/subtitle_sync + tools/probe/tests -> **106 passed, 1 skipped**.
   (Interstellar edition partial, Office edition match; structural_dp_or_edition_review).
   Tests `test_sweep.py` 6 (added load_edition_checks).
 - pytest tools/subtitle_sync + tools/probe/tests -> **109 passed, 1 skipped**.
+
+
+## 2026-12-16 ? finer 30 ms local peaks + gap-aware piecewise (Interstellar full passes)
+
+- Local peaks default `frame_ms=30`, `sigma_frames=2.5`; grid on Office/Interstellar/Only Murders
+  showed 30/2.5 best calibrated (synthetic verified windows remain pass at scores .59; 30/3.0 drops
+  to .49 below threshold; heavier smoothing worsens p95). Window-length sweep 45-300 s: Office and
+  Interstellar fail short windows 45-180 s; Office passes only at 240/300 s (p95 116.6/86.5),
+  Interstellar stays 157.7 at 240 s -> keep 60 s default per plan <=2 min window rule.
+- `fit_windows`: piecewise only on time-adjacent jumps <=120 s >300 ms or residual_max >300 ms;
+  new test gap jump [30,60,600 s] ignored. Fixed Interstellar verification false-fail caused by
+  long unverified gaps/res_global.
+- `artifacts-phase2/` current: Only Murders full English verify -1.9 ms/p95 84.6/matched .996; CC
+  -2.1/101.0/.974; **Interstellar full CC PASS affine** (analysis offset +63.7, intercept +118.7,
+  slope -0.67 ms/min, p95 139.7, max 256.8, matched .976, 189 verified, 0 outliers; rewrite 2,102
+  cues -> verification offset -6.9, slope +0.02, p95 137.3, max 274.8, matched .976, gate pass);
+  Office rejected gate_fail (p95 208.8, max 219.7, verified 34, outlier 1/34, piecewise true;
+  structural DP finds no split); Matrix clip pass (verify -5.3/p95 0.0). Full Interstellar ASR
+  proxy remains weak (old full run matched .467, edition check 120s partial).
+- Sweep (`phase2-structural/sweep.json`): 4 titles/5 candidates -> 3 verified (Only Murders S3E1
+  English full + CC alt edition match; Interstellar full CC edition partial; Matrix clip), 1 queued
+  (Office edition match -> structural_dp_or_edition_review).
+- pytest tools/subtitle_sync + tools/probe/tests -> 110 passed, 1 skipped.

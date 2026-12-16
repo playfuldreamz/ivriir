@@ -267,3 +267,19 @@ def test_stabilize_window_lags_avoids_isolated_alias_and_follows_persistent_shif
     out2 = base.stabilize_window_lags(ws2, jump_penalty_per_ms=0.0005)
     assert out2[1]["offset_ms"] == 100.0
     assert out2[1]["n_peaks"] == 2 and out2[1]["ambiguous"] is True
+
+def test_piecewise_ignores_jump_across_unverified_gap():
+    adj = [
+        {"center_s": 30, "offset_ms": 100, "score": 0.9, "cues": 10},
+        {"center_s": 60, "offset_ms": 102, "score": 0.9, "cues": 10},
+        {"center_s": 90, "offset_ms": 104, "score": 0.9, "cues": 10},
+        {"center_s": 120, "offset_ms": 500, "score": 0.9, "cues": 10},
+    ]
+    assert base.fit_windows(adj)["piecewise_suspected"] is True
+    gap = [
+        {"center_s": 30, "offset_ms": 100, "score": 0.9, "cues": 10},
+        {"center_s": 60, "offset_ms": 102, "score": 0.9, "cues": 10},
+        {"center_s": 600, "offset_ms": 500, "score": 0.9, "cues": 10},
+    ]
+    fit = base.fit_windows(gap, max_piecewise_gap_s=120.0)
+    assert fit["piecewise_suspected"] is False
