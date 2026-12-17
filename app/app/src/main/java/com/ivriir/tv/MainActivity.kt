@@ -129,6 +129,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -4493,6 +4494,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
             PlayAttempt(it.backend, it.url, it.referer ?: "https://vixsrc.to/", it.mimeType, it.headers)
         }
     }
+    val currentAttempt = allAttempts.getOrNull(attempt)
     // Network reality check BEFORE the first frame: a 702-780 Mbps PHY link can still deliver only
     // ~3-4 Mbps (measured on the AFTMM LAN test). One tiny ranged probe of the opening stream seeds
     // ExoPlayer's bandwidth meter so the first chosen rendition is actually sustainable, instead of
@@ -4500,6 +4502,12 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     var linkProbeMbps by remember { mutableStateOf(0.0) }
     var linkProbeStage by remember { mutableStateOf(Str.checkingLink) }
     var linkProbeDone by remember { mutableStateOf(false) }
+    // Which attempt/url the link probe + safe pre-cache completed for. Mid-play swaps (failover,
+    // watchdog alternate, rescue fallback) open only after this matches the new attempt, so the
+    // swapped source gets the same measured-link pre-cache before its first frame. Standby 4K
+    // handoffs are already prefetched/decoded by SwapCoordinator and bypass this gate.
+    var preparedAttempt by remember { mutableStateOf(-1) }
+    var preparedUrl by remember { mutableStateOf("") }
     // Subtitles for the overlay MUST be local parsed cues (SubtitleStore). A remote side-loaded
     // subtitle configuration in the MediaItem is merged into the HLS MediaPeriod by Media3 1.5.1,
     // stalls video segment loading while it fetches, and feeds its slow transfer to the bandwidth
@@ -4507,25 +4515,51 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     var resolvedSubtitles by remember(request.subtitles) {
         mutableStateOf<List<SubtitleStore.LocalSubtitle>>(emptyList())
     }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(attempt, currentAttempt?.url) {
         SubtitleStore.prefetchAsync(request.subtitles)
-        val first = allAttempts.firstOrNull()
-        val sample = if (first == null) null else withContext(Dispatchers.IO) {
+        val first = currentAttempt
+        if (first == null) {
+            preparedAttempt = attempt
+            preparedUrl = ""
+            linkProbeDone = true
+            return@LaunchedEffect
+        }
+        // A standby handoff arrives decoded + prefetched by SwapCoordinator; never probe/pre-cache
+        // again or the zero-blackout commit would wait behind the gate below.
+        if (adoptedPlayer != null) {
+            preparedAttempt = attempt
+            preparedUrl = first.url
+            linkProbeDone = true
+            android.util.Log.i(
+                "IvriirDiag",
+                "linkprobe skip attempt=$attempt adopted=1 backend=${first.backend}",
+            )
+            return@LaunchedEffect
+        }
+        linkProbeDone = false
+        preparedAttempt = -1
+        preparedUrl = ""
+        linkProbeStage = if (attempt == 0) Str.checkingLink else "PREPARING SOURCE\u2026"
+        val ctxJob = currentCoroutineContext()[Job]
+        val sample = withContext(Dispatchers.IO) {
             LinkProbe.probe(first.url, first.referer, first.headers)
         }
+        if (!currentCoroutineContext().isActive) return@LaunchedEffect
         linkProbeMbps = sample?.mbps ?: 0.0
         android.util.Log.i(
             "IvriirDiag",
             "linkprobe done=${sample != null} mbps=${"%.2f".format(sample?.mbps ?: 0.0)} " +
                 "host=${sample?.host ?: "-"} variant=${sample?.variantHeight ?: 0}p " +
                 "bytes=${sample?.bytes ?: 0} ms=${sample?.ms ?: 0} " +
-                "top=${sample?.topRung ?: 0}p rungs=${sample?.kbpsByRung?.keys?.sortedDescending() ?: emptyList<Int>()}",
+                "top=${sample?.topRung ?: 0}p rungs=${sample?.kbpsByRung?.keys?.sortedDescending() ?: emptyList<Int>()} " +
+                "attempt=$attempt",
         )
         // Safe pre-cache: only the rung the link probe proved sustainable, through SWAP CACHE, so
         // load#1/segment0 is a local hit instead of a cold 14.5 MB 4K fetch. Never hardcode 4K:
         // a degraded link prefetches 480/720p; a healthy 45 Mbps link prefetches 2160p. Bounded to
-        // 8 s and abortable mid-read so PLAY can never hang on a cold CDN segment.
-        if (first != null && sample != null && sample.mbps > 0.0 && sample.topRung > 0) {
+        // 8 s and abortable mid-read so PLAY/swap can never hang on a cold CDN segment. Runs for
+        // the opening attempt AND every failover/watchdog/fallback swapped attempt.
+        if (sample != null && sample.mbps > 0.0 && sample.topRung > 0) {
             runCatching {
                 val deviceCap = QualityMenuPolicy.deviceCapRung(
                     DeviceCapabilities.supportsUhd24("video/avc") ||
@@ -4562,27 +4596,38 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                             referer = first.referer ?: "",
                             extraHeaders = first.headers,
                             rung = prefetchRung,
-                            shouldStop = { android.os.SystemClock.elapsedRealtime() > deadline },
+                            shouldStop = {
+                                PrefetchCancelPolicy.shouldStop(
+                                    coroutineActive = ctxJob?.isActive == true,
+                                    nowElapsedMs = android.os.SystemClock.elapsedRealtime(),
+                                    deadlineElapsedMs = deadline,
+                                )
+                            },
                             segments = 1,
                         )
                     }
                     android.util.Log.i(
                         "IvriirDiag",
-                        "linkprefetch rung=${prefetchRung}p ok=${result != null} ms=${System.currentTimeMillis() - t0} " +
+                        "linkprefetch rung=${prefetchRung}p ok=${result != null} " +
+                            "ms=${System.currentTimeMillis() - t0} " +
                             "bytes=${result?.bytesRead ?: 0} cached=${result?.cachedBytes ?: 0} " +
-                            "mbps=${"%.1f".format(sample.mbps)} sustainable=${sustainable}p max=$maxRung",
+                            "mbps=${"%.1f".format(sample.mbps)} sustainable=${sustainable}p max=$maxRung " +
+                            "attempt=$attempt",
                     )
                 } else {
                     android.util.Log.i(
                         "IvriirDiag",
-                        "linkprefetch skip rung=${prefetchRung ?: 0}p existing=${existing?.rung ?: 0}p " +
-                            "mbps=${"%.1f".format(sample.mbps)} sustainable=${sustainable}p max=$maxRung",
+                        "linkprefetch skip rung=${prefetchRung ?: 0}p " +
+                            "existing=${existing?.rung ?: 0}p " +
+                            "mbps=${"%.1f".format(sample.mbps)} sustainable=${sustainable}p max=$maxRung " +
+                            "attempt=$attempt",
                     )
                 }
             }.onFailure {
                 android.util.Log.w("IvriirDiag", "linkprefetch failed: ${it.javaClass.simpleName}: ${it.message}")
             }
         }
+        if (!currentCoroutineContext().isActive) return@LaunchedEffect
         val localSubs = withContext(Dispatchers.IO) {
             SubtitleStore.resolveLocal(context, request.subtitles)
         }
@@ -4592,8 +4637,12 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
             "subtitles local=${localSubs.size}/${request.subtitles.size} " +
                 "pending=${request.subtitles.size - localSubs.size}",
         )
+        preparedAttempt = attempt
+        preparedUrl = first.url
         linkProbeDone = true
     }
+    val attemptPrepared = adoptedPlayer != null ||
+        (linkProbeDone && preparedAttempt == attempt && preparedUrl == (currentAttempt?.url ?: ""))
     // Append [cand] and return its index in allAttempts. Dedupes identical backend+url so a
     // failing source cannot be appended over and over by watchdog/fallback retries.
     fun pushCandidate(cand: EngineApi.Candidate): Int {
@@ -5108,32 +5157,111 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // wins: the first BACK closes a menu, the next one exits the player.
     BackHandler { onExit() }
 
-    // G6 next-episode warm: once the credits card appears (measured outro segment), warm the next
-    // episode's vidfast mint in the parked WebView while the countdown runs. The next Detail
-    // adopts the entry, so Next Episode / auto-advance opens 1080/4K first instead of swapping
-    // ~8-10 s in. One warm per next key; no-op when the episode is already cached or pref is 720.
-    LaunchedEffect(creditsReached, next?.season, next?.episode) {
-        if (!creditsReached || request.type != "tv" || request.tmdbId <= 0) return@LaunchedEffect
+    // G6 next-episode warm: once the credits card appears (measured outro segment) or the episode
+    // reaches ENDED, warm the next episode's vidfast mint in the parked WebView and, once it lands,
+    // safely pre-cache its chosen opening segment/rung (LinkProbe + prefetchPlan + bounded 8 s
+    // LadderPrefetch into SwapCache). Bounded and cancelled if the user backs out, leaves, or
+    // presses Next (shouldStop reads this LaunchedEffect's job state per chunk). Only one segment
+    // for the one next episode: no show-wide multi-MB churn, no hardcoded 4K.
+    LaunchedEffect(creditsReached, ended, next?.season, next?.episode) {
+        if ((!creditsReached && !ended) || request.type != "tv" || request.tmdbId <= 0) return@LaunchedEffect
         val n = next ?: return@LaunchedEffect
         val prefs = PlayerPrefs.quality(context)
         if (prefs == 720) return@LaunchedEffect
         val target = if (deviceSupports4k && QualityMenuPolicy.allowsBest4k(prefs)) 2160 else 1080
+        val ctxJob = currentCoroutineContext()[Job]
         // Wait for any in-flight mint (e.g. this episode's own Detail mint on a deep link) to
         // finish: a warm must never supersede a real mint the player swap may be awaiting.
         var waited = 0
         while (VidfastMintCache.anyActive() && waited < 20_000) {
             kotlinx.coroutines.delay(500)
             waited += 500
+            if (!currentCoroutineContext().isActive) return@LaunchedEffect
         }
-        if (VidfastMintCache.peek(request.tmdbId, request.type, n.season, n.episode) != null) return@LaunchedEffect
-        if (VidfastMintCache.isActive(request.tmdbId, request.type, n.season, n.episode)) return@LaunchedEffect
-        val activity = context.findActivity() ?: return@LaunchedEffect
+        val already = VidfastMintCache.peek(request.tmdbId, request.type, n.season, n.episode)
+        if (already == null) {
+            if (VidfastMintCache.isActive(request.tmdbId, request.type, n.season, n.episode)) {
+                return@LaunchedEffect
+            }
+            val activity = context.findActivity() ?: return@LaunchedEffect
+            android.util.Log.i(
+                "IvriirDiag",
+                "warm-next tmdb=${request.tmdbId} ep=${n.season}/${n.episode} target=${target}p",
+            )
+            WebViewPrewarm.warm(activity)
+            VidfastMintCache.warm(activity, request.tmdbId, request.type, n.season, n.episode, target, source = "next")
+        }
+        val entry = VidfastMintCache.await(
+            request.tmdbId, request.type, n.season, n.episode, 25_000L,
+        ) ?: return@LaunchedEffect
+        if (!currentCoroutineContext().isActive) return@LaunchedEffect
+        val sample = withContext(Dispatchers.IO) {
+            LinkProbe.probe(entry.url, entry.referer, entry.headers)
+        }
+        if (!currentCoroutineContext().isActive) return@LaunchedEffect
+        if (sample == null || sample.mbps <= 0.0 || sample.topRung <= 0) {
+            android.util.Log.i(
+                "IvriirDiag",
+                "warm-next-prefetch ep=${n.season}/${n.episode} skip reason=probe",
+            )
+            return@LaunchedEffect
+        }
+        val deviceCap = QualityMenuPolicy.deviceCapRung(deviceSupports4k)
+        val plan = QualityMenuPolicy.prefetchPlan(
+            measuredMbps = sample.mbps,
+            kbpsByRung = sample.kbpsByRung,
+            deviceCapRung = deviceCap,
+            savedPin = prefs,
+            contractRung = 0,
+            climbRung = target,
+        )
+        val rung = plan?.prefetchRung
+        val existing = LadderPrefetch.get(
+            request.tmdbId, request.type, n.season, n.episode, entry.url,
+        )
+        if (rung == null || rung < 480) {
+            android.util.Log.i(
+                "IvriirDiag",
+                "warm-next-prefetch ep=${n.season}/${n.episode} skip rung=0 mbps=${"%.1f".format(sample.mbps)}",
+            )
+            return@LaunchedEffect
+        }
+        if (existing != null) {
+            android.util.Log.i(
+                "IvriirDiag",
+                "warm-next-prefetch ep=${n.season}/${n.episode} skip existing=${existing.rung}p",
+            )
+            return@LaunchedEffect
+        }
+        val t0 = System.currentTimeMillis()
+        val deadline = android.os.SystemClock.elapsedRealtime() + 8_000L
+        val result = withContext(Dispatchers.IO) {
+            LadderPrefetch.prefetch(
+                context = context,
+                cacheKey = LadderPrefetch.key(
+                    request.tmdbId, request.type, n.season, n.episode, entry.url,
+                ),
+                masterUrl = entry.url,
+                referer = entry.referer,
+                extraHeaders = entry.headers,
+                rung = rung,
+                shouldStop = {
+                    PrefetchCancelPolicy.shouldStop(
+                        coroutineActive = ctxJob?.isActive == true,
+                        nowElapsedMs = android.os.SystemClock.elapsedRealtime(),
+                        deadlineElapsedMs = deadline,
+                    )
+                },
+                segments = 1,
+            )
+        }
         android.util.Log.i(
             "IvriirDiag",
-            "warm-next tmdb=${request.tmdbId} ep=${n.season}/${n.episode} target=${target}p",
+            "warm-next-prefetch ep=${n.season}/${n.episode} rung=${rung}p ok=${result != null} " +
+                "ms=${System.currentTimeMillis() - t0} bytes=${result?.bytesRead ?: 0} " +
+                "cached=${result?.cachedBytes ?: 0} mbps=${"%.1f".format(sample.mbps)} " +
+                "sustainable=${plan?.sustainableRung ?: 0}p max=${plan?.maxRung ?: 0}",
         )
-        WebViewPrewarm.warm(activity)
-        VidfastMintCache.warm(activity, request.tmdbId, request.type, n.season, n.episode, target, source = "next")
     }
 
     Column(Modifier.fillMaxSize().background(SG.bg)) {
@@ -5141,12 +5269,12 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         // after every native attempt failed, the error panel below owns the screen.
         // The player fills the rest of the screen; the up-next card sits on top of it.
         Box(Modifier.weight(1f).fillMaxWidth()) {
-        if (!linkProbeDone) {
+        if (!attemptPrepared) {
             Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
                 SgLabel(linkProbeStage, color = SG.muted, size = ST.meta)
             }
-        } else if (playbackError == null && allAttempts.isNotEmpty() && attempt < allAttempts.size) {
-            val current = allAttempts[attempt]
+        } else if (playbackError == null && currentAttempt != null) {
+            val current = currentAttempt
             NativePlayer(
                 initialLinkMbps = linkProbeMbps,
                 hlsUrl = current.url,

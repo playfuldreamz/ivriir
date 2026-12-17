@@ -87,6 +87,15 @@ object SlowLoadPolicy {
         bufferAheadMs in 0..maxBufferAheadMs
 }
 
+/**
+ * Cooperative cancellation gate for bounded pre-cache reads: abort when the coroutine is no
+ * longer active (user backed out / pressed Next / source changed) or the 8 s deadline passed.
+ */
+object PrefetchCancelPolicy {
+    fun shouldStop(coroutineActive: Boolean, nowElapsedMs: Long, deadlineElapsedMs: Long): Boolean =
+        !coroutineActive || nowElapsedMs > deadlineElapsedMs
+}
+
 /** Debug OSD text formatting, kept pure so LINK / CEIL / PIN / ACTIVE / BUF cannot regress silently. */
 object DebugOsdPolicy {
     fun heightLabel(h: Int): String = when (h) {

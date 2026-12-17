@@ -104,6 +104,14 @@ class PlayerUiPolicyTest {
     }
 
     @Test
+    fun `prefetch cancel gate stops on cancellation or deadline`() {
+        assertFalse(PrefetchCancelPolicy.shouldStop(true, 1_000, 9_000))
+        assertTrue(PrefetchCancelPolicy.shouldStop(false, 1_000, 9_000))
+        assertFalse(PrefetchCancelPolicy.shouldStop(true, 9_000, 9_000))
+        assertTrue(PrefetchCancelPolicy.shouldStop(true, 9_001, 9_000))
+    }
+
+    @Test
     fun `slow-load failover requires playing state slow active load and low buffer`() {
         assertTrue(SlowLoadPolicy.shouldPreempt(true, true, 8_000, 12_000))
         assertTrue(SlowLoadPolicy.shouldPreempt(true, true, 8_492, 9_979))

@@ -32,6 +32,16 @@ MOVIE_FINAL_LOG = """
 """
 
 
+# Excerpt from qa/runs/tv-precache-swap-next-20261216-2332/next_warm.log (S3E9 credits -> S3E10 warm).
+NEXT_WARM_LOG = """
+12-16 23:33:58.631 I IvriirDiag: credits start pos=3380114ms outro=3380000-3440000ms
+12-16 23:33:58.698 I IvriirDiag: warm-next tmdb=124364 ep=3/10 target=2160p
+12-16 23:34:11.098 I IvriirDiag: premint done tmdb=124364 ep=3/10 top=2160p rungs=2160/1080/720/480 dt=12399ms src=next slot=0
+12-16 23:34:14.013 I IvriirDiag: prefetch rung=2160 variant=3840x2160 bytes=13535052 cached=0 ms=2099
+12-16 23:34:14.014 I IvriirDiag: warm-next-prefetch ep=3/10 rung=2160p ok=true ms=2101 bytes=13535052 cached=0 mbps=123.4 sustainable=2160p max=2160
+"""
+
+
 def precache_ok(log: str) -> bool:
     has_rung = bool(re.search(r"linkprefetch rung=2160p ok=true .*bytes=[1-9]\d+", log))
     has_plan = bool(re.search(r"prefetch rung=2160 variant=3840x2160 bytes=[1-9]\d+", log))
@@ -73,6 +83,17 @@ class RegressionLogTest(unittest.TestCase):
     def test_precache_rung_requires_positive_plan(self):
         bad = SERIES_PRECACHE_LOG.replace("linkprefetch rung=2160p ok=true", "linkprefetch skip rung=0p ok=false")
         self.assertFalse(precache_ok(bad))
+
+    def test_next_episode_credits_warm_precaches_one_segment_sustainably(self):
+        log = NEXT_WARM_LOG
+        self.assertRegex(log, r"credits start pos=\d+ms outro=\d+-\d+ms")
+        self.assertRegex(log, r"premint done tmdb=124364 ep=3/10 top=2160p .*src=next")
+        self.assertRegex(
+            log,
+            r"warm-next-prefetch ep=3/10 rung=2160p ok=true ms=\d+ bytes=[1-9]\d+ .*sustainable=2160p max=2160",
+        )
+        self.assertIn("prefetch rung=2160 variant=3840x2160", log)
+        self.assertNotIn("rebufferStart", log)
 
 
 if __name__ == "__main__":
