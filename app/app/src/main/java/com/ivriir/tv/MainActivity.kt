@@ -4492,6 +4492,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     // ExoPlayer's bandwidth meter so the first chosen rendition is actually sustainable, instead of
     // forcing 4K and rebuffering forever.
     var linkProbeMbps by remember { mutableStateOf(0.0) }
+    var linkProbeStage by remember { mutableStateOf(Str.checkingLink) }
     var linkProbeDone by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         val first = allAttempts.firstOrNull()
@@ -4499,13 +4500,73 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
             LinkProbe.probe(first.url, first.referer, first.headers)
         }
         linkProbeMbps = sample?.mbps ?: 0.0
-        linkProbeDone = true
         android.util.Log.i(
             "IvriirDiag",
             "linkprobe done=${sample != null} mbps=${"%.2f".format(sample?.mbps ?: 0.0)} " +
                 "host=${sample?.host ?: "-"} variant=${sample?.variantHeight ?: 0}p " +
-                "bytes=${sample?.bytes ?: 0} ms=${sample?.ms ?: 0}",
+                "bytes=${sample?.bytes ?: 0} ms=${sample?.ms ?: 0} " +
+                "top=${sample?.topRung ?: 0}p rungs=${sample?.kbpsByRung?.keys?.sortedDescending() ?: emptyList<Int>()}",
         )
+        // Safe pre-cache: only the rung the link probe proved sustainable, through SWAP CACHE, so
+        // load#1/segment0 is a local hit instead of a cold 14.5 MB 4K fetch. Never hardcode 4K:
+        // a degraded link prefetches 480/720p; a healthy 45 Mbps link prefetches 2160p. Bounded to
+        // 8 s and abortable mid-read so PLAY can never hang on a cold CDN segment.
+        if (first != null && sample != null && sample.mbps > 0.0 && sample.topRung > 0) {
+            runCatching {
+                val deviceCap = QualityMenuPolicy.deviceCapRung(
+                    DeviceCapabilities.supportsUhd24("video/avc") ||
+                        DeviceCapabilities.supportsUhd24("video/hevc"),
+                )
+                val pinHeight = if (request.qaPinHeight > 0) request.qaPinHeight else if (vidfastPin > 0) vidfastPin else 0
+                val savedQuality = if (pinHeight > 0) pinHeight else PlayerPrefs.quality(context)
+                val pinRung = savedQuality?.coerceAtMost(deviceCap)
+                val maxRung = if (pinRung != null) pinRung else {
+                    maxOf(request.contractRung, request.climbRung).takeIf { it > 0 }?.coerceAtMost(deviceCap) ?: deviceCap
+                }
+                val sustainable = QualityMenuPolicy.sustainableRung(sample.mbps, maxRung, sample.kbpsByRung)
+                val prefetchRung = sample.kbpsByRung.keys
+                    .filter { it > 0 && it <= minOf(maxRung, sustainable) }
+                    .maxOrNull()
+                val existing = LadderPrefetch.get(
+                    request.tmdbId, request.type, request.season, request.episode, first.url,
+                )
+                if (prefetchRung != null && prefetchRung >= 480 && existing == null) {
+                    linkProbeStage = "PREPARING " +
+                        (if (prefetchRung >= 2160) "4K" else heightLabel(prefetchRung).uppercase()) + "\u2026"
+                    val t0 = System.currentTimeMillis()
+                    val deadline = android.os.SystemClock.elapsedRealtime() + 8_000L
+                    val result = withContext(Dispatchers.IO) {
+                        LadderPrefetch.prefetch(
+                            context = context,
+                            cacheKey = LadderPrefetch.key(
+                                request.tmdbId, request.type, request.season, request.episode, first.url,
+                            ),
+                            masterUrl = first.url,
+                            referer = first.referer ?: "",
+                            extraHeaders = first.headers,
+                            rung = prefetchRung,
+                            shouldStop = { android.os.SystemClock.elapsedRealtime() > deadline },
+                            segments = 1,
+                        )
+                    }
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "linkprefetch rung=${prefetchRung}p ok=${result != null} ms=${System.currentTimeMillis() - t0} " +
+                            "bytes=${result?.bytesRead ?: 0} cached=${result?.cachedBytes ?: 0} " +
+                            "mbps=${"%.1f".format(sample.mbps)} sustainable=${sustainable}p max=$maxRung",
+                    )
+                } else {
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "linkprefetch skip rung=${prefetchRung ?: 0}p existing=${existing?.rung ?: 0}p " +
+                            "mbps=${"%.1f".format(sample.mbps)} sustainable=${sustainable}p max=$maxRung",
+                    )
+                }
+            }.onFailure {
+                android.util.Log.w("IvriirDiag", "linkprefetch failed: ${it.javaClass.simpleName}: ${it.message}")
+            }
+        }
+        linkProbeDone = true
     }
     // Append [cand] and return its index in allAttempts. Dedupes identical backend+url so a
     // failing source cannot be appended over and over by watchdog/fallback retries.
@@ -5056,7 +5117,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
         Box(Modifier.weight(1f).fillMaxWidth()) {
         if (!linkProbeDone) {
             Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
-                SgLabel(Str.checkingLink, color = SG.muted, size = ST.meta)
+                SgLabel(linkProbeStage, color = SG.muted, size = ST.meta)
             }
         } else if (playbackError == null && allAttempts.isNotEmpty() && attempt < allAttempts.size) {
             val current = allAttempts[attempt]

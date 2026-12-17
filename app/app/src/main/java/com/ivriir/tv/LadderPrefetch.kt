@@ -106,7 +106,7 @@ object LadderPrefetch {
                 override fun onCacheIgnored(reason: Int) = Unit
             })
         return try {
-            val (master, masterBase) = readAll(factory, masterUrl) ?: return null
+            val (master, masterBase) = readAll(factory, masterUrl, shouldStop) ?: return null
             if (shouldStop()) return null
             val variants = parseVariants(master)
             if (variants.isEmpty()) {
@@ -120,7 +120,7 @@ object LadderPrefetch {
                 ?: variants.minByOrNull { PlaybackPolicy.standardRung(it.width, it.height) ?: 0 }
                 ?: return null
             val variantUrl = resolve(masterBase, target.uri) ?: return null
-            val (playlist, variantBase) = readAll(factory, variantUrl) ?: return null
+            val (playlist, variantBase) = readAll(factory, variantUrl, shouldStop) ?: return null
             if (shouldStop()) return null
             val initUri = Regex("#EXT-X-MAP:URI=\"([^\"]+)\"").find(playlist)?.groupValues?.get(1)
             val segUris = playlist.lineSequence()
@@ -135,12 +135,13 @@ object LadderPrefetch {
             // TWO segments, not one: the contract path asks for a 10 s startup cushion, and one
             // 8 s segment leaves frame 0 waiting on a cold origin pull (measured on AFTMM: a
             // 10 s stall -> the rescue ladder took over before cinesrc ever rendered).
-            initUrl?.let { bytes += readAll(factory, it)?.first?.length ?: 0 }
+            initUrl?.let { bytes += readAll(factory, it, shouldStop)?.first?.length ?: 0 }
             segUris.forEach { seg ->
                 if (shouldStop()) return@forEach
                 val url = resolve(variantBase, seg) ?: return@forEach
-                bytes += readAll(factory, url)?.first?.length ?: 0
+                bytes += readAll(factory, url, shouldStop)?.first?.length ?: 0
             }
+            if (shouldStop()) return null
             val result = Result(
                 rung = PlaybackPolicy.standardRung(target.width, target.height) ?: rung,
                 variantUrl = variantUrl,
@@ -236,7 +237,11 @@ object LadderPrefetch {
      * data source after open(), so a redirected master resolves its children against the URL that
      * actually served, not the one we asked for.
      */
-    private fun readAll(factory: DataSource.Factory, url: String): Pair<String, String>? {
+    private fun readAll(
+        factory: DataSource.Factory,
+        url: String,
+        shouldStop: () -> Boolean = { false },
+    ): Pair<String, String>? {
         val ds = factory.createDataSource()
         try {
             val spec = DataSpec.Builder().setUri(android.net.Uri.parse(url)).build()
@@ -245,10 +250,15 @@ object LadderPrefetch {
             val out = ByteArrayOutputStream()
             val buf = ByteArray(32 * 1024)
             while (true) {
+                // A bounded pre-cache must be able to abort mid-segment on a slow link; without
+                // these checks a cancelled prefetch kept reading a 14 MB 4K segment in the
+                // background and raced the player.
+                if (shouldStop()) return null
                 val n = ds.read(buf, 0, buf.size)
                 if (n == -1) break
                 out.write(buf, 0, n)
             }
+            if (shouldStop()) return null
             return out.toString(Charsets.UTF_8.name()) to base
         } finally {
             runCatching { ds.close() }

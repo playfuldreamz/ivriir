@@ -123,3 +123,12 @@ All player screenshots below were launched with `--ei debugOsd 1` per KF-006; th
 
 Runtime evidence: TV/emulator `uiautomator` focused node before = `android.view.View '' bounds=[0,92][1620,1080]`; after LEFT = `android.widget.Button 'PLAY' [332,343][497,439]`; after DOWN = `'The Matrix Resurrections, film, 2021, rated 6.3. Press OK to open.'`; logcat `detail root focus ready=true armed=true canRetry=false`. Fix in `MainActivity.kt` Detail root `onFocusChanged` redirect; no visual style/layout change. Final TV APK `lastUpdateTime` 2026-12-16 20:46:15 local (data preserved, no pm clear), both devices left Home main.
 
+## Link-aware pre-cache verification 2026-12-16 21:04 local
+
+| # | Path / state | Viewport | Expected | Screenshot | Result |
+|---|---|---|---|---|---|
+| P1 | TV AFTMM: From S3E9 `--ei debugOsd 1` after safe pre-cache | 1920x1080 | OSD shows LINK 80.7 Mbps CEIL 2160p (4K) PIN 2160p (4K), ACTIVE 2160p (4K) vidfast-direct BUF 41s; logs show `prefetch rung=2160 ... bytes=13537809 ... ms=1252`, `masterCachedBytes=833`, `load#3` 14.5MB in 533ms, 0 rebuffers | `qa/runs/tv-4k-precache-20261216-2104/01-tv-series-4k-precached.png` | PASS |
+| P2 | TV AFTMM: movie 603 autoStart (engine cinesrc 1080p) | 1920x1080 | Prefetch chosen rung 1080 (`prefetch rung=1080 ... bytes=4581412 ms=788`), master cache populated (`masterCachedBytes=200`), load#3 4.88MB in 304ms | `qa/runs/tv-4k-precache-20261216-2104/tv_movie_precache.log` (log-only runtime) | PASS |
+
+Runtime evidence: TV series log `qa/runs/tv-4k-precache-20261216-2104/tv_series_precache.log`: `netprobe ... mbps=80.66 top=2160p rungs=[2160, 1080, 720, 480] sustainable=2160p`, `linkprefetch rung=2160p ok=true ms=1256`, `masterCachedBytes=833`, `load#3 host=ivoryroom.top type=media bytes=14530453 ms=533 mbps=218.09`, `player attempt=0 ... rend=3840x2160`, 0 `rebufferStart`. Movie log `tv_movie_precache.log`: `prefetch rung=1080 variant=1920x1080 bytes=4581412 cached=0 ms=788`, `linkprefetch rung=1080p ok=true ms=789`, `masterCachedBytes=200`, `load#3 host=nebula.bright67.online type=media bytes=4878232 ms=304 mbps=128.37`. Safe bound proven in code: LinkProbe sustainable rung + 8s `shouldStop` checked per chunk; no 4K prefetch on degraded link. Final TV APK `lastUpdateTime` 2026-12-16 21:03:06 local, data preserved, left Home main 21:05:19; emulator final build clean Home main 21:05:26 (local emulator clock 02:05:26).
+

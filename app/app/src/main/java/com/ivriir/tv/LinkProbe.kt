@@ -32,6 +32,10 @@ object LinkProbe {
         val variantHeight: Int,
         val status: Int,
         val ttfbMs: Long = 0L,
+        /** Highest normalized rung the master offers (0 when it was a bare media playlist). */
+        val topRung: Int = 0,
+        /** Normalized rung -> declared bandwidth kbps, from the same master. */
+        val kbpsByRung: Map<Int, Int> = emptyMap(),
     )
 
     private val UA =
@@ -64,6 +68,8 @@ object LinkProbe {
             var mediaUrl = masterUrl
             var mediaBody = master
             var variantHeight = 0
+            var topRung = 0
+            var kbpsByRung: Map<Int, Int> = emptyMap()
             if (master.contains("#EXT-X-STREAM-INF")) {
                 val variants = parseVariants(master, masterUrl)
                 if (variants.isEmpty()) return null
@@ -74,6 +80,13 @@ object LinkProbe {
                 variantHeight = pick.height
                 mediaUrl = pick.url
                 mediaBody = getText(mediaUrl, referer, headers) ?: return null
+                val map = HashMap<Int, Int>()
+                variants.forEach { v ->
+                    val rung = PlaybackPolicy.standardRung(v.width, v.height) ?: v.height
+                    if (rung > 0 && v.kbps > 0) map[rung] = maxOf(map[rung] ?: 0, v.kbps)
+                }
+                kbpsByRung = map
+                topRung = map.keys.maxOrNull() ?: 0
             }
             val segment = mediaBody.lineSequence()
                 .map { it.trim() }
@@ -121,12 +134,23 @@ object LinkProbe {
                 ((endNs - firstChunkAt) / 1_000_000L).coerceAtLeast(1L)
             } else totalMs
             val mbps = total * 8.0 / (bodyMs * 1000.0)
-            val sample = Sample(mbps, total, totalMs, host, variantHeight, status, ttfbMs)
+            val sample = Sample(
+                mbps = mbps,
+                bytes = total,
+                ms = totalMs,
+                host = host,
+                variantHeight = variantHeight,
+                status = status,
+                ttfbMs = ttfbMs,
+                topRung = topRung,
+                kbpsByRung = kbpsByRung,
+            )
             Log.i(
                 TAG,
                 "netprobe host=$host variant=${variantHeight}p bytes=$total totalMs=$totalMs " +
                     "ttfbMs=$ttfbMs bodyMs=$bodyMs mbps=${"%.2f".format(mbps)} status=$status " +
-                    "sustainable=${QualityMenuPolicy.sustainableRung(mbps, 2160)}p",
+                    "top=${topRung}p rungs=${kbpsByRung.keys.sortedDescending()} " +
+                    "sustainable=${QualityMenuPolicy.sustainableRung(mbps, 2160, kbpsByRung)}p",
             )
             sample
         } catch (e: Exception) {
@@ -135,19 +159,23 @@ object LinkProbe {
         }
     }
 
-    private data class Variant(val height: Int, val url: String)
+    private data class Variant(val width: Int, val height: Int, val kbps: Int, val url: String)
 
     private fun parseVariants(master: String, baseUrl: String): List<Variant> {
         val out = ArrayList<Variant>()
-        var pendingHeight: Int? = null
+        var pending: Triple<Int, Int, Int>? = null
         for (raw in master.lineSequence()) {
             val line = raw.trim()
             if (line.startsWith("#EXT-X-STREAM-INF")) {
-                pendingHeight = Regex("RESOLUTION=\\d+x(\\d+)").find(line)
-                    ?.groupValues?.get(1)?.toIntOrNull() ?: 0
-            } else if (pendingHeight != null && line.isNotEmpty() && !line.startsWith("#")) {
-                resolve(baseUrl, line)?.let { out.add(Variant(pendingHeight!!, it)) }
-                pendingHeight = null
+                val res = Regex("RESOLUTION=(\\d+)x(\\d+)").find(line)
+                val w = res?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                val h = res?.groupValues?.get(2)?.toIntOrNull() ?: 0
+                val bw = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                pending = Triple(w, h, (bw / 1000L).toInt())
+            } else if (pending != null && line.isNotEmpty() && !line.startsWith("#")) {
+                val (w, h, kbps) = pending!!
+                resolve(baseUrl, line)?.let { out.add(Variant(w, h, kbps, it)) }
+                pending = null
             }
         }
         return out
