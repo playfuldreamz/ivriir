@@ -189,3 +189,12 @@ Runtime evidence: `qa/runs/tv-cast-focus-20261217-0007/final_down_cast.xml` focu
 
 Runtime evidence: `qa/runs/tv-lovecraft-prewarm-final-20261217-0105/lovecraft_final.log` (premint done/failed/retry + episode quality/mint lines; all 10 settled by 01:10:33 local; E3/E8/E10 vidfast upstream 500 after retry -> vixsrc 720); `lovecraft_episodes_1_5.xml` focused Season 1; `lovecraft_episodes_4_10.xml` focused Episode 6; `lovecraft_tap_ep1.log` shows tap E1 candidates `[vixsrc-direct:..., vidfast-direct:...]` and `player attempt=0 backend=vixsrc-direct` (low 360p vidfast never primary over 720p); `tv_home.xml` + `emu_home.xml` show clean Home main after normal launch. Build `lastUpdateTime` TV 2026-12-17 01:05:37 local (APK 01:04:45); 106 unit tests pass; qa/test_regressions.py 4 pass; reports validated PASS.
 
+## Fast uncached-show prewarm 2026-12-17 09:54 local (TV AFTMM final build 09:53:49)
+
+| # | Path / state | Viewport | Expected | Screenshot | Result |
+|---|---|---|---|---|---|
+| F1 | TV AFTMM final build: fresh Lovecraft Country Detail, D-pad DOWN x2 focuses SEASON 1 | 1920x1080 | All 10 episode badges settle from parallel vixsrc checks in 3.18 s (logs 09:53:56.393 -> 09:53:59.577; first 09:53:58.016); E1-E5 visible with ?720 | `qa/runs/tv-lovecraft-prewarm-fast-final-20261217-0953/01-episodes-1-5.png` | PASS |
+| F2 | TV AFTMM: D-pad DOWN x6 from SEASON 1 focuses Episode 6 | 1920x1080 | Focus ring on Episode 6; E4-E10 all show ?720 with no waiting; MORE LIKE THIS footer visible; focused node `Episode 6, Meet Me in Daegu, 58 minutes. Press OK to play.` | `qa/runs/tv-lovecraft-prewarm-fast-final-20261217-0953/02-episodes-4-10.png` | PASS |
+
+Runtime evidence: `qa/runs/tv-lovecraft-prewarm-fast-final-20261217-0953/fast_badges.log` (10 `episode check ... top=720p src=vixsrc-direct` lines within 3.18 s; first 1.62 s after `premint start`); `fast_background.log` (background vidfast upgrade `premint done ep=1/1 top=360p dt=29232ms` + `episode mint ... top=720p ... mint=360p`); `fast_tap_ep1_uncached.log` (tap E1 while mint running -> `play tap ... vidfast=0p ... vix=720p candidates=[vixsrc-direct:...]`, `premint cancel (dropped=10 keep=-)`, `nav play` in 1.5 s); `fast_tap_ep2.log` (cached vidfast E2 tap -> `play tap ... vidfast=720p ... candidates=[vidfast-direct:..., vixsrc-direct:...]`, `nav play` 1.58 s); `episodes_4_10.xml` focus Episode 6; `tv_home.xml` + `emu_home.xml` clean Home main. 106 unit tests pass; `qa/test_regressions.py` 4 pass; reports validated PASS.
+

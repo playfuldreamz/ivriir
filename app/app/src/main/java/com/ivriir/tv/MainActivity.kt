@@ -1849,11 +1849,12 @@ private fun DetailScreen(
         VidfastMintCache.preferSeason(item.tmdbId, item.type, seasonNo)
     }
 
-    // Series: check + pre-mint EVERY episode of EVERY season concurrently. The tile spinner is
-    // ONLY for the short local check (engine + vixsrc), never for the background vidfast queue:
-    // a 40-episode show with 3 WebView slots takes ~8 minutes, and gating the tiles on that queue
-    // left them spinning for minutes (and forever when a job was cancelled). Each tile settles to
-    // its proven badges as soon as its quick check returns, then updates when its mint lands.
+    // Series: resolve the quick badges (engine + vixsrc) for EVERY episode concurrently, and
+    // pre-mint vidfast in the background for upgrades. The WebView mint is slow on the Fire TV
+    // (~20 s per episode) and all WebViews in this app share ONE Chromium renderer process
+    // (measured 2026-12-17: 2 workers each took 33-43 s vs 19-25 s solo, no aggregate gain), so
+    // the UI must never wait on that queue: every episode tile gets its proven vixsrc/engine
+    // badges within seconds while vidfast upgrades arrive later as mints land.
     LaunchedEffect(item.tmdbId, item.type, tvInfo, blockedReason) {
         if (!isTv) return@LaunchedEffect
         val info = tvInfo ?: return@LaunchedEffect
@@ -1884,6 +1885,27 @@ private fun DetailScreen(
                 launch {
                     val qKey = episodeQualityKey(seasonNo, epNo)
                     val cached = VidfastMintCache.peek(item.tmdbId, item.type, seasonNo, epNo)
+                    // Kick off the two quick HTTP checks in parallel, then enqueue the slow WebView
+                    // mint. Badges publish as soon as vixsrc answers (~1 s), never waiting on the
+                    // vidfast queue.
+                    val pbDeferred = async(Dispatchers.IO) {
+                        withTimeoutOrNull(8_000L) {
+                            qualityProbeSemaphore.withPermit {
+                                runCatching {
+                                    EngineApi.playback(item.tmdbId, item.type, seasonNo, epNo)
+                                }.getOrNull()
+                            }
+                        }
+                    }
+                    val vxDeferred = async(Dispatchers.IO) {
+                        withTimeoutOrNull(8_000L) {
+                            qualityProbeSemaphore.withPermit {
+                                runCatching {
+                                    VixsrcDirect.resolve(item.tmdbId, item.type, seasonNo, epNo)
+                                }.getOrNull()
+                            }
+                        }
+                    }
                     if (cached == null &&
                         !VidfastMintCache.isActive(item.tmdbId, item.type, seasonNo, epNo)
                     ) {
@@ -1892,43 +1914,52 @@ private fun DetailScreen(
                             target = target, source = "show",
                         )
                     }
-                    // Quick check is bounded: a hung engine/vixsrc response must never leave a
-                    // spinner running. The background mint is awaited separately below.
-                    val pb = withTimeoutOrNull(8_000L) {
-                        withContext(Dispatchers.IO) {
-                            qualityProbeSemaphore.withPermit {
-                                runCatching {
-                                    EngineApi.playback(item.tmdbId, item.type, seasonNo, epNo)
-                                }.getOrNull()
-                            }
-                        }
-                    }
-                    val engineTop = qualityRung(pb?.variants?.maxOfOrNull { it.rung } ?: 0)
-                    var top = engineTop
-                    var source = if (engineTop > 0) "cached" else ""
+                    val vx = vxDeferred.await()
+                    val vxTop = qualityRung(vx?.top ?: 0)
                     val cachedNow = VidfastMintCache.peek(item.tmdbId, item.type, seasonNo, epNo)
-                    if (cachedNow != null) {
-                        val mt = qualityRung(cachedNow.top)
-                        if (mt > top) {
-                            top = mt
-                            source = "vidfast-direct"
-                        }
+                    val cachedTop = qualityRung(cachedNow?.top ?: 0)
+                    var top = maxOf(vxTop, cachedTop)
+                    var source = when {
+                        cachedTop >= vxTop && cachedTop > 0 -> "vidfast-direct"
+                        vxTop > 0 -> "vixsrc-direct"
+                        else -> ""
                     }
-                    // No spinner depends on the mint: publish what is already proven now.
-                    episodeQualities[qKey] = EpisodeQuality(
-                        checking = false,
-                        topRung = top,
-                        source = source,
-                        failed = top < 720,
-                        deviceCapRung = deviceCapRung,
-                    )
+                    var engineTop = 0
+                    if (!tvPlaybackPending) {
+                        episodeQualities[qKey] = EpisodeQuality(
+                            checking = false,
+                            topRung = top,
+                            source = source,
+                            failed = top < 720,
+                            deviceCapRung = deviceCapRung,
+                        )
+                    }
                     android.util.Log.i(
                         "IvriirDiag",
                         "episode check tmdb=${item.tmdbId} season=$seasonNo ep=$epNo " +
-                            "top=${top}p src=${source.ifEmpty { "-" }} engine=${engineTop}p",
+                            "top=${top}p src=${source.ifEmpty { "-" }} engine=pending vix=${vxTop}p",
                     )
+                    // Engine ladder can add a cached 1080/4K; await it after the fast badge.
+                    val pb = pbDeferred.await()
+                    engineTop = qualityRung(pb?.variants?.maxOfOrNull { it.rung } ?: 0)
+                    if (engineTop > top && !tvPlaybackPending) {
+                        top = engineTop
+                        source = "cached"
+                        episodeQualities[qKey] = EpisodeQuality(
+                            checking = false,
+                            topRung = top,
+                            source = source,
+                            failed = top < 720,
+                            deviceCapRung = deviceCapRung,
+                        )
+                        android.util.Log.i(
+                            "IvriirDiag",
+                            "episode check tmdb=${item.tmdbId} season=$seasonNo ep=$epNo " +
+                                "top=${top}p src=${source.ifEmpty { "-" }} engine=${engineTop}p vix=${vxTop}p",
+                        )
+                    }
                     // Background: wait for this episode's show-wide mint (cancelled when leaving
-                    // Detail) and promote the tile to its vidfast rungs when it lands.
+                    // Detail or when playback starts) and promote the tile to its vidfast rungs.
                     val mint = withTimeoutOrNull(12 * 60_000L) {
                         VidfastMintCache.await(item.tmdbId, item.type, seasonNo, epNo, timeoutMs = 0L)
                     }
@@ -1940,25 +1971,26 @@ private fun DetailScreen(
                         val newSource = if (mintTop >= top && mintTop > 0) "vidfast-direct" else source
                         top = newTop
                         source = newSource
-                        episodeQualities[qKey] = EpisodeQuality(
-                            checking = false,
-                            topRung = newTop,
-                            source = newSource,
-                            failed = newTop < 720,
-                            deviceCapRung = deviceCapRung,
-                        )
-                        android.util.Log.i(
-                            "IvriirDiag",
-                            "episode mint tmdb=${item.tmdbId} season=$seasonNo ep=$epNo " +
-                                "top=${newTop}p src=${newSource.ifEmpty { "-" }} engine=${engineTop}p mint=${mintTop}p",
-                        )
+                        if (!tvPlaybackPending) {
+                            episodeQualities[qKey] = EpisodeQuality(
+                                checking = false,
+                                topRung = newTop,
+                                source = newSource,
+                                failed = newTop < 720,
+                                deviceCapRung = deviceCapRung,
+                            )
+                            android.util.Log.i(
+                                "IvriirDiag",
+                                "episode mint tmdb=${item.tmdbId} season=$seasonNo ep=$epNo " +
+                                    "top=${newTop}p src=${newSource.ifEmpty { "-" }} engine=${engineTop}p " +
+                                    "vix=${vxTop}p mint=${mintTop}p",
+                            )
+                        }
                     }
                     if (top < 720 && !tvPlaybackPending) {
-                        // Vidfast failed/cancelled OR only proved a sub-720 single rendition: try
-                        // vixsrc (proven 720 source) so the tile shows a real playable badge instead
-                        // of looking un-prewarmed (measured 2026-12-17: vidfast TV episodes can
-                        // capture a 360p-only media playlist).
-                        val vx = withTimeoutOrNull(8_000L) {
+                        // Vixsrc check may have failed transiently; retry once so a sub-720 mint
+                        // still settles to the proven 720 fallback instead of looking un-prewarmed.
+                        val vx2 = withTimeoutOrNull(8_000L) {
                             withContext(Dispatchers.IO) {
                                 qualityProbeSemaphore.withPermit {
                                     runCatching {
@@ -1967,20 +1999,22 @@ private fun DetailScreen(
                                 }
                             }
                         }
-                        val vxTop = qualityRung(vx?.top ?: 0)
-                        if (vxTop > top) {
-                            val newTop = maxOf(top, vxTop)
+                        val vx2Top = qualityRung(vx2?.top ?: 0)
+                        if (vx2Top > top) {
+                            val newTop = maxOf(top, vx2Top)
+                            top = newTop
+                            source = "vixsrc-direct"
                             episodeQualities[qKey] = EpisodeQuality(
                                 checking = false,
                                 topRung = newTop,
-                                source = "vixsrc-direct",
+                                source = source,
                                 failed = newTop < 720,
                                 deviceCapRung = deviceCapRung,
                             )
                             android.util.Log.i(
                                 "IvriirDiag",
                                 "episode quality tmdb=${item.tmdbId} season=$seasonNo ep=$epNo " +
-                                    "top=${vxTop}p src=vixsrc-direct engine=${engineTop}p mint=${mintTopLogged}p",
+                                    "top=${vx2Top}p src=vixsrc-direct engine=${engineTop}p mint=${mintTopLogged}p",
                             )
                         }
                     }
@@ -2336,10 +2370,11 @@ private fun DetailScreen(
 
     /**
      * Series playback: one request per tapped episode using the best source that episode can
-     * actually deliver. Show-wide prefetch usually already minted its vidfast entry; if still
-     * queued/running it is promoted to the head of the pool and awaited while the tile spinner
-     * shows. Never carries Detail state from another episode, and never opens a 480/720 vixsrc
-     * source first when vidfast proved 1080/4K for this episode.
+     * actually deliver. A completed vidfast entry >=720p opens immediately; otherwise the fast
+     * HTTP sources (vixsrc 720 / cached engine) open right away and the slow background show
+     * WebView queue is cancelled instead of blocking playback. If no HTTP source exists, a play
+     * mint is awaited as before. Never carries Detail state from another episode, and never
+     * opens a 480/720 vixsrc source first when vidfast proved 1080/4K for this episode.
      */
     fun startTvEpisode(seasonNumber: Int, episodeNumber: Int) {
         if (blockedReason != null || loading || startingPlayback) return
@@ -2375,12 +2410,6 @@ private fun DetailScreen(
                 val pref = PlayerPrefs.quality(ctx)
                 val wantsBest4k = device4k && QualityMenuPolicy.allowsBest4k(pref)
                 val mintTargetRung = if (wantsBest4k) 2160 else 1080
-                // Promote this episode; drop unrelated show prefetch jobs but keep this one.
-                VidfastMintCache.start(
-                    activity, item.tmdbId, item.type, seasonNumber, episodeNumber,
-                    target = mintTargetRung, source = "play",
-                )
-                VidfastMintCache.cancelAllExcept(item.tmdbId, item.type, seasonNumber, episodeNumber)
                 val pbDeferred = scope.async(Dispatchers.IO) {
                     runCatching {
                         EngineApi.playback(item.tmdbId, item.type, seasonNumber, episodeNumber)
@@ -2391,9 +2420,6 @@ private fun DetailScreen(
                         VixsrcDirect.resolve(item.tmdbId, item.type, seasonNumber, episodeNumber)
                     }.getOrNull()
                 }
-                val mint = VidfastMintCache.await(
-                    item.tmdbId, item.type, seasonNumber, episodeNumber, timeoutMs = 45_000L,
-                )
                 val pb = pbDeferred.await() ?: EngineApi.Playback(
                     emptyList(), null, emptyList(), null, null, emptyList(),
                 )
@@ -2426,6 +2452,32 @@ private fun DetailScreen(
                         mimeType = pb.hlsMimeType ?: "application/x-mpegURL",
                     )
                 }
+                // Fast start: use a completed vidfast entry when it already proves >=720p, else
+                // open vixsrc/engine immediately instead of blocking on the slow WebView queue.
+                var mintNow = VidfastMintCache.peek(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                val cachedMintTop = qualityRung(mintNow?.top ?: 0)
+                val haveFastSource = enginePrimary != null ||
+                    (vix != null && qualityRung(vix.top) > 0)
+                if (mintNow == null || cachedMintTop < 720) {
+                    if (haveFastSource) {
+                        // Stop background show warming before playback so the shared WebView
+                        // renderer does not compete with the player on the Fire TV.
+                        VidfastMintCache.cancel()
+                    } else {
+                        VidfastMintCache.start(
+                            activity, item.tmdbId, item.type, seasonNumber, episodeNumber,
+                            target = mintTargetRung, source = "play",
+                        )
+                        VidfastMintCache.cancelAllExcept(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                        mintNow = VidfastMintCache.await(
+                            item.tmdbId, item.type, seasonNumber, episodeNumber, timeoutMs = 45_000L,
+                        )
+                    }
+                } else {
+                    // Usable cached entry already exists; drop unrelated show prefetch jobs.
+                    VidfastMintCache.cancelAllExcept(item.tmdbId, item.type, seasonNumber, episodeNumber)
+                }
+                val mint = mintNow
                 val vidfastCand = mint?.let {
                     EngineApi.Candidate("vidfast-direct", it.url, it.referer, "application/x-mpegURL", it.headers)
                 }
@@ -2444,16 +2496,19 @@ private fun DetailScreen(
                     engineTop = engineTop,
                     vixTop = vixTop,
                 )
+                val preferVix = !preferVidfast && vix != null && vixTop > engineTop
                 val candidates = buildList {
                     if (preferVidfast) vidfastCand?.let(::add)
+                    if (preferVix) vixCand?.let(::add)
                     enginePrimary?.let(::add)
                     addAll(ranked)
-                    vixCand?.let(::add)
+                    if (!preferVix) vixCand?.let(::add)
                     if (!preferVidfast) vidfastCand?.let(::add)
                 }.distinctBy { it.url }
                 val primaryIsVidfast = preferVidfast || (enginePrimary == null && vix == null)
                 val primaryNative = when {
                     primaryIsVidfast -> mint?.url ?: enginePrimary?.url ?: vix?.url
+                    preferVix -> vix?.url ?: enginePrimary?.url ?: mint?.url
                     enginePrimary != null -> enginePrimary.url
                     vix != null -> vix.url
                     else -> mint?.url
@@ -2467,6 +2522,7 @@ private fun DetailScreen(
                 val topProven = maxOf(mintTop, engineTop, vixTop)
                 val bestSource = when {
                     preferVidfast -> "vidfast-direct"
+                    preferVix -> "vixsrc-direct"
                     engineTop > 0 -> "cached"
                     vix != null -> "vixsrc-direct"
                     else -> ""
@@ -2480,6 +2536,7 @@ private fun DetailScreen(
                 )
                 val referer = when {
                     primaryIsVidfast && mint != null -> mint.referer
+                    preferVix && vix != null -> vix.referer ?: pb.hlsReferer ?: mint?.referer
                     enginePrimary != null && primaryNative == enginePrimary.url ->
                         pb.hlsReferer ?: mint?.referer ?: vix?.referer
                     vix != null -> vix.referer ?: mint?.referer ?: pb.hlsReferer
@@ -2512,6 +2569,7 @@ private fun DetailScreen(
                         subtitles = pb.subtitles,
                         provider = when {
                             primaryIsVidfast && mint != null -> "vidfast (pre-minted)"
+                            preferVix && vix != null -> "vixsrc (device)"
                             enginePrimary != null && primaryNative == enginePrimary.url ->
                                 best?.provider ?: "cached"
                             vix != null -> "vixsrc (device)"
@@ -2522,6 +2580,7 @@ private fun DetailScreen(
                         qaQualityAfterMs = qaQualityAfterMs,
                         contractRung = when {
                             primaryIsVidfast && mint != null -> maxOf(contract.first, mintTop)
+                            preferVix && vix != null -> maxOf(contract.first, vixTop)
                             enginePrimary != null -> contract.first
                             vix != null -> maxOf(contract.first, vixTop)
                             mint != null -> maxOf(contract.first, mintTop)

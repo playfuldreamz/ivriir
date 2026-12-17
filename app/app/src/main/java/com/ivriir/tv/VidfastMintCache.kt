@@ -30,10 +30,12 @@ internal object VidfastMintCache {
     private const val TAG = "IvriirDiag"
     private const val TTL_MS = 20 * 60_000L
     private const val MAX_ENTRIES = 160
-    // One WebView mint at a time on the 1.8 GB Fire TV: 3 concurrent show mints made every
-    // protection JS run take ~55-60 s instead of the solo ~12 s (measured 2026-12-17: 3 batch
-    // slots -> 10 Lovecraft episodes took >3.5 min with 4 failures). A single serial queue keeps
-    // the same or better throughput and fits the priority preemption contract.
+    // Serial WebView queue: on the Fire TV all WebViews in this app share ONE Chromium
+    // renderer process (measured 2026-12-17: ps shows only sandboxed_process0 while 2 slots
+    // run; each mint stretched 19-25 s -> 33-43 s with 2 workers, so aggregate throughput did
+    // not improve). Parallel WebViews cannot speed up protection JS; one worker avoids the
+    // CPU contention, and Detail now resolves vixsrc/engine badges concurrently instead of
+    // waiting on this queue.
     private const val POOL_SIZE = 1
     private const val SHOW_PREFETCH_MAX_ATTEMPTS = 2
 
@@ -392,7 +394,9 @@ internal object VidfastMintCache {
                     job.retries += 1
                     synchronized(lock) {
                         running.remove(job)
-                        if (jobs[key] === job) pending.addFirst(job)
+                        // Retry at the tail so one failing episode never delays the rest of the
+                        // selected season's first pass (badges are already shown by vixsrc).
+                        if (jobs[key] === job) pending.addLast(job)
                     }
                     log(
                         "premint retry tmdb=${key.tmdbId} ep=${key.season}/${key.episode} " +
@@ -456,7 +460,9 @@ internal object VidfastMintCache {
                 job.retries += 1
                 synchronized(lock) {
                     running.remove(job)
-                    if (jobs[key] === job) pending.addFirst(job)
+                    // Retry at the tail so one failing episode never delays the rest of the
+                    // selected season's first pass.
+                    if (jobs[key] === job) pending.addLast(job)
                 }
                 log(
                     "premint retry tmdb=${key.tmdbId} ep=${key.season}/${key.episode} " +
