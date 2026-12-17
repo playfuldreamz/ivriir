@@ -90,8 +90,11 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalFocusManager
@@ -3167,9 +3170,12 @@ private fun DetailScreen(
     }
 }
 
-/** Cast strip on Detail: 2:3 headshots from TMDB (initial tile when TMDB has no photo), actor
- *  name and character in the mono label voice. Always ONE horizontal row: the whole cast is a
- *  single scrollable list, never wrapping onto a second line at any font scale. */
+/**
+ * Cast strip on Detail: 2:3 headshots from TMDB (initial tile when TMDB has no photo), actor
+ * name and character in the mono label voice. Always ONE horizontal row of focusable tiles:
+ * D-pad LEFT/RIGHT walks the entire cast and scrolls the row to keep the focused tile visible;
+ * UP/DOWN leaves the row normally (PLAY above, More like this below).
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CastStrip(cast: List<EngineApi.CastMember>) {
@@ -3178,6 +3184,26 @@ private fun CastStrip(cast: List<EngineApi.CastMember>) {
     val fontScale = LocalDensity.current.fontScale
     val tileWidth = if (fontScale <= 1.15f) 92.dp
         else 92.dp * (fontScale.coerceAtMost(2f) * 0.75f).coerceAtLeast(1f)
+    val scrollState = rememberScrollState()
+    val density = LocalDensity.current
+    val tilePx = with(density) { tileWidth.toPx() }
+    val stepPx = with(density) { (tileWidth + 10.dp).toPx() }
+    var viewportPx by remember { mutableStateOf(0) }
+    var focusedIndex by remember { mutableStateOf(-1) }
+    LaunchedEffect(focusedIndex) {
+        if (focusedIndex >= 0 && viewportPx > 0) {
+            val left = focusedIndex * stepPx
+            val right = left + tilePx
+            val target = when {
+                left < scrollState.value -> left
+                right > scrollState.value + viewportPx -> right - viewportPx
+                else -> null
+            }
+            if (target != null) {
+                scrollState.animateScrollTo(target.toInt().coerceIn(0, scrollState.maxValue))
+            }
+        }
+    }
     Column(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             SgLabel("\u25B8", color = SG.signal, size = 12, modifier = Modifier.sgDecorative())
@@ -3189,43 +3215,89 @@ private fun CastStrip(cast: List<EngineApi.CastMember>) {
             }
         }
         Spacer(Modifier.height(8.dp))
-        LazyRow(
-            Modifier.fillMaxWidth(),
+        // Non-lazy Row: at most 15 small tiles, so every tile is composed and reachable by D-pad
+        // focus traversal; horizontalScroll follows the focused tile via the effect above.
+        Row(
+            Modifier.fillMaxWidth()
+                .onSizeChanged { viewportPx = it.width }
+                .horizontalScroll(scrollState),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            items(cast) { member ->
-                Column(Modifier.width(tileWidth)) {
-                    Box(
-                        Modifier.width(56.dp).aspectRatio(2f / 3f)
-                            .border(1.dp, SG.line).background(SG.panel).sgDecorative(),
-                    ) {
-                        if (member.profile != null) {
-                            AsyncImage(
-                                model = member.profile,
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        } else {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                SgLabel(member.name.take(1).uppercase(), color = SG.signal, size = 18)
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(5.dp))
-                    Text(
-                        member.name,
-                        color = SG.ink,
-                        fontSize = ST.label.sp,
-                        lineHeight = 13.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (member.character.isNotBlank()) {
-                        SgLabel(member.character.uppercase(), size = ST.micro, maxLines = 2)
-                    }
+            cast.forEachIndexed { index, member ->
+                CastTile(
+                    member = member,
+                    tileWidth = tileWidth,
+                    index = index,
+                    onFocusChanged = { focused ->
+                        if (focused) focusedIndex = index
+                        else if (focusedIndex == index) focusedIndex = -1
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CastTile(
+    member: EngineApi.CastMember,
+    tileWidth: Dp,
+    index: Int,
+    onFocusChanged: (Boolean) -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    Column(
+        Modifier.width(tileWidth)
+            .onFocusChanged {
+                focused = it.isFocused
+                onFocusChanged(it.isFocused)
+                if (it.isFocused) {
+                    android.util.Log.i("IvriirDiag", "detail cast focus index=$index name=${member.name}")
                 }
             }
+            .focusable()
+            .sgA11y(
+                if (member.character.isNotBlank()) "${member.name}, ${member.character}"
+                else member.name,
+            )
+            // Constant 2dp ring + 4dp padding so focusing never changes layout geometry.
+            .border(2.dp, if (focused) SG.signal else Color.Transparent, RoundedCornerShape(3.dp))
+            .background(
+                if (focused) Color(0x1F3DDC84) else Color.Transparent,
+                RoundedCornerShape(3.dp),
+            )
+            .padding(4.dp),
+    ) {
+        Box(
+            Modifier.width(56.dp).aspectRatio(2f / 3f)
+                .border(1.dp, if (focused) SG.signal else SG.line)
+                .background(SG.panel)
+                .sgDecorative(),
+        ) {
+            if (member.profile != null) {
+                AsyncImage(
+                    model = member.profile,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    SgLabel(member.name.take(1).uppercase(), color = SG.signal, size = 18)
+                }
+            }
+        }
+        Spacer(Modifier.height(5.dp))
+        Text(
+            member.name,
+            color = if (focused) SG.signal else SG.ink,
+            fontSize = ST.label.sp,
+            lineHeight = 13.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (member.character.isNotBlank()) {
+            SgLabel(member.character.uppercase(), size = ST.micro, maxLines = 2)
         }
     }
 }

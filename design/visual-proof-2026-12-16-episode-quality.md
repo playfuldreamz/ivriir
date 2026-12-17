@@ -170,3 +170,13 @@ Runtime evidence: `qa/runs/tv-precache-swap-next-20261216-2332/movie_swap_precac
 
 Runtime evidence: `qa/runs/emu-quality-rail-slowlink-20261216-2340/04-rail-open-hints.png`, `qa/runs/emu-quality-rail-slowlink-20261216-2340/05-rail-refusal-banner.png`, `banner_log.txt`, `banner_window.log`, `slowlink_playing.log`; `qa/runs/tv-quality-rail-final-20261216-2347/tv_quality_rail.log`. Unit tests 102 pass (incl exact 4K refusal message `2160p (4K) needs ~29 Mbps - link 5.5 Mbps` and link-hint labels). Emulator network restored full; TV left Home main; emulator final build clean Home main.
 
+## Focusable cast tiles + cast slice 15 2026-12-17 00:12 local (TV AFTMM final build 00:11:43)
+
+| # | Path / state | Viewport | Expected | Screenshot | Result |
+|---|---|---|---|---|---|
+| C1 | TV AFTMM final build: Detail 603, engine cast 15, initial state | 1920x1080 | CAST badge 15, one horizontal row, PLAY focused; log `detail info tmdb=603 ... cast=15`; engine live `/v1/detail` cast count 15 | `qa/runs/tv-cast-focus-20261217-0007/01-detail-cast15-initial.png` | PASS |
+| C2 | TV AFTMM: DOWN from PLAY into cast row | 1920x1080 | Focus lands on a cast tile with green ring + green label/photo border; uiautomator focused node content-desc `Laurence Fishburne, Morpheus`; log `detail cast focus index=1 name=Laurence Fishburne` | `qa/runs/tv-cast-focus-20261217-0007/05-final-cast-focused.png` | PASS |
+| C3 | TV AFTMM: RIGHT x5 in cast row | 1920x1080 | Focus walks indices 2..6 (log) and row scrolls horizontally to keep focused tile visible; focused tile Marcus Chong in view with ring, visible cast names shift to Marcus Chong..David Aston | `qa/runs/tv-cast-focus-20261217-0007/06-final-cast-scrolled.png` | PASS |
+
+Runtime evidence: `qa/runs/tv-cast-focus-20261217-0007/final_down_cast.xml` focused node `content-desc="Laurence Fishburne, Morpheus" focused="true"`; `right_cast.xml` visible cast names include Marcus Chong, Julian Arahanga, Matt Doran, Belinda McClory, Anthony Ray Parker, Paul Goddard, Robert Taylor, David Aston; `qa/runs/tv-cast-focus-20261217-0007/04-down-from-cast.png` + `final_up_from_cast.xml` show UP focuses TRAILER and DOWN from cast focuses `Terminator Salvation, film, 2009...`; logs `detail cast focus index=2..6`. Engine deploy version `3ed15991-eeda-4f35-8a15-67ee41455d64`; app build 2026-12-17 00:10:59 local; 102 unit tests pass; reports validated PASS.
+

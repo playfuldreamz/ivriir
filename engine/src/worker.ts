@@ -1720,9 +1720,9 @@ export default {
               : null
 
         type CastRaw = { cast?: Array<Record<string, unknown>> }
-        // Detail shows the full top-billed cast in one horizontal row; 20 keeps the payload tiny
-        // (~3 KB of names/characters/w185 URLs) while giving the strip enough depth to scroll.
-        const DETAIL_CAST_LIMIT = 20
+        // Detail shows the top-billed cast in one focusable horizontal row (D-pad scrolls through
+        // all of them); 15 keeps the payload tiny (~2 KB of names/characters/w185 URLs).
+        const DETAIL_CAST_LIMIT = 15
         const cast = (((body.credits as CastRaw | undefined)?.cast) ?? [])
           .slice(0, DETAIL_CAST_LIMIT)
           .map((c) => ({
