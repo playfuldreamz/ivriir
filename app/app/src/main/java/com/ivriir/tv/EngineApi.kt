@@ -256,9 +256,9 @@ object EngineApi {
      * silently reported 0 (measured: swap-mint asked=2160p top=0p while the stream decoded 720p).
      */
     fun probeMaster(url: String, referer: String?, headers: Map<String, String>): MasterProbe {
-        val body = try {
-            val req = Request.Builder()
-                .url(url)
+        fun requestFor(target: String, range: Boolean = false): Request =
+            Request.Builder()
+                .url(target)
                 .header("User-Agent", "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7326) " +
                     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
                 .apply { if (!referer.isNullOrEmpty()) header("Referer", referer) }
@@ -267,8 +267,10 @@ object EngineApi {
                         if (!k.equals("Host", true) && !k.equals("Content-Length", true)) header(k, v)
                     }
                 }
+                .apply { if (range) header("Range", "bytes=0-65535") }
                 .build()
-            http.newCall(req).execute().use { res ->
+        val body = try {
+            http.newCall(requestFor(url)).execute().use { res ->
                 val text = res.body?.string() ?: ""
                 val kind = when {
                     text.contains("#EXT-X-STREAM-INF") -> "master"
@@ -286,6 +288,32 @@ object EngineApi {
                     .map { (w, h) -> PlaybackPolicy.standardRung(w, h) ?: h }
                     .maxOrNull() ?: 0
                 val top = resolutions.maxByOrNull { (w, h) -> PlaybackPolicy.standardRung(w, h) ?: h }
+                if (kind == "media" && maxRung == 0) {
+                    // Single-rendition captures have no RESOLUTION metadata; measure the real
+                    // height from the first MPEG-TS segment's H.264 SPS so the proactive 1080p
+                    // swap can judge them honestly (e.g. Alcatraz vidfast E3 is 1080 master,
+                    // E1 is 720-only master).
+                    val firstSeg = text.lineSequence()
+                        .map { it.trim() }
+                        .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                    if (firstSeg != null) {
+                        val segUrl = runCatching {
+                            java.net.URI(url).resolve(firstSeg).toString()
+                        }.getOrNull()
+                        if (segUrl != null) {
+                            val bytes = runCatching {
+                                http.newCall(requestFor(segUrl, range = true)).execute().use { sr ->
+                                    sr.body?.bytes() ?: ByteArray(0)
+                                }
+                            }.getOrNull()
+                            val dims = bytes?.let { AvcSps.parseTsDimensions(it) }
+                            if (dims != null) {
+                                val rung = PlaybackPolicy.standardRung(dims.first, dims.second) ?: dims.second
+                                return MasterProbe(res.code, kind, dims.second, dims.first, rung)
+                            }
+                        }
+                    }
+                }
                 return MasterProbe(
                     res.code,
                     kind,

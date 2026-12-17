@@ -198,3 +198,12 @@ Runtime evidence: `qa/runs/tv-lovecraft-prewarm-final-20261217-0105/lovecraft_fi
 
 Runtime evidence: `qa/runs/tv-lovecraft-prewarm-fast-final-20261217-0953/fast_badges.log` (10 `episode check ... top=720p src=vixsrc-direct` lines within 3.18 s; first 1.62 s after `premint start`); `fast_background.log` (background vidfast upgrade `premint done ep=1/1 top=360p dt=29232ms` + `episode mint ... top=720p ... mint=360p`); `fast_tap_ep1_uncached.log` (tap E1 while mint running -> `play tap ... vidfast=0p ... vix=720p candidates=[vixsrc-direct:...]`, `premint cancel (dropped=10 keep=-)`, `nav play` in 1.5 s); `fast_tap_ep2.log` (cached vidfast E2 tap -> `play tap ... vidfast=720p ... candidates=[vidfast-direct:..., vixsrc-direct:...]`, `nav play` 1.58 s); `episodes_4_10.xml` focus Episode 6; `tv_home.xml` + `emu_home.xml` clean Home main. 106 unit tests pass; `qa/test_regressions.py` 4 pass; reports validated PASS.
 
+## 1080p TV episode proof 2026-12-17 11:32 local (TV AFTMM)
+
+| # | Path / state | Viewport | Expected | Screenshot | Result |
+|---|---|---|---|---|---|
+| H1 | TV AFTMM: Alcatraz Detail left open ~105s after fresh launch (background vidfast prewarm) | 1920x1080 | E3 proves 1080p via vidfast and row shows `?720 ?1080`; E1/2/4/5 remain `?720`; logs `premint done ep=1/3 top=1080p rungs=1080/720/360 dt=22409ms` + `episode mint ... mint=1080p` | `qa/runs/tv-alcatraz-1080-detail-20261217-1125/01-alcatraz-episodes.png` | PASS |
+| H2 | TV AFTMM final build, Alcatraz S1E3 fresh: D-pad tap E3 -> vixsrc 720 starts, proactive player mint -> 1080p swap | 1920x1080 | Tap -> nav play 2.02s; vixsrc 720 plays while mint runs; `swap-mint asked=2160p top=1080p raw=1920x1080 kind=master` -> retarget 1080p -> `swap trigger=proactive ... blackout_ms=1 ... total_swap_ms=33752 outcome=committed`; OSD pinned `ACTIVE 1080p vidfast-direct BUF 30s`, footer `PLAYING ? 1080P ? VIDFAST-DIRECT ? BUF HEALTHY`; `player attempt=1 backend=vidfast-direct ... rend=1920x1080` | `qa/runs/tv-alcatraz-1080-swap2-20261217-1132/01-player-osd.png` | PASS |
+
+Runtime evidence: `qa/runs/tv-alcatraz-1080-detail-20261217-1125/detail_prewarm.log`; `qa/runs/tv-alcatraz-1080-swap2-20261217-1132/swap2.log`+`ep3_focus.xml`; `qa/runs/tv-alcatraz-720-abort-20261217-1138/e1_swap.log` (E1 720-only: `switch-failed reason=vidfast_max_720 asked=2160`, `outcome=aborted`, stays vixsrc 720). `EngineApi.probeMaster` media-SPS validation + `proactiveTarget` fast-start plan + 45s/50s playback mint budget; 106 unit tests pass; `qa/test_regressions.py` 4 pass; reports validated PASS.
+

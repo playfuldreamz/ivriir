@@ -2591,7 +2591,15 @@ private fun DetailScreen(
                         // title keeps its top rendition instead of being clamped down to 720.
                         proactive4k = QualityMenuPolicy.allowsBest4k(pref),
                         // Fresh per-episode decision: never reuse selected-E1 Detail state.
-                        proactiveTarget = 0,
+                        // Fast vixsrc starts at 720; let the player proactively mint vidfast for
+                        // this episode and swap up to 1080/4K if it actually proves one (measured:
+                        // Alcatraz E3 has a 1080p vidfast master, E1 tops at 720p).
+                        proactiveTarget = when {
+                            primaryIsVidfast -> 0
+                            pref == 720 || pref == 480 -> 0
+                            wantsBest4k -> 2160
+                            else -> 1080
+                        },
                         mintTopKnown = if (primaryIsVidfast) mintTop else 0,
                         allowProactive4k = false,
                         ladderVariants = if (primaryIsVidfast && mint != null) emptyList() else pb.variants,
@@ -4590,7 +4598,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
             )
         } else {
             VidfastMintCache.start(context, tmdb, t, se, ep, target = 1080, source = "player")
-            val e = VidfastMintCache.await(tmdb, t, se, ep, 33_000L)
+            val e = VidfastMintCache.await(tmdb, t, se, ep, 50_000L)
             if (e != null) {
                 android.util.Log.i("IvriirDiag", "premint consumed by swap top=${e.top}p")
                 VidfastDirect.Attempt(
@@ -5022,7 +5030,8 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     // mirror has nothing to gain and falls through to the abort below. Compare
                     // normalized rungs (2076-height cinema 4K is 2160, 1996-wide 1080 is 1080).
                     val probeRung = probe.maxRung
-                    if (probe.kind == "master" && probeRung in 1080 until height) {
+                    val probeKnown = probe.kind == "master" || probe.kind == "media"
+                    if (probeKnown && probeRung in 1080 until height) {
                         android.util.Log.i(
                             "IvriirDiag",
                             "swap-mint retarget asked=${height}p -> ${probeRung}p",
@@ -5033,13 +5042,16 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     }
                     // Fail BEFORE spinning up a standby decoder when the mint demonstrably cannot
                     // reach a useful rung. On a 1.75 GB box the decoder instances are precious.
-                    if (probe.kind == "master" && probeRung in 1 until height) {
+                    // Covers single-rendition media too (probeMaster reads its SPS dimensions).
+                    if (probeKnown && probeRung < height) {
                         switchUi.value = SwitchUi(
                             heightLabel(height),
                             SwitchPhase.FAILED,
-                            message = "This source tops out at ${heightLabel(probeRung)} - staying on current",
+                            message = if (probeRung > 0) "This source tops out at ${heightLabel(probeRung)} - staying on current"
+                            else "This source quality could not be verified - staying on current",
                         )
-                        status = "vidfast tops out at ${heightLabel(probeRung)} - staying on this source"
+                        status = if (probeRung > 0) "vidfast tops out at ${heightLabel(probeRung)} - staying on this source"
+                        else "vidfast quality unknown - staying on this source"
                         android.util.Log.i(
                             "IvriirDiag",
                             "switch-failed reason=vidfast_max_${probeRung} asked=$height",

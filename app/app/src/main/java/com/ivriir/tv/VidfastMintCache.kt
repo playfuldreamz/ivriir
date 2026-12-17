@@ -317,7 +317,10 @@ internal object VidfastMintCache {
                 // keep the tighter 25 s budget because they preempt the pool and run ~12-14 s.
                 timeoutMs = when (job.source) {
                     "show" -> 60_000L
-                    "play", "detail" -> 35_000L
+                    // Playback-time proactive 1080p mints share the Fire TV with active video;
+                    // measured 2026-12-17: Alcatraz S1E3 took >25 s under playback and the old
+                    // 25 s default timed out before the playlist arrived.
+                    "play", "detail", "player" -> 45_000L
                     else -> VidfastDirect.TIMEOUT_MS
                 },
                 cancel = { job.cancelled.get() || job.dropped.get() },
