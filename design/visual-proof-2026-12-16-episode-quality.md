@@ -113,3 +113,13 @@ All player screenshots below were launched with `--ei debugOsd 1` per KF-006; th
 - Clean final APK (`lastUpdateTime` 2026-12-16 12:39:39 local) S3E9 with `--ei debugOsd 1`: screenshot `qa/runs/tv-osd-4k-recovered-20261216-1241/01-tv-4k-recovered-osd.png` visibly shows `QA ? OSD PINNED`, `LINK 45.6 Mbps CEIL 2160p (4K) PIN 2160p (4K)`, `ACTIVE 2160p (4K) vidfast-direct BUF 35s`, footer `PLAYING ? 2160P (4K) ? VIDFAST-DIRECT ? BUF HEALTHY`. Log `qa/runs/tv-osd-4k-recovered-20261216-1241/tv_4k_log.txt`: `netprobe ... mbps=45.59 sustainable=2160p`, `contract ... link=45.59Mbps open=2160 ceiling=2160 max=2160 pin=2160 pinTooSlow=false`, `downstreamFormat 3840x2160`, `player attempt=0 ... state=3 pos=31136 buf=40936 rend=3840x2160`; **0 rebufferStart**, no watchdog/pin restore. TV left Home main normal launch 12:41:16 local, data preserved.
 - This closes the real-4K outcome: the app's adaptive cap chose 480/720p with 0 rebuffers when the link was degraded and automatically chose 2160p 4K with 0 rebuffers once the TV link recovered. Root cause of the degraded phase was the TV Wi-Fi RX rate stuck at MCS0/BW20; a Wi-Fi reconnect/restart cleared it (and resetting the connection initially dropped adb until ADB debugging was toggled/restarted).
 
+## Detail rail focus return fix 2026-12-16 (TV AFTMM + emulator)
+
+| # | Path / state | Viewport | Expected | Screenshot | Result |
+|---|---|---|---|---|---|
+| R1 | Before fix: movie Detail 603, RIGHT x3 to rail CONTINUE, LEFT | 1920x1080 | LEFT should land on a Detail control; old build leaves focus on invisible empty root `[0,92][1620,1080]`, no focus ring, UP/DOWN dead | `qa/runs/detail-rail-focus-20261216-1345/02-tv-before-stuck-after-left.png` | FAIL reproduced |
+| R2 | After fix: LEFT from rail | 1920x1080 | PLAY focused (visible signal focus frame), page interactive; DOWN moves into More-like-this and scrolls; UP returns to PLAY | `qa/runs/detail-rail-focus-20261216-1345/03-tv-after-focus-play.png` | PASS |
+| R3 | After fix: DOWN from PLAY | 1920x1080 | More-like-this card focused (green focus border) and scrolled into view | `qa/runs/detail-rail-focus-20261216-1345/04-tv-after-down-card.png` | PASS |
+
+Runtime evidence: TV/emulator `uiautomator` focused node before = `android.view.View '' bounds=[0,92][1620,1080]`; after LEFT = `android.widget.Button 'PLAY' [332,343][497,439]`; after DOWN = `'The Matrix Resurrections, film, 2021, rated 6.3. Press OK to open.'`; logcat `detail root focus ready=true armed=true canRetry=false`. Fix in `MainActivity.kt` Detail root `onFocusChanged` redirect; no visual style/layout change. Final TV APK `lastUpdateTime` 2026-12-16 20:46:15 local (data preserved, no pm clear), both devices left Home main.
+

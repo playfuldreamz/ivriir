@@ -2784,6 +2784,20 @@ private fun DetailScreen(
     // scroll on focus; key handlers still receive everything bubbled from the content.
     Box(
         Modifier.fillMaxSize().background(SG.bg)
+            // Returning LEFT from the always-mounted rail lands on this viewport-sized focus root
+            // (its bounds touch the rail; child buttons sit further left). Without this redirect
+            // the root kept focus silently and UP/DOWN did nothing, so the user could never get
+            // back into the Detail content. Once PLAY is ready/armed, hand focus to PLAY.
+            .onFocusChanged { state ->
+                if (state.isFocused) {
+                    val ready = qualitiesReady && playArmed
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "detail root focus ready=$ready armed=$playArmed canRetry=$canRetry",
+                    )
+                    if (ready || canRetry) runCatching { playFocus.requestFocus() }
+                }
+            }
             .focusRequester(detailFocus)
             .focusable()
             .onPreviewKeyEvent { event ->
