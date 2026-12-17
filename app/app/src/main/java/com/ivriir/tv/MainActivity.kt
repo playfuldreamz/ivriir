@@ -2516,6 +2516,7 @@ private fun DetailScreen(
                         url = url,
                         referer = pb.hlsReferer,
                         mimeType = pb.hlsMimeType ?: "application/x-mpegURL",
+                        headers = pb.hlsHeaders,
                     )
                 }
                 // Fast start: use a completed vidfast entry when it already proves >=720p, else

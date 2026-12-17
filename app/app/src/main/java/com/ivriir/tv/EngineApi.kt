@@ -25,6 +25,18 @@ object EngineApi {
         .readTimeout(20, TimeUnit.SECONDS)
         .build()
 
+    private fun parseHeaders(o: JSONObject?): Map<String, String> {
+        if (o == null) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        val keys = o.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = o.optString(k)
+            if (v.isNotEmpty()) out[k] = v
+        }
+        return out
+    }
+
     data class Item(
         val tmdbId: Int,
         val title: String,
@@ -621,6 +633,8 @@ object EngineApi {
         val declaredRung: Int? = null,
         /** Origin throughput measured by the probe machine (NOT the TV's link). */
         val sourceKbps: Int? = null,
+        /** Extra headers required by the primary backend's CDN (e.g. vidrock Origin). */
+        val hlsHeaders: Map<String, String> = emptyMap(),
     )
 
     data class Subtitle(
@@ -754,6 +768,7 @@ object EngineApi {
             guaranteedRung = intOrNull("guaranteedRung"),
             declaredRung = intOrNull("declaredRung"),
             sourceKbps = intOrNull("sourceKbps"),
+            hlsHeaders = parseHeaders(json.optJSONObject("headers")),
             candidates = buildList {
                 json.optJSONArray("candidates")?.let { arr ->
                     for (i in 0 until arr.length()) {
@@ -770,6 +785,7 @@ object EngineApi {
                                     url = u,
                                     referer = if (c.isNull("referer")) null else c.optString("referer"),
                                     mimeType = if (c.isNull("mimeType")) null else c.optString("mimeType"),
+                                    headers = parseHeaders(c.optJSONObject("headers")),
                                     variants = c.optJSONArray("variants")?.let { va ->
                                         (0 until va.length()).mapNotNull { vi ->
                                             val v = va.optJSONObject(vi) ?: return@mapNotNull null

@@ -31,7 +31,7 @@ Workers egress risk retired — no Browser Rendering needed for v0.
 | `GET /v1/rows` | Home-screen catalogue rows from TMDB (key stays server-side). |
 | `GET /v1/tv?id=` | Seasons and episode counts for the episode picker. |
 | `GET /v1/coverage?perRow=&detail=` | Automated native-coverage sweep: live catalogue vs portable `stream_cache` (coverage %, multi-source count, per-backend, missing titles). |
-| `GET /v1/diag/fetch?url=&referer=` | Ops: fetch a resolved URL from Cloudflare's egress to test whether a stream is playable from another IP (host allowlist, `x-ingest-token`). |
+| `GET /v1/diag/fetch?url=&referer=&origin=` | Ops: fetch a resolved URL from Cloudflare's egress to test whether a stream is playable from another IP (host allowlist, `x-ingest-token`; `origin` sends an Origin header for backends like vidrock). |
 | `GET /v1/kick` | Dispatch the runner now (cron/manual recovery). |
 
 Cached streams are keyed per **episode**: `stream_cache(tmdb_id, media_type, season, episode,

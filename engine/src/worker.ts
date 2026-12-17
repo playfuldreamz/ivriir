@@ -2116,6 +2116,12 @@ export default {
       const REFERERS: Record<string, string> = {
         vidrift: 'https://embed.vidrift.net/',
         vixsrc: 'https://vixsrc.to/',
+        vidrock: 'https://vidrock.net/',
+      }
+      // Backends whose CDN requires an Origin header in addition to Referer (vidrock: 403
+      // "Forbidden Origin: (none)" without it; Origin + page Referer returns 200).
+      const ORIGIN_HEADERS: Record<string, Record<string, string>> = {
+        vidrock: { Origin: 'https://vidrock.net' },
       }
       // The client must be told the container: some backends serve HLS from URLs with no
       // .m3u8 suffix (vixsrc: /playlist/<id>?token=...), and ExoPlayer would otherwise
@@ -2131,17 +2137,21 @@ export default {
 
       // Play-time failover: hand the client every cached backend, best first, so it can try
       // the next one natively instead of dropping to the WebView player.
-      const candidates = cached.map((c) => ({
-        backend: c.backend,
-        url: c.url,
-        referer: c.referer ?? REFERERS[c.backend] ?? 'https://embed.vidrift.net/',
-        mimeType:
-          c.url.toLowerCase().includes('.m3u8') || c.backend === 'vixsrc'
-            ? 'application/x-mpegURL'
-            : c.url.toLowerCase().includes('.mp4')
-              ? 'video/mp4'
-              : null,
-      }))
+      const candidates = cached.map((c) => {
+        const originHeaders = ORIGIN_HEADERS[c.backend]
+        return {
+          backend: c.backend,
+          url: c.url,
+          referer: c.referer ?? REFERERS[c.backend] ?? 'https://embed.vidrift.net/',
+          mimeType:
+            c.url.toLowerCase().includes('.m3u8') || c.backend === 'vixsrc'
+              ? 'application/x-mpegURL'
+              : c.url.toLowerCase().includes('.mp4')
+                ? 'video/mp4'
+                : null,
+          ...(originHeaders ? { headers: originHeaders } : {}),
+        }
+      })
 
       // Quality contract inputs (P0). Stored by the probe for this exact episode;
       // empty means "never ladder-probed", which the client must read as unknown, not 720p.
@@ -2191,6 +2201,8 @@ export default {
         }
       }
 
+      const primaryBackend = hls?.backend ?? candidates[0]?.backend ?? ''
+      const primaryHeaders = ORIGIN_HEADERS[primaryBackend]
       return json({
         type,
         tmdbId: id,
@@ -2200,12 +2212,13 @@ export default {
         hlsBackend: hls?.backend ?? null,
         hlsMimeType,
         hlsReferer,
+        ...(primaryHeaders ? { headers: primaryHeaders } : {}),
         // Every candidate carries its own ladder so a failover source's quality is known
         // before the client switches to it.
         candidates: candidates.map((c) => ({ ...c, ...qualityFor(c.backend) })),
         // The primary source's contract at top level (the client should not have to know
         // which candidate is primary to render the badge).
-        ...qualityFor(hls?.backend ?? candidates[0]?.backend ?? ''),
+        ...qualityFor(primaryBackend),
         // Fallback target: the provider's OWN watch page. Loading the bare embed in a WebView
         // often renders the player chrome with no video, because the site normally posts a
         // grant token into the iframe; the watch page does that itself.
@@ -2488,6 +2501,7 @@ export default {
       const params = new URL(request.url).searchParams
       const target = params.get('url') ?? ''
       const referer = params.get('referer') ?? undefined
+      const origin = params.get('origin') ?? undefined
       const allowed = [
         'vixsrc.to',
         'goldenkite.top',
@@ -2497,6 +2511,8 @@ export default {
         'bright67.online',
         'flooderrr.store',
         'vidrift.net',
+        'vidrock.net',
+        'planetaryodyssey.xyz',
       ]
       let host = ''
       try {
@@ -2513,6 +2529,7 @@ export default {
             'User-Agent':
               'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
             ...(referer ? { Referer: referer } : {}),
+            ...(origin ? { Origin: origin } : {}),
           },
           redirect: 'follow',
           signal: AbortSignal.timeout(15000),

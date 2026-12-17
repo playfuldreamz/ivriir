@@ -81,14 +81,22 @@ def is_media_url(url: str) -> bool:
     return ".m3u8" in low or low.endswith(".mp4") or ".mp4?" in low
 
 
-def verify_media(session: requests.Session, url: str, referer: str) -> bool:
+def verify_media(
+    session: requests.Session,
+    url: str,
+    referer: str,
+    origin: str | None = None,
+) -> bool:
     """A URL counts only if it actually serves playable bytes."""
+    headers = {"Referer": referer}
+    if origin:
+        headers["Origin"] = origin
     try:
         if ".m3u8" in url:
-            r = session.get(url, timeout=30, headers={"Referer": referer})
+            r = session.get(url, timeout=30, headers=headers)
             return r.status_code == 200 and "#EXTM3U" in r.text
         # Progressive MP4: range request keeps it cheap.
-        r = session.get(url, timeout=30, headers={"Referer": referer, "Range": "bytes=0-1023"})
+        r = session.get(url, timeout=30, headers={**headers, "Range": "bytes=0-1023"})
         return r.status_code in (200, 206) and len(r.content) > 0
     except Exception:  # noqa: BLE001 - any transport failure means "not playable here"
         return False
@@ -263,6 +271,8 @@ class BrowserBackend:
     tv_tail = "/{season}/{episode}"
     # the Referer the CDN expects; None means "use the page URL"
     referer_override: str | None = None
+    # some CDNs additionally require an Origin header (vidrock: 403 without it)
+    origin_override: str | None = None
     # a captured URL is only accepted if it matches one of these
     url_markers: tuple[str, ...] = (".m3u8",)
     # the media host that identifies this backend (informational)
@@ -293,7 +303,12 @@ class BrowserBackend:
         if not self.accepts(url):
             return []
         referer = self.referer_override or str(out.get("referer") or page)
-        if verify_media(session, url, referer):
+        verified = (
+            verify_media(session, url, referer, self.origin_override)
+            if self.origin_override
+            else verify_media(session, url, referer)
+        )
+        if verified:
             return [StreamUrl(req.tmdb_id, req.media_type, self.id, url, referer)]
         return []
 
@@ -312,6 +327,20 @@ class CinesrcBackend(BrowserBackend):
     tv_tail = "-{season}-{episode}"
     page_query = "?back=close&subtitles=auto&subtitlelang=English"
     media_host = "nebula.bright67.online"
+
+
+class VidrockBackend(BrowserBackend):
+    """vidrock.net - HLS ladders incl. 1080p/4K; CDN requires Origin: https://vidrock.net.
+
+    Referer alone gets 403 `Forbidden Origin: (none)`; Origin + page Referer returns 200.
+    The CDN host varies per title (e.g. planetaryodyssey.xyz), so no fixed media_host gate.
+    """
+
+    id = "vidrock"
+    page_template = "https://vidrock.net/embed/{kind}/{id}{tail}"
+    page_query = ""
+    origin_override = "https://vidrock.net"
+    media_host = "planetaryodyssey.xyz"
 
 
 class VidlinkBackend(BrowserBackend):
@@ -385,6 +414,7 @@ BACKENDS: list[Backend] = [
     VidriftBackend(),
     VixsrcBackend(),
     CinesrcBackend(),
+    VidrockBackend(),
     VidlinkBackend(),
 ]
 

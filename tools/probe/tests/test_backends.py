@@ -28,6 +28,7 @@ from backends import (  # noqa: E402
     VidfastBackend,
     VidlinkBackend,
     VidriftBackend,
+    VidrockBackend,
     VixsrcBackend,
     collect_candidates,
     is_media_url,
@@ -405,9 +406,34 @@ def test_registry_includes_browser_backend_last():
     assert ids[:2] == ["vidrift", "vixsrc"], (
         "fast HTTP backends must come first"
     )
-    assert ids[2:] == ["cinesrc", "vidlink"], (
+    assert ids[2:] == ["cinesrc", "vidrock", "vidlink"], (
         "browser-based resolution is slowest, so it must come last"
     )
+
+
+def test_vidrock_passes_origin_header_and_builds_embed_url(monkeypatch):
+    seen = {}
+
+    def fake_run(page_url, timeout_ms=50000):
+        seen["page"] = page_url
+        return {
+            "url": "https://planetaryodyssey.xyz/movie/tok/master.m3u8",
+            "referer": "https://vidrock.net/embed/movie/603",
+        }
+
+    def fake_verify(session, url, referer, origin=None):
+        seen["origin"] = origin
+        seen["referer"] = referer
+        return origin == "https://vidrock.net"
+
+    monkeypatch.setattr(_b, "run_browser_resolve", fake_run)
+    monkeypatch.setattr(_b, "verify_media", fake_verify)
+    got = VidrockBackend().resolve(ResolveRequest(603), FakeSession({}))
+    assert seen["page"] == "https://vidrock.net/embed/movie/603"
+    assert seen["origin"] == "https://vidrock.net"
+    assert seen["referer"] == "https://vidrock.net/embed/movie/603"
+    assert [s.backend for s in got] == ["vidrock"]
+    assert VidrockBackend().page_url(ResolveRequest(1399, "tv", 2, 3)).endswith("/embed/tv/1399/2/3")
 
 
 def test_vidlink_page_urls_and_referer():
