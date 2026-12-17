@@ -110,6 +110,7 @@ def run_queue(
     queue: list[dict],
     budget_seconds: int = 240,
     impls: list | None = None,
+    concurrency: int | None = None,
 ) -> list[StreamUrl]:
     """Resolve every requested title/episode the cache was missing.
 
@@ -119,19 +120,31 @@ def run_queue(
     canaries, cinesrc 2/2, vidlink 1/2, and `queue movie/1437511` answered "no stream" - the
     only backend it tried was the broken one.
 
-    Bounded by wall-clock: a queue of 20 titles through the slow (browser) backends can take
-    longer than the 10-minute CI timeout, and a cancelled run delivers nothing. Items left
-    over stay queued (their attempt counter is what limits retries).
+    A season batch queues one row per episode; resolving those rows concurrently is what
+    makes engine-side prewarm useful (concurrency defaults to 3, env IVRIIR_QUEUE_CONCURRENCY).
+    Bounded by wall-clock: items left after the budget stay queued for the next run.
     """
     streams: list[StreamUrl] = []
     if not queue:
         return streams
+    if concurrency is None:
+        try:
+            concurrency = int(os.environ.get("IVRIIR_QUEUE_CONCURRENCY", "3"))
+        except ValueError:
+            concurrency = 3
+    concurrency = max(1, min(concurrency, len(queue)))
     started = time.monotonic()
+    work: list[tuple[int, dict]] = []
     for index, item in enumerate(queue):
         if time.monotonic() - started > budget_seconds:
-            print(f"  queue: {budget_seconds}s budget spent after {index} titles, "
+            print(f"  queue: {budget_seconds}s budget spent after {len(work)} titles, "
                   f"leaving {len(queue) - index} for the next run")
             break
+        work.append((index, item))
+    if not work:
+        return streams
+
+    def resolve_one(item: dict) -> list[StreamUrl]:
         # The queue row is a single episode for TV, so the request must carry it or we would
         # resolve (and cache) the wrong episode.
         req = ResolveRequest(
@@ -147,10 +160,29 @@ def run_queue(
             impls if impls is not None else BACKEND_IMPLS,
             per_backend_timeout_s=BACKEND_TIMEOUT_S,
         )
-        streams.extend(got)
         label = f"S{req.season}E{req.episode}" if req.media_type == "tv" else ""
         via = f"resolved via {got[0].backend}" if got else "no stream"
-        print(f"  queue {req.media_type}/{req.tmdb_id} {label}: {via}")
+        print(f"  queue {req.media_type}/{req.tmdb_id} {label}: {via}", flush=True)
+        return got
+
+    if concurrency <= 1:
+        for _, item in work:
+            streams.extend(resolve_one(item))
+        return streams
+
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    by_index: dict[int, list[StreamUrl]] = {}
+    with ThreadPoolExecutor(max_workers=min(concurrency, len(work))) as pool:
+        futures = {pool.submit(resolve_one, item): idx for idx, item in work}
+        for fut in as_completed(futures):
+            idx = futures[fut]
+            try:
+                by_index[idx] = fut.result()
+            except Exception:  # noqa: BLE001 - one bad queue row must not lose the batch
+                by_index[idx] = []
+    for idx in sorted(by_index):
+        streams.extend(by_index[idx])
     return streams
 
 

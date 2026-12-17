@@ -207,3 +207,11 @@ Runtime evidence: `qa/runs/tv-lovecraft-prewarm-fast-final-20261217-0953/fast_ba
 
 Runtime evidence: `qa/runs/tv-alcatraz-1080-detail-20261217-1125/detail_prewarm.log`; `qa/runs/tv-alcatraz-1080-swap2-20261217-1132/swap2.log`+`ep3_focus.xml`; `qa/runs/tv-alcatraz-720-abort-20261217-1138/e1_swap.log` (E1 720-only: `switch-failed reason=vidfast_max_720 asked=2160`, `outcome=aborted`, stays vixsrc 720). `EngineApi.probeMaster` media-SPS validation + `proactiveTarget` fast-start plan + 45s/50s playback mint budget; 106 unit tests pass; `qa/test_regressions.py` 4 pass; reports validated PASS.
 
+## Selected-season/focused warming 2026-12-17 15:05 local (emulator-5554 only)
+
+| # | Path / state | Viewport | Expected | Screenshot | Result |
+|---|---|---|---|---|---|
+| S1 | Emulator-5554: fresh Elementary Detail (tmdb=1415), D-pad DOWN x2 focuses SEASON 1 | 1920x1080 | 24 season-1 episode badges settle (logs: 24 premint queued, 24 season-1 checks, 0 other seasons); E1-E5 visible with ?720; focus node SEASON 1 | `qa/runs/emu-selected-season-20261217-1505/01-elementary-s1.png` | PASS |
+
+Runtime evidence: `qa/runs/emu-selected-season-20261217-1505/badges.log` (Elementary S1 24 jobs, 24 checks, 0 other seasons), `focus.log` (`premint focus ... ep=1/2..1/6`, next `premint start ep=1/6`, ep1 top=1080p dt=20735ms, ep6 top=1080p dt=9817ms), `longmire_s2.log` (Longmire season 2 only: 13 queued/13 checks, season 1 = 0), `elementary_s1.xml` focus Season 1. Engine batch endpoints validated locally via wrangler dev (season request/status + alreadyResolved/missing); production deploy pending approval, app logs `season prewarm unavailable` until then. 106 app unit tests pass; probe pytest 62 passed/1 skipped; engine typecheck exit 0; reports validated PASS.
+

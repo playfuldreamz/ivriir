@@ -1214,10 +1214,11 @@ export default {
       })
     }
 
-    // Allow the one other POST route (clients may request a title) through.
+    // Allow the other POST routes (clients may request a title or a whole TV season) through.
     if (
       request.method !== 'GET' &&
       !(pathname === '/v1/request' && request.method === 'POST') &&
+      !(pathname === '/v1/request/season' && request.method === 'POST') &&
       !(pathname === '/v1/resolve' && request.method === 'POST')
     ) {
       return json({ error: 'GET only' }, 405)
@@ -1982,6 +1983,65 @@ export default {
       return json(payload)
     }
 
+    // Compact per-episode cache status for one selected TV season. The client polls this once
+    // per few seconds after POST /v1/request/season instead of hitting /v1/play N times.
+    // "top" mirrors /v1/play's primary-backend ladder (latest live cache row's backend).
+    if (pathname === '/v1/season-status') {
+      const params = new URL(request.url).searchParams
+      const id = Number(params.get('id'))
+      if (!Number.isFinite(id) || id <= 0) return json({ error: 'id (tmdb) required' }, 400)
+      const season = Math.max(1, Number(params.get('season') ?? '1') || 1)
+      const rawEpisodes = (params.get('episodes') ?? '')
+        .split(',')
+        .map((s) => Number(s.trim()))
+        .filter((n) => Number.isInteger(n) && n > 0 && n <= 200)
+      const episodes = Array.from(new Set(rawEpisodes)).sort((a, b) => a - b).slice(0, 100)
+      if (episodes.length === 0) return json({ error: 'episodes required' }, 400)
+      const placeholders = episodes.map(() => '?').join(',')
+      const { results: cacheRows } = await env.DB.prepare(
+        `SELECT episode, backend, url, referer FROM stream_cache
+         WHERE tmdb_id = ? AND media_type = 'tv' AND season = ? AND episode IN (${placeholders})
+           AND portable = 1 AND checked_at >= datetime('now', '-12 hours')
+         ORDER BY checked_at DESC`,
+      )
+        .bind(id, season, ...episodes)
+        .all<{ episode: number; backend: string; url: string; referer: string | null }>()
+      const { results: variantRows } = await env.DB.prepare(
+        `SELECT episode, backend, standard_rung FROM stream_variants
+         WHERE tmdb_id = ? AND media_type = 'tv' AND season = ? AND episode IN (${placeholders})
+           AND checked_at >= datetime('now', '-12 hours')`,
+      )
+        .bind(id, season, ...episodes)
+        .all<{ episode: number; backend: string; standard_rung: number }>()
+      const primaryBackend = new Map<number, string>()
+      for (const c of cacheRows) {
+        const ep = Number(c.episode)
+        // First row per episode is the latest checked_at (primary backend).
+        if (!primaryBackend.has(ep)) primaryBackend.set(ep, c.backend)
+      }
+      const topByEpisode = new Map<number, number>()
+      for (const v of variantRows) {
+        const ep = Number(v.episode)
+        if (primaryBackend.get(ep) !== v.backend) continue
+        const rung = Number(v.standard_rung) || 0
+        if (rung > (topByEpisode.get(ep) ?? 0)) topByEpisode.set(ep, rung)
+      }
+      return json({
+        type: 'tv',
+        tmdbId: id,
+        season,
+        episodes: episodes.map((episode) => {
+          const backend = primaryBackend.get(episode) ?? null
+          return {
+            episode,
+            cached: backend !== null,
+            top: topByEpisode.get(episode) ?? 0,
+            backend,
+          }
+        }),
+      })
+    }
+
     // Play target: which backend/embed to hand the player, gated on health.
     if (pathname === '/v1/play') {
       const params = new URL(request.url).searchParams
@@ -2271,6 +2331,72 @@ export default {
         season,
         episode,
         alreadyResolved: hasLiveStream,
+      })
+    }
+
+    // Batch prewarm for one selected TV season. Every episode still gets its own
+    // stream_requests row because a URL serves one episode; only episodes without a live
+    // portable cache row are queued, and the runner is dispatched once for the whole batch.
+    if (pathname === '/v1/request/season' && request.method === 'POST') {
+      const body = (await request.json().catch(() => null)) as {
+        tmdbId?: number
+        type?: string
+        season?: number
+        episodes?: number[]
+        title?: string
+      } | null
+      const tmdbId = Number(body?.tmdbId)
+      if (!Number.isFinite(tmdbId) || tmdbId <= 0) return json({ error: 'tmdbId required' }, 400)
+      if (body?.type === 'movie') return json({ error: 'season batch request is TV-only' }, 400)
+      const season = Math.max(1, Number(body?.season ?? 1) || 1)
+      const rawEpisodes = Array.isArray(body?.episodes) ? body.episodes : []
+      const episodes = Array.from(
+        new Set(
+          rawEpisodes
+            .map((e) => Number(e))
+            .filter((e) => Number.isInteger(e) && e > 0 && e <= 200),
+        ),
+      )
+        .sort((a, b) => a - b)
+        .slice(0, 100)
+      if (episodes.length === 0) return json({ error: 'episodes required' }, 400)
+      const placeholders = episodes.map(() => '?').join(',')
+      const { results: liveRows } = await env.DB.prepare(
+        `SELECT DISTINCT episode FROM stream_cache
+         WHERE tmdb_id = ? AND media_type = 'tv' AND season = ? AND episode IN (${placeholders})
+           AND portable = 1 AND checked_at >= datetime('now', '-12 hours')`,
+      )
+        .bind(tmdbId, season, ...episodes)
+        .all<{ episode: number }>()
+      const live = new Set(liveRows.map((r) => Number(r.episode)))
+      const missing = episodes.filter((e) => !live.has(e))
+      if (missing.length > 0) {
+        const title = String(body?.title ?? '').slice(0, 160) || null
+        const statements = missing.map((episode) =>
+          env.DB.prepare(
+            `INSERT INTO stream_requests (tmdb_id, media_type, season, episode, title, requested_at)
+             VALUES (?, 'tv', ?, ?, ?, datetime('now'))
+             ON CONFLICT(tmdb_id, media_type, season, episode) DO UPDATE SET
+               requested_at = datetime('now'),
+               attempts = 0,
+               resolved_at = NULL,
+               title = COALESCE(excluded.title, title)`,
+          ).bind(tmdbId, season, episode, title),
+        )
+        await env.DB.batch(statements)
+        if (env.QUEUE_DAEMON !== '1') {
+          ctx.waitUntil(kickRunner(env, 'probe-queue.yml'))
+        }
+      }
+      return json({
+        queued: missing.length > 0,
+        tmdbId,
+        season,
+        requested: episodes.length,
+        missing,
+        alreadyResolved: live.size,
+        delegated: missing.length > 0 && env.QUEUE_DAEMON === '1',
+        dispatched: missing.length > 0 && env.QUEUE_DAEMON !== '1',
       })
     }
 

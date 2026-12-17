@@ -1,5 +1,6 @@
 package com.ivriir.tv
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -85,6 +86,104 @@ object EngineApi {
             }
         } catch (_: Exception) {
             // Best effort: the next play attempt simply tries again.
+        }
+    }
+
+    data class SeasonRequestResult(
+        val queued: Boolean,
+        val requested: Int,
+        val missing: List<Int>,
+        val alreadyResolved: Int,
+        val delegated: Boolean,
+        val dispatched: Boolean,
+    )
+
+    /**
+     * Batch engine prewarm for one selected TV season. One POST upserts every missing episode
+     * into the runner queue so portable backends resolve the season concurrently instead of one
+     * title at a time from the device.
+     */
+    fun requestSeason(
+        tmdbId: Int,
+        type: String,
+        title: String,
+        season: Int,
+        episodes: List<Int>,
+    ): SeasonRequestResult? {
+        if (type != "tv") return null
+        val eps = episodes.distinct().sorted().take(100)
+        if (eps.isEmpty()) return null
+        try {
+            val arr = JSONArray()
+            eps.forEach { arr.put(it) }
+            val body = JSONObject()
+                .put("tmdbId", tmdbId)
+                .put("type", type)
+                .put("title", title)
+                .put("season", season)
+                .put("episodes", arr)
+                .toString()
+                .toRequestBody("application/json".toMediaType())
+            for (base in bases) {
+                try {
+                    val req = Request.Builder().url(base + "/v1/request/season").post(body).build()
+                    http.newCall(req).execute().use { res ->
+                        if (!res.isSuccessful) return@use
+                        val o = JSONObject(res.body?.string() ?: "{}")
+                        val missingArr = o.optJSONArray("missing")
+                        val missing = ArrayList<Int>()
+                        if (missingArr != null) {
+                            for (i in 0 until missingArr.length()) missing.add(missingArr.optInt(i))
+                        }
+                        return SeasonRequestResult(
+                            queued = o.optBoolean("queued", false),
+                            requested = o.optInt("requested", eps.size),
+                            missing = missing,
+                            alreadyResolved = o.optInt("alreadyResolved", 0),
+                            delegated = o.optBoolean("delegated", false),
+                            dispatched = o.optBoolean("dispatched", false),
+                        )
+                    }
+                } catch (_: IOException) {
+                    // try the next base
+                }
+            }
+        } catch (_: Exception) {
+            // Best effort: quick badges and vidfast warming still run without the engine queue.
+        }
+        return null
+    }
+
+    data class SeasonEpisodeCache(
+        val episode: Int,
+        val cached: Boolean,
+        val topRung: Int,
+        val backend: String?,
+    )
+
+    /** Compact poll of engine-cached portable streams for selected-season episodes. */
+    fun seasonStatus(tmdbId: Int, season: Int, episodes: List<Int>): Map<Int, SeasonEpisodeCache>? {
+        val eps = episodes.distinct().sorted().take(100)
+        if (eps.isEmpty()) return null
+        return try {
+            val json = getJson(
+                "/v1/season-status?id=$tmdbId&season=$season&episodes=${eps.joinToString(",")}",
+            )
+            val arr = json.optJSONArray("episodes") ?: return emptyMap()
+            val out = HashMap<Int, SeasonEpisodeCache>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val ep = o.optInt("episode")
+                out[ep] = SeasonEpisodeCache(
+                    episode = ep,
+                    cached = o.optBoolean("cached", false),
+                    topRung = o.optInt("top", 0),
+                    backend = if (o.isNull("backend")) null else o.optString("backend"),
+                )
+            }
+            out
+        } catch (_: Exception) {
+            null
         }
     }
 

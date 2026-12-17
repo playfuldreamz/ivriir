@@ -1849,39 +1849,64 @@ private fun DetailScreen(
         VidfastMintCache.preferSeason(item.tmdbId, item.type, seasonNo)
     }
 
-    // Series: resolve the quick badges (engine + vixsrc) for EVERY episode concurrently, and
-    // pre-mint vidfast in the background for upgrades. The WebView mint is slow on the Fire TV
-    // (~20 s per episode) and all WebViews in this app share ONE Chromium renderer process
-    // (measured 2026-12-17: 2 workers each took 33-43 s vs 19-25 s solo, no aggregate gain), so
-    // the UI must never wait on that queue: every episode tile gets its proven vixsrc/engine
-    // badges within seconds while vidfast upgrades arrive later as mints land.
-    LaunchedEffect(item.tmdbId, item.type, tvInfo, blockedReason) {
+    // Series: warm ONLY the selected season. All episodes of that season run the quick HTTP
+    // checks (engine + vixsrc) in parallel and the slow vidfast queue is promoted to the
+    // focused episode as D-pad focus moves. Previously every season was queued (Elementary
+    // put 154 episode jobs behind one Detail visit), diluting time-to-1080 for the season the
+    // user is actually browsing. The engine also gets one batch request for the selected
+    // season so portable backends can warm it server-side; cache polls update badges when
+    // those streams land.
+    LaunchedEffect(item.tmdbId, item.type, tvInfo, blockedReason, seasonIdx) {
         if (!isTv) return@LaunchedEffect
         val info = tvInfo ?: return@LaunchedEffect
         if (blockedReason != null) {
             VidfastMintCache.cancelWarm()
             return@LaunchedEffect
         }
-        val all = info.seasons.flatMap { s ->
-            (1..s.episodes.coerceAtLeast(0)).map { s.number to it }
-        }.distinct()
-        if (all.isEmpty()) return@LaunchedEffect
+        val selectedSeason = info.seasons.getOrNull(seasonIdx)
+            ?: info.seasons.firstOrNull() ?: return@LaunchedEffect
+        val seasonNo = selectedSeason.number
+        val epNumbers = (1..selectedSeason.episodes.coerceAtLeast(0)).toList()
+        if (epNumbers.isEmpty()) return@LaunchedEffect
+        // A season switch must not keep the previous season's WebView jobs alive.
+        VidfastMintCache.cancelWarm()
         val deviceCapRung = QualityMenuPolicy.deviceCapRung(
             DeviceCapabilities.supportsUhd24("video/avc") ||
                 DeviceCapabilities.supportsUhd24("video/hevc"),
         )
         val device4k = deviceCapRung >= 2160
-        all.forEach { (s, e) ->
-            episodeQualities[episodeQualityKey(s, e)] = EpisodeQuality.checking(deviceCapRung)
+        epNumbers.forEach { epNo ->
+            episodeQualities[episodeQualityKey(seasonNo, epNo)] = EpisodeQuality.checking(deviceCapRung)
         }
         val activity = ctx.findActivity() ?: return@LaunchedEffect
         val pref = PlayerPrefs.quality(ctx)
         val target = if (device4k && QualityMenuPolicy.allowsBest4k(pref)) 2160 else 1080
-        val visibleSeason = info.seasons.getOrNull(seasonIdx)?.number
-            ?: info.seasons.firstOrNull()?.number ?: 1
-        val ordered = all.sortedBy { if (it.first == visibleSeason) 0 else 1 }
+        val engineReq = kotlinx.coroutines.CompletableDeferred<EngineApi.SeasonRequestResult?>()
         coroutineScope {
-            ordered.forEach { (seasonNo, epNo) ->
+            // Batch engine prewarm: one POST queues every missing episode of the selected
+            // season for the portable resolver path; the runner resolves them concurrently.
+            launch {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        EngineApi.requestSeason(item.tmdbId, item.type, item.title, seasonNo, epNumbers)
+                    }.getOrNull()
+                }
+                engineReq.complete(res)
+                if (res != null) {
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "season prewarm queued tmdb=${item.tmdbId} season=$seasonNo eps=${epNumbers.size} " +
+                            "missing=${res.missing.size} already=${res.alreadyResolved} " +
+                            "delegated=${res.delegated} dispatched=${res.dispatched}",
+                    )
+                } else {
+                    android.util.Log.i(
+                        "IvriirDiag",
+                        "season prewarm unavailable tmdb=${item.tmdbId} season=$seasonNo eps=${epNumbers.size}",
+                    )
+                }
+            }
+            epNumbers.forEach { epNo ->
                 launch {
                     val qKey = episodeQualityKey(seasonNo, epNo)
                     val cached = VidfastMintCache.peek(item.tmdbId, item.type, seasonNo, epNo)
@@ -2015,6 +2040,47 @@ private fun DetailScreen(
                                 "IvriirDiag",
                                 "episode quality tmdb=${item.tmdbId} season=$seasonNo ep=$epNo " +
                                     "top=${vx2Top}p src=vixsrc-direct engine=${engineTop}p mint=${mintTopLogged}p",
+                            )
+                        }
+                    }
+                }
+            }
+            // Pick up portable streams as the engine runner resolves the batch queue; one
+            // compact status request per poll instead of N /v1/play calls.
+            launch {
+                val res = engineReq.await() ?: return@launch
+                if (res.missing.isEmpty()) return@launch
+                val pending = res.missing.toMutableSet()
+                val deadline = android.os.SystemClock.elapsedRealtime() + 90_000L
+                while (pending.isNotEmpty() &&
+                    android.os.SystemClock.elapsedRealtime() < deadline &&
+                    !tvPlaybackPending
+                ) {
+                    kotlinx.coroutines.delay(3_000L)
+                    if (tvPlaybackPending) break
+                    val statuses = withContext(Dispatchers.IO) {
+                        runCatching {
+                            EngineApi.seasonStatus(item.tmdbId, seasonNo, pending.toList())
+                        }.getOrNull()
+                    } ?: continue
+                    for ((ep, st) in statuses) {
+                        if (!st.cached) continue
+                        pending.remove(ep)
+                        val qKey = episodeQualityKey(seasonNo, ep)
+                        val cur = episodeQualities[qKey]
+                        val curTop = if (cur == null || cur.checking) 0 else cur.topRung
+                        if (st.topRung > curTop && !tvPlaybackPending) {
+                            episodeQualities[qKey] = EpisodeQuality(
+                                checking = false,
+                                topRung = st.topRung,
+                                source = "cached",
+                                failed = st.topRung < 720,
+                                deviceCapRung = deviceCapRung,
+                            )
+                            android.util.Log.i(
+                                "IvriirDiag",
+                                "episode engine tmdb=${item.tmdbId} season=$seasonNo ep=$ep " +
+                                    "top=${st.topRung}p src=cached backend=${st.backend ?: "-"}",
                             )
                         }
                     }
@@ -3229,6 +3295,9 @@ private fun DetailScreen(
                     qualities = episodeQualities,
                     loading = episodesLoading,
                     error = episodesError,
+                    onEpisodeFocused = { epNo ->
+                        VidfastMintCache.focusEpisode(item.tmdbId, item.type, season.number, epNo)
+                    },
                     onSelectSeason = { idx ->
                         seasonIdx = idx
                         episode = 1
@@ -3423,6 +3492,7 @@ private fun EpisodeShelf(
     qualities: Map<String, EpisodeQuality> = emptyMap(),
     loading: Boolean,
     error: String?,
+    onEpisodeFocused: (Int) -> Unit = {},
     onSelectSeason: (Int) -> Unit,
     onPlay: (EngineApi.Episode) -> Unit,
 ) {
@@ -3542,6 +3612,7 @@ private fun EpisodeShelf(
                     next = progress > 0f && progress < 0.9f,
                     quality = qualities[episodeQualityKey(season, ep.number)],
                     onClick = { onPlay(ep) },
+                    onFocus = { onEpisodeFocused(ep.number) },
                 )
             }
         }
@@ -3646,6 +3717,7 @@ private fun EpisodeRow(
     next: Boolean,
     quality: EpisodeQuality? = null,
     onClick: () -> Unit,
+    onFocus: () -> Unit = {},
 ) {
     var focused by remember { mutableStateOf(false) }
     val epName = ep.name.ifBlank { Str.episodeFallbackName(ep.number) }
@@ -3657,7 +3729,10 @@ private fun EpisodeRow(
     Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier.fillMaxWidth()
-                .onFocusChanged { focused = it.isFocused }
+                .onFocusChanged {
+                    focused = it.isFocused
+                    if (it.isFocused) onFocus()
+                }
                 .clickable(onClick = onClick)
                 .sgClearA11y(
                     Str.episodeRowA11y(ep.number, epName, ep.runtime, stateLabel.ifBlank { null }),

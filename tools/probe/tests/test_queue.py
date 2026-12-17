@@ -81,6 +81,45 @@ def test_queue_keeps_the_requested_episode():
     assert (got[0].season, got[0].episode) == (2, 3), "a queue row is one episode"
 
 
+def test_queue_resolves_season_batch_concurrently_and_preserves_order():
+    import threading
+    import time
+
+    class SlowBackend:
+        def __init__(self):
+            self.active = 0
+            self.max_active = 0
+            self.lock = threading.Lock()
+
+        def resolve(self, req, session):
+            with self.lock:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+            time.sleep(0.08)
+            with self.lock:
+                self.active -= 1
+            return [
+                probe.StreamUrl(
+                    req.tmdb_id,
+                    req.media_type,
+                    "vidrock",
+                    f"https://cdn.example/s1e{req.episode}.m3u8",
+                    season=req.season,
+                    episode=req.episode,
+                )
+            ]
+
+    backend = SlowBackend()
+    queue = [
+        {"tmdbId": 1415, "type": "tv", "season": 1, "episode": ep}
+        for ep in (1, 2, 3, 4, 5, 6)
+    ]
+    got = probe.run_queue(queue, budget_seconds=10, impls=[backend], concurrency=3)
+    assert backend.max_active >= 2, "season batch rows must resolve in parallel"
+    assert [s.episode for s in got] == [1, 2, 3, 4, 5, 6], "parallel results keep queue order"
+    assert all(s.season == 1 and s.portable for s in got)
+
+
 def test_queue_budget_stops_before_touching_more_titles(monkeypatch):
     ticks = iter(range(0, 10_000, 300))
     monkeypatch.setattr(probe.time, "monotonic", lambda: next(ticks))

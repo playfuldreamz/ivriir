@@ -217,6 +217,25 @@ internal object VidfastMintCache {
         }
     }
 
+    /**
+     * Promote the focused episode's queued show-prefetch job to the front of the pending list
+     * without cancelling the currently running mint (rapid D-pad focus changes must not thrash
+     * the WebView). Completed entries and running jobs are no-ops.
+     */
+    fun focusEpisode(tmdbId: Int, type: String, season: Int, episode: Int) {
+        val key = Key(tmdbId, type, season, episode)
+        synchronized(lock) {
+            if (peekLocked(key) != null) return
+            if (running.any { it.key == key }) return
+            val job = pending.firstOrNull { it.key == key && it.source == "show" } ?: return
+            pending.remove(job)
+            val explicit = pending.indexOfFirst { it.priority && it.source != "show" }
+            if (explicit >= 0) pending.add(explicit, job) else pending.addFirst(job)
+            log("premint focus tmdb=$tmdbId ep=$season/$episode")
+            wake.trySend(Unit)
+        }
+    }
+
     private fun request(
         context: Context,
         tmdbId: Int,
