@@ -26,6 +26,20 @@ import androidx.media3.exoplayer.source.MediaLoadData
 object PlaybackDiagnostics {
     private const val TAG = "IvriirDiag"
 
+    private data class ActiveLoad(val taskId: Long, val startedAtMs: Long)
+    private val activeLoads = java.util.concurrent.ConcurrentHashMap<ExoPlayer, ActiveLoad>()
+
+    /** How long the current non-manifest load has been in flight (0 when idle). */
+    fun activeLoadAgeMs(player: ExoPlayer): Long {
+        val a = activeLoads[player] ?: return 0L
+        return (android.os.SystemClock.elapsedRealtime() - a.startedAtMs).coerceAtLeast(0L)
+    }
+
+    private fun clearActive(player: ExoPlayer, taskId: Long) {
+        val cur = activeLoads[player] ?: return
+        if (cur.taskId == taskId) activeLoads.remove(player, cur)
+    }
+
     fun attach(
         player: ExoPlayer,
         label: String,
@@ -50,6 +64,7 @@ object PlaybackDiagnostics {
                 loadEventInfo: LoadEventInfo,
                 mediaLoadData: MediaLoadData,
             ) {
+                clearActive(player, loadEventInfo.loadTaskId)
                 loadCount++
                 val bytes = (loadEventInfo.bytesLoaded.coerceAtLeast(0)).toLong()
                 bytesTotal += bytes
@@ -60,6 +75,9 @@ object PlaybackDiagnostics {
                 val buffer = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0)
                 val host = runCatching { android.net.Uri.parse(loadEventInfo.uri.toString()).host }
                     .getOrNull() ?: "?"
+                val uriTail = if (host.isNullOrEmpty()) {
+                    " uri=${loadEventInfo.uri.toString().takeLast(56)}"
+                } else ""
                 val vf = player.videoFormat
                 val rendition = if (vf == null) "?" else "${vf.width}x${vf.height}"
                 Log.i(
@@ -68,7 +86,7 @@ object PlaybackDiagnostics {
                         "bytes=$bytes ms=$ms mbps=${"%.2f".format(mbps)} " +
                         "bufferMs=$buffer posMs=${player.currentPosition} " +
                         "track=${mediaLoadData.trackFormat?.width}x${mediaLoadData.trackFormat?.height} " +
-                        "rend=$rendition dropped=${player.videoDecoderCounters?.droppedBufferCount ?: -1}",
+                        "rend=$rendition dropped=${player.videoDecoderCounters?.droppedBufferCount ?: -1}$uriTail",
                 )
             }
 
@@ -93,16 +111,23 @@ object PlaybackDiagnostics {
                 mediaLoadData: MediaLoadData,
             ) {
                 if (mediaLoadData.dataType == C.DATA_TYPE_MANIFEST) return
+                activeLoads[player] = ActiveLoad(
+                    loadEventInfo.loadTaskId,
+                    android.os.SystemClock.elapsedRealtime(),
+                )
                 val f = mediaLoadData.trackFormat
                 // Host matters: it is the only way to tell a cinesrc (nebula) 2160 request
                 // from a vidfast (greenkite) one on the same trace.
                 val host = runCatching {
                     android.net.Uri.parse(loadEventInfo.uri.toString()).host
                 }.getOrNull() ?: "?"
+                val uriTail = if (host.isEmpty()) {
+                    " uri=${loadEventInfo.uri.toString().takeLast(56)}"
+                } else ""
                 Log.i(
                     TAG,
                     "loadStart host=$host track=${f?.width}x${f?.height} " +
-                        "type=${typeName(mediaLoadData.dataType)}",
+                        "type=${typeName(mediaLoadData.dataType)}$uriTail",
                 )
             }
 
@@ -113,6 +138,7 @@ object PlaybackDiagnostics {
                 error: java.io.IOException,
                 wasCanceled: Boolean,
             ) {
+                clearActive(player, loadEventInfo.loadTaskId)
                 val host = runCatching {
                     android.net.Uri.parse(loadEventInfo.uri.toString()).host
                 }.getOrNull() ?: "?"
@@ -128,13 +154,17 @@ object PlaybackDiagnostics {
                 loadEventInfo: LoadEventInfo,
                 mediaLoadData: MediaLoadData,
             ) {
+                clearActive(player, loadEventInfo.loadTaskId)
                 val host = runCatching {
                     android.net.Uri.parse(loadEventInfo.uri.toString()).host
                 }.getOrNull() ?: "?"
+                val uriTail = if (host.isEmpty()) {
+                    " uri=${loadEventInfo.uri.toString().takeLast(56)}"
+                } else ""
                 Log.w(
                     TAG,
                     "loadCanceled host=$host type=${typeName(mediaLoadData.dataType)} " +
-                        "track=${mediaLoadData.trackFormat?.width}x${mediaLoadData.trackFormat?.height}",
+                        "track=${mediaLoadData.trackFormat?.width}x${mediaLoadData.trackFormat?.height}$uriTail",
                 )
             }
 
@@ -247,6 +277,9 @@ object PlaybackDiagnostics {
         }
         player.addAnalyticsListener(listener)
         Log.i(TAG, "attached label=$label")
-        return { player.removeAnalyticsListener(listener) }
+        return {
+            player.removeAnalyticsListener(listener)
+            activeLoads.remove(player)
+        }
     }
 }

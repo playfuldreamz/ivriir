@@ -611,23 +611,16 @@ object EngineApi {
         }
         fun intOrNull(name: String): Int? =
             if (json.isNull(name)) null else json.optInt(name).takeIf { it > 0 }
-        // Drop subtitles that 404. vidrift's subtitle endpoint is TMDB-keyed and still works
-        // for many titles, but for others it returns 404 and ExoPlayer retries six times during
-        // startup - measured on AFTMM: 6 x 404 from embed.vidrift.net spanning ~12 s, which is
-        // exactly the cold-start window a 4K open needs. Probe once, keep only 200s.
-        // 1.2 s per probe: a hanging subtitle host must never delay PLAY. The probe only runs
-        // for the handful of subtitle URLs the engine returns, and a 404 answers in ms.
-        val probeClient = http.newBuilder().callTimeout(1200, TimeUnit.MILLISECONDS).build()
-        val liveSubs = subs.filter { s ->
-            runCatching {
-                val req = Request.Builder().url(s.url).head().build()
-                probeClient.newCall(req).execute().use { it.isSuccessful }
-            }.getOrDefault(false)
-        }
+        // No blocking HEAD probe here: the old probe only caught 404s (a 404 answered in ms)
+        // but let the slow 2-10 s GET body through, and attaching that URL to ExoPlayer stalled
+        // HLS loading and collapsed the bandwidth meter (measured 2026-12-16 on movie 603).
+        // SubtitleStore fetches the body off the player path; PlayerScreen attaches only local
+        // files, so 404s and slow hosts never touch ExoPlayer at all.
+        SubtitleStore.prefetchAsync(subs)
         return Playback(
             options = out,
             hlsUrl = if (json.isNull("hlsUrl")) null else json.optString("hlsUrl").ifEmpty { null },
-            subtitles = liveSubs,
+            subtitles = subs,
             hlsReferer = if (json.isNull("hlsReferer")) null else json.optString("hlsReferer").ifEmpty { null },
             hlsMimeType = if (json.isNull("hlsMimeType")) null else json.optString("hlsMimeType").ifEmpty { null },
             variants = variants,

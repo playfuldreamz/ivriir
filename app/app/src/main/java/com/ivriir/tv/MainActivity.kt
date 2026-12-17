@@ -81,8 +81,10 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -95,6 +97,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -268,6 +271,7 @@ class MainActivity : ComponentActivity() {
         // One shared swap cache for the whole process; the player reads through it so a prefetch is
         // a local HIT rather than a re-fetch. Installed once, cleared on every title change.
         SwapCache.install(this)
+        SubtitleStore.install(applicationContext)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 App(
@@ -4494,7 +4498,15 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
     var linkProbeMbps by remember { mutableStateOf(0.0) }
     var linkProbeStage by remember { mutableStateOf(Str.checkingLink) }
     var linkProbeDone by remember { mutableStateOf(false) }
+    // Subtitles for the overlay MUST be local parsed cues (SubtitleStore). A remote side-loaded
+    // subtitle configuration in the MediaItem is merged into the HLS MediaPeriod by Media3 1.5.1,
+    // stalls video segment loading while it fetches, and feeds its slow transfer to the bandwidth
+    // meter (measured movie 603: 4.18 s, meter 72 Mbps -> 187 kbps, rebuffer).
+    var resolvedSubtitles by remember(request.subtitles) {
+        mutableStateOf<List<SubtitleStore.LocalSubtitle>>(emptyList())
+    }
     LaunchedEffect(Unit) {
+        SubtitleStore.prefetchAsync(request.subtitles)
         val first = allAttempts.firstOrNull()
         val sample = if (first == null) null else withContext(Dispatchers.IO) {
             LinkProbe.probe(first.url, first.referer, first.headers)
@@ -4566,6 +4578,15 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 android.util.Log.w("IvriirDiag", "linkprefetch failed: ${it.javaClass.simpleName}: ${it.message}")
             }
         }
+        val localSubs = withContext(Dispatchers.IO) {
+            SubtitleStore.resolveLocal(context, request.subtitles)
+        }
+        resolvedSubtitles = localSubs
+        android.util.Log.i(
+            "IvriirDiag",
+            "subtitles local=${localSubs.size}/${request.subtitles.size} " +
+                "pending=${request.subtitles.size - localSubs.size}",
+        )
         linkProbeDone = true
     }
     // Append [cand] and return its index in allAttempts. Dedupes identical backend+url so a
@@ -4891,7 +4912,7 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                         // the new MediaItem with emptyList(), so currentTracks lost every text track
                         // and the SUBTITLES pill silently dropped to OFF (measured 2026-12-15:
                         // subsmenu n=0 tracks=[] on vidfast-direct after the switch).
-                        mediaItemFor = { c -> buildMediaItem(c.url, request.subtitles, c.mimeType) },
+                        mediaItemFor = { c -> buildMediaItem(c.url, c.mimeType) },
                         onCommitted = { b ->
                             // B has a frame: show it, start it, and release A. B is a bare player
                             // (no PlayerScreen), so the pin and audio are applied here.
@@ -5227,11 +5248,11 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     // One mint path (prefetch + serialised) for all switch entry points.
                     startVidfastSwitch(want, "menu")
                 },
-                subtitles = request.subtitles,
+                localSubtitles = resolvedSubtitles,
                 // A source switch (Quality Menu -> 4K) resumes where the user was; 0 = start.
                 startPositionMs = if (resumeAfterSwitchMs > 0) resumeAfterSwitchMs else request.startPositionMs,
                 onReady = { status = "playing" },
-                onProgress = { pos, dur, bufAhead ->
+                onProgress = { pos, dur, bufAhead, loadAgeMs, wanted ->
                     latestPos = pos
                     latestDur = dur
                     val now = System.currentTimeMillis()
@@ -5247,32 +5268,39 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                     if (!watchdogFired) {
                         if (sawFrame && lastProgressPos >= 0 && pos > lastProgressPos) sawPlayback = true
                         if (pos > lastProgressPos) lastProgressPos = pos
-                        if (pos > stallPos) {
+                        val advanced = pos > stallPos
+                        if (advanced) {
                             stallPos = pos
                             stallSince = now
-                        } else if (
+                        }
+                        val frozen = !advanced && PlaybackPolicy.stalled(
+                            pos, stallPos, stallSince, now,
                             // Startup grace: before the first frame a cold origin legitimately
                             // takes 10-12 s, and a 3 s clock from player creation fired a 14 s
                             // vidfast mint 2 s BEFORE cinesrc's first load (measured AFTMM
                             // 00:58:15 mint vs 00:58:17 loadStart). Only a freeze AFTER playback
                             // started is a stall. The first frame alone is not enough: a 4K player
                             // fills its 10 s startup cushion after the frame renders.
-                            PlaybackPolicy.stalled(
-                                pos, stallPos, stallSince, now,
-                                // Cold cinesrc startup measured 13 s on AFTMM (2160 master at
-                                // t+3, first 1080 segment at t+13, first frame at t+13.3) and a
-                                // 12 s grace fired 1.3 s BEFORE the first frame. 20 s is above
-                                // the measured cold open and still far below 'user thinks it hung'.
-                                if (sawPlayback) 3_000L else 20_000L,
-                            )
-                        ) {
+                            // Measured: cold cinesrc startup 13 s on AFTMM -> 20 s grace.
+                            if (sawPlayback) 3_000L else 20_000L,
+                        )
+                        // Predictive slow-segment failover: a segment fetch in flight for 8+ s while
+                        // the buffer ahead is already <= 12 s is about to rebuffer. Measured on movie
+                        // 603: cinesrc CDN segment playlist_002.jpeg stalled indefinitely (also 15 s
+                        // timeout from PC at 1.8/4.4 MB); the old watchdog only fired 3 s AFTER the
+                        // buffer ran dry, guaranteeing a visible rebuffer. Switch while pixels are
+                        // still on screen instead. Paused playback and healthy deep buffers exempt.
+                        val slowLoad = wanted && sawPlayback && loadAgeMs >= 8_000L &&
+                            bufAhead in 0..12_000L
+                        if (frozen || slowLoad) {
                             watchdogFired = true
                             val asked = PlayerPrefs.quality(context)?.takeIf { it > 0 }
                                 ?: request.contractRung
                             resumeAfterSwitchMs = pos
                             android.util.Log.i(
                                 "IvriirDiag",
-                                "watchdog trigger frozen=${if (sawPlayback) 3 else 20}s asked=$asked attempt=$attempt " +
+                                "watchdog trigger reason=${if (slowLoad) "slowload" else "frozen"} " +
+                                    "loadAgeMs=$loadAgeMs frozen=${if (sawPlayback) 3 else 20}s asked=$asked attempt=$attempt " +
                                     "backend=${allAttempts.getOrNull(attempt)?.backend} buf=${bufAhead}ms",
                             )
                             // A >=1080 contract must never rescue to vixsrc (720 ceiling).
@@ -6006,8 +6034,17 @@ private data class QualityChoice(
     val vidfast: Boolean = false,
 )
 
-/** One subtitle choice: a text track, indexable back into `Tracks.groups`. */
-private data class SubtitleChoice(val groupIndex: Int, val trackIndex: Int, val label: String, val selected: Boolean)
+/**
+ * One subtitle choice: either an HLS text track indexable back into `Tracks.groups`, or our
+ * locally cached side-loaded subtitle (localIndex >= 0) rendered by the Compose cue overlay.
+ */
+private data class SubtitleChoice(
+    val groupIndex: Int,
+    val trackIndex: Int,
+    val label: String,
+    val selected: Boolean,
+    val localIndex: Int = -1,
+)
 
 
 /** One audio choice: an audio track, indexable back into `Tracks.groups`. */
@@ -6181,12 +6218,14 @@ private fun NativePlayer(
     heldFrame: android.graphics.Bitmap? = null,
     /** The primary surface was created/changed, so PixelCopy has a target. */
     onSurface: (android.view.SurfaceView?) -> Unit = {},
-    subtitles: List<EngineApi.Subtitle>,
+    /** Subtitles rendered by our own overlay from locally cached cues (never side-loaded into ExoPlayer). */
+    localSubtitles: List<SubtitleStore.LocalSubtitle>,
     startPositionMs: Long,
     onReady: () -> Unit,
-    // (position, duration, bufferedAheadMs): the watchdog needs the buffer level to tell a
-    // hung fetch (buffer empty) from a decoder stall (buffer non-empty).
-    onProgress: (Long, Long, Long) -> Unit,
+    // (position, duration, bufferedAheadMs, activeLoadAgeMs, wanted): the watchdog needs buffer
+    // level + how long the current segment fetch has been in flight to tell a hung fetch from a
+    // decoder stall, and "wanted" (playWhenReady && !userPaused) so paused playback never trips it.
+    onProgress: (Long, Long, Long, Long, Boolean) -> Unit,
     onError: (String) -> Unit,
     onEnded: () -> Unit,
     /** Intro segment: the skip control is live while the playhead is inside it. */
@@ -6216,8 +6255,19 @@ private fun NativePlayer(
     }
     // Used to fetch/parse the master playlist when the quality menu opens.
     val scope = rememberCoroutineScope()
-    // Explicit subtitle choice survives source failover (attemptKey changes / standby adoption).
+    // Explicit embedded-track subtitle choice survives source failover (attemptKey / standby).
     var subtitlePref by remember { mutableStateOf<SubtitlePref?>(null) }
+    // Side-loaded subtitles are rendered by our Compose cue overlay from SubtitleStore's local
+    // cache, never via MediaItem.SubtitleConfiguration (Media3 merges those into the HLS
+    // MediaPeriod; while the subtitle loads, MergingMediaPeriod.isLoading halts video segment
+    // loading for seconds and a slow subtitle transfer collapses the bandwidth meter).
+    var localSubOn by remember { mutableStateOf(true) }
+    var localSubLabel by remember(localSubtitles) {
+        mutableStateOf(localSubtitles.firstOrNull()?.label ?: "")
+    }
+    val activeLocalSub = localSubtitles.firstOrNull { it.label == localSubLabel }
+        ?: localSubtitles.firstOrNull()
+    var localCueText by remember { mutableStateOf<String?>(null) }
     // Read once per player instance; changes go through applyQuality().
     // A QA pin wins for this playback only and is never persisted.
     val savedQuality = remember(attemptKey) { if (pinHeight > 0) pinHeight else PlayerPrefs.quality(context) }
@@ -6349,6 +6399,9 @@ private fun NativePlayer(
             trackSelectionParameters = trackSelectionParameters.buildUpon()
                 .setPreferredAudioLanguage("en")
                 .setPreferredTextLanguage("en")
+                // Our local subtitle overlay owns side-loaded captions; keep embedded text tracks
+                // out of the renderer until the user explicitly selects one from the SUBTITLES menu.
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, localSubtitles.isNotEmpty() && localSubOn)
                 // Prefer HEVC over H.264 when a source offers both: on this SoC (mt8695) HEVC is
                 // the hardware-efficient path and 4K H.264 is the one that drops frames.
                 // HEVC before H.264 only: this SoC has no hardware AV1 decoder, so listing AV1
@@ -6837,7 +6890,7 @@ private fun NativePlayer(
         restoreSubtitlePref(exoPlayer, subtitlePref)
         if (adoptedPlayer == null) {
             // Adopted standby players already have their media source prepared and playing.
-            exoPlayer.setMediaSource(sourceFactory.createMediaSource(buildMediaItem(hlsUrl, subtitles, mimeType)))
+            exoPlayer.setMediaSource(sourceFactory.createMediaSource(buildMediaItem(hlsUrl, mimeType)))
             exoPlayer.prepare()
             // Direct proof that the master read is a local HIT (the prefetch wrote the same key).
             android.util.Log.i(
@@ -7056,7 +7109,7 @@ private fun NativePlayer(
             }
             warmPosMs.set(position)
             audioLang = currentAudioLanguage(exoPlayer)
-            subsOn = currentSubtitlesOn(exoPlayer)
+            subsOn = currentSubtitlesOn(exoPlayer) || (localSubOn && activeLocalSub != null)
             val nowRend = PlaybackPolicy.standardRung(
                 exoPlayer.videoFormat?.width,
                 exoPlayer.videoFormat?.height,
@@ -7141,8 +7194,40 @@ private fun NativePlayer(
             // Overwriting it with ABR's current rung turned Auto into a pin (the rail then
             // highlighted 1080p as if chosen) and let a transient dip move the user's target.
             // Decoded state lives in `activeHeight`; the UI presents both.
-            onProgress(position, duration, (buffered - position).coerceAtLeast(0))
+            onProgress(
+                position,
+                duration,
+                (buffered - position).coerceAtLeast(0),
+                PlaybackDiagnostics.activeLoadAgeMs(exoPlayer),
+                exoPlayer.playWhenReady && !userPaused,
+            )
             kotlinx.coroutines.delay(500)
+        }
+    }
+
+    // Cue overlay: side-loaded captions come from our local cache and are timed off the same
+    // playhead. Ticker is 120 ms so captions land close to the frame without per-frame Compose
+    // work; state only changes when the active cue text changes.
+    LaunchedEffect(attemptKey, localSubOn, activeLocalSub?.url) {
+        val sub = activeLocalSub
+        if (!localSubOn || sub == null) {
+            localCueText = null
+            return@LaunchedEffect
+        }
+        while (true) {
+            val txt = SubtitleStore.textAt(sub.cues, exoPlayer.currentPosition)
+            if (txt != localCueText) localCueText = txt
+            kotlinx.coroutines.delay(120)
+        }
+    }
+    // Adopted standby players are built elsewhere; apply the same "local overlay owns captions"
+    // state so embedded text tracks cannot double-render.
+    LaunchedEffect(attemptKey) {
+        if (localSubtitles.isNotEmpty() && localSubOn && (subtitlePref == null || subtitlePref?.off == true)) {
+            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .build()
         }
     }
 
@@ -7306,11 +7391,22 @@ private fun NativePlayer(
         }
     }
     fun openSubtitleMenu() {
-        // One row per text track the SOURCE actually exposes (HLS in-manifest tracks plus any
-        // side-loaded subtitle configuration); labels are language names + source-declared
-        // accessibility tags (SDH / CC / FORCED). "Off" is appended as the last row. Opens on
-        // the active track (or Off), never blindly on row 0.
+        // Local side-loaded subtitle(s) first (cached cues rendered by the overlay), then any
+        // text tracks the HLS source exposes in-manifest. Labels are language names + source
+        // declared accessibility tags. "Off" is appended as the last row. Opens on the active
+        // track (or Off), never blindly on row 0.
         val choices = ArrayList<SubtitleChoice>()
+        localSubtitles.forEachIndexed { li, sub ->
+            choices.add(
+                SubtitleChoice(
+                    groupIndex = -1,
+                    trackIndex = li,
+                    label = sub.label,
+                    selected = localSubOn && activeLocalSub?.label == sub.label,
+                    localIndex = li,
+                ),
+            )
+        }
         val groups = exoPlayer.currentTracks.groups
         for ((g, group) in groups.withIndex()) {
             if (group.type != C.TRACK_TYPE_TEXT) continue
@@ -7579,9 +7675,18 @@ private fun NativePlayer(
     fun applySubtitle(choice: SubtitleChoice?) {
         val params = exoPlayer.trackSelectionParameters.buildUpon()
         if (choice == null) {
+            localSubOn = false
+            subtitlePref = SubtitlePref(off = true)
+            params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        } else if (choice.localIndex >= 0) {
+            val sub = localSubtitles.getOrNull(choice.localIndex)
+            localSubOn = true
+            if (sub != null) localSubLabel = sub.label
+            // Overlay owns captions: keep embedded text tracks disabled across source switches.
             subtitlePref = SubtitlePref(off = true)
             params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
         } else {
+            localSubOn = false
             val group = exoPlayer.currentTracks.groups[choice.groupIndex]
             val f = group.getTrackFormat(choice.trackIndex)
             // Remember enough to find this track again on another source: language + raw label +
@@ -7601,6 +7706,8 @@ private fun NativePlayer(
         exoPlayer.trackSelectionParameters = params.build()
         if (choice == null) {
             android.util.Log.i("IvriirDiag", "subs off")
+        } else if (choice.localIndex >= 0) {
+            android.util.Log.i("IvriirDiag", "subs select local label=${choice.label} index=${choice.localIndex}")
         } else {
             android.util.Log.i("IvriirDiag", "subs select label=${choice.label} group=${choice.groupIndex} track=${choice.trackIndex}")
         }
@@ -7895,7 +8002,6 @@ private fun NativePlayer(
                     modifier = Modifier.fillMaxSize(),
                 )
             }
-
         // The accessible player surface + live region sit AFTER the picture AndroidViews in the
         // Box: Compose accessibility hides semantics nodes that are drawn behind an AndroidView,
         // so when the OSD is hidden these MUST be above PlayerView (measured G7: the overlay did
@@ -8194,6 +8300,37 @@ private fun NativePlayer(
                 }
             }
         }
+        // Side-loaded subtitles: locally cached VTT cues rendered over the picture. Drawn AFTER
+        // the OSD scrim so they stay bright when controls are up; bottom padding clears the OSD
+        // (or an open menu) instead of letting the scrim dim or the pills cover the cue.
+        val cueText = if (localSubOn) localCueText else null
+        if (!cueText.isNullOrBlank()) {
+            Box(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    .padding(horizontal = 56.dp)
+                    .padding(
+                        bottom = when {
+                            menu != null -> 260.dp
+                            showControls -> 150.dp
+                            else -> 44.dp
+                        },
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    cueText,
+                    color = Color.White,
+                    fontSize = 22.sp,
+                    lineHeight = 27.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                    style = TextStyle(shadow = Shadow(Color.Black, Offset(0f, 2f), 6f)),
+                    modifier = Modifier
+                        .background(Color(0xB3040806), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
     }
 
     // BACK closes an open menu, then leaves the OSD, then (via PlayerScreen's handler) exits.
@@ -8455,21 +8592,17 @@ private fun OnVideoMenuRow(
     }
 }
 
-/** Build the MediaItem with external subtitle tracks attached. */
-private fun buildMediaItem(hlsUrl: String, subtitles: List<EngineApi.Subtitle>, mimeType: String? = null): MediaItem {
+/**
+ * Build the MediaItem for the HLS stream only.
+ *
+ * Side-loaded subtitles are deliberately NOT attached via SubtitleConfiguration: Media3 1.5.1
+ * merges them into the HLS MediaPeriod (MergingMediaPeriod.isLoading blocks the next video segment
+ * until the subtitle load finishes, even for a local file, and the slow transfer collapses the
+ * bandwidth meter). The player renders our locally cached cues in a Compose overlay instead.
+ */
+private fun buildMediaItem(hlsUrl: String, mimeType: String? = null): MediaItem {
     val builder = MediaItem.Builder().setUri(hlsUrl)
     if (mimeType != null) builder.setMimeType(mimeType)
-    if (subtitles.isNotEmpty()) {
-        val configs = subtitles.map { s ->
-            MediaItem.SubtitleConfiguration.Builder(Uri.parse(s.url))
-                .setMimeType(if (s.mimeType == "text/vtt") MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP)
-                .setLanguage(s.lang)
-                .setLabel(s.label)
-                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                .build()
-        }
-        builder.setSubtitleConfigurations(configs)
-    }
     return builder.build()
 }
 
