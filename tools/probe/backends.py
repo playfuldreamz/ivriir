@@ -515,6 +515,10 @@ def resolve_with_all(
 # it is close to a standard rung; otherwise width decides.
 RUNGS = (2160, 1440, 1080, 720, 480)
 
+# CDNs that require an Origin header in addition to Referer (vidrock: 403
+# "Forbidden Origin: (none)" without it). Mirrors the engine's playback headers.
+BACKEND_ORIGINS = {"vidrock": "https://vidrock.net"}
+
 
 def standard_rung(width: int, height: int) -> int:
     for r in RUNGS:

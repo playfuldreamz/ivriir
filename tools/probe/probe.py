@@ -31,6 +31,7 @@ from curl_cffi import requests
 
 from backends import (
     BACKENDS as BACKEND_IMPLS,
+    BACKEND_ORIGINS,
     BrowserBackend,
     ResolveRequest,
     StreamUrl,
@@ -864,10 +865,18 @@ def main(argv: list[str]) -> int:
                 print(f"--- queue ({len(pending)}) ---", flush=True)
                 queued_streams = run_queue(pending, budget_seconds=120)
                 if queued_streams and not args.dry_run:
+                    v_rows, o_rows = enrich_ladders(
+                        queued_streams, limit=12, budget_seconds=25
+                    )
                     post_ingest(
                         args.ingest_url,
                         args.token,
-                        {"runner": "queue-worker", "streams": stream_payload(queued_streams)},
+                        {
+                            "runner": "queue-worker",
+                            "streams": stream_payload(queued_streams),
+                            "variants": v_rows,
+                            "origins": o_rows,
+                        },
                     )
                 print(
                     f"--- queue-loop: {len(queued_streams)} stream(s) from {len(pending)} queued ---",
@@ -889,11 +898,20 @@ def main(argv: list[str]) -> int:
             queued_streams = run_queue(pending, budget_seconds=120 if args.queue_only else 240)
             streams.extend(queued_streams)
             if queued_streams and not args.dry_run:
-                post_ingest(
-                    args.ingest_url,
-                    args.token,
-                    {"runner": "github-actions", "streams": stream_payload(queued_streams)},
-                )
+                payload = {
+                    "runner": "github-actions",
+                    "streams": stream_payload(queued_streams),
+                }
+                if args.queue_only:
+                    # queue-only returns before the ladder phase below; parse ladders now so
+                    # the engine reports the real rung (e.g. cinesrc 1080p) on the first poll
+                    # instead of "cached, unknown" while the app gives up on 1080.
+                    v_rows, o_rows = enrich_ladders(
+                        queued_streams, limit=12, budget_seconds=30
+                    )
+                    payload["variants"] = v_rows
+                    payload["origins"] = o_rows
+                post_ingest(args.ingest_url, args.token, payload)
 
     if args.queue_only:
         print("--- queue-only done ---")
@@ -1128,7 +1146,11 @@ def backfill_ladders(
             continue
         checked += 1
         try:
-            master = sess.get(url, timeout=20, headers={"Referer": item.get("referer") or ""})
+            master_headers = {"Referer": item.get("referer") or ""}
+            origin = BACKEND_ORIGINS.get(str(item.get("backend") or ""))
+            if origin:
+                master_headers["Origin"] = origin
+            master = sess.get(url, timeout=20, headers=master_headers)
             if master.status_code != 200:
                 continue
             ladder = parse_master_ladder(master.text, url)
@@ -1199,7 +1221,11 @@ def enrich_ladders(
             continue
         checked += 1
         try:
-            master = sess.get(s.url, timeout=20, headers={"Referer": s.referer or ""})
+            master_headers = {"Referer": s.referer or ""}
+            origin = BACKEND_ORIGINS.get(s.backend)
+            if origin:
+                master_headers["Origin"] = origin
+            master = sess.get(s.url, timeout=20, headers=master_headers)
             if master.status_code != 200:
                 continue
             ladder = parse_master_ladder(master.text, s.url)

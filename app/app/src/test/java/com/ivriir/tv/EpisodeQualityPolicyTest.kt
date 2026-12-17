@@ -39,6 +39,9 @@ class EpisodeQualityPolicyTest {
         assertTrue(EpisodeSourcePolicy.preferVidfast(true, 720, 0, 720))
         assertTrue(EpisodeSourcePolicy.preferVidfast(true, 1080, 0, 720))
         assertFalse(EpisodeSourcePolicy.preferVidfast(true, 720, 1080, 720))
+        // Equal rung: the cached engine source wins over a fresh vidfast mint.
+        assertFalse(EpisodeSourcePolicy.preferVidfast(true, 1080, 1080, 720))
+        assertTrue(EpisodeSourcePolicy.preferVidfast(true, 2160, 1080, 720))
         // Sole vidfast source is still primary when nothing better is proven.
         assertTrue(EpisodeSourcePolicy.preferVidfast(true, 360, 0, 0))
     }

@@ -2069,18 +2069,33 @@ private fun DetailScreen(
                         val qKey = episodeQualityKey(seasonNo, ep)
                         val cur = episodeQualities[qKey]
                         val curTop = if (cur == null || cur.checking) 0 else cur.topRung
-                        if (st.topRung > curTop && !tvPlaybackPending) {
+                        var newTop = st.topRung
+                        var backend = st.backend
+                        if (newTop <= 0) {
+                            // Engine cached the stream but reported no ladder (queue-only
+                            // runner posts before parsing masters; Workers cannot fetch
+                            // cinesrc's CDN). playback() probes the master on-device and
+                            // returns the synthesized rung so the badge still reaches 1080p.
+                            val pb = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    EngineApi.playback(item.tmdbId, item.type, seasonNo, ep)
+                                }.getOrNull()
+                            }
+                            newTop = qualityRung(pb?.variants?.maxOfOrNull { it.rung } ?: 0)
+                            backend = pb?.candidates?.firstOrNull()?.backend ?: backend
+                        }
+                        if (newTop > curTop && !tvPlaybackPending) {
                             episodeQualities[qKey] = EpisodeQuality(
                                 checking = false,
-                                topRung = st.topRung,
+                                topRung = newTop,
                                 source = "cached",
-                                failed = st.topRung < 720,
+                                failed = newTop < 720,
                                 deviceCapRung = deviceCapRung,
                             )
                             android.util.Log.i(
                                 "IvriirDiag",
                                 "episode engine tmdb=${item.tmdbId} season=$seasonNo ep=$ep " +
-                                    "top=${st.topRung}p src=cached backend=${st.backend ?: "-"}",
+                                    "top=${newTop}p src=cached backend=${backend ?: "-"}",
                             )
                         }
                     }

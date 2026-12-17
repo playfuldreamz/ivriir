@@ -51,8 +51,16 @@ fun episodeQualityKey(season: Int, episode: Int): String = "$season/$episode"
  * capture must never outrank a proven 720p vixsrc stream (measured 2026-12-17, Lovecraft S1E1/E5).
  */
 object EpisodeSourcePolicy {
+    /**
+     * Prefer the device-minted vidfast source only when it beats the cached engine source.
+     * A tie (both 1080p) must stay on the engine-cached URL: it is already resolved and
+     * server-portable, while a fresh vidfast mint's CDN host can 503 its segments (measured
+     * 2026-12-17: Elementary S1E1 opened vidfast 1080p, sun2 returned 503 on media, and the
+     * watchdog lost ~20 s switching to the cinesrc 1080p that was ready the whole time).
+     * When no engine source exists (engineTop 0) a 720p vidfast still wins a 720p vix tie.
+     */
     fun preferVidfast(hasMint: Boolean, mintTop: Int, engineTop: Int, vixTop: Int): Boolean =
-        hasMint && mintTop > 0 && mintTop >= maxOf(engineTop, vixTop)
+        hasMint && mintTop > 0 && mintTop >= maxOf(engineTop, vixTop) && mintTop > engineTop
 }
 
 /**

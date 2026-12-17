@@ -833,6 +833,172 @@ function guaranteedRung(
   return best
 }
 
+const RUNGS = [2160, 1440, 1080, 720, 480] as const
+
+/** Mirror of the probe runner's standard_rung: height wins when near a standard rung. */
+function standardRung(width: number, height: number): number {
+  for (const r of RUNGS) {
+    if (height && height >= Math.floor((r * 9) / 10) && height <= Math.floor((r * 11) / 10)) {
+      return r
+    }
+  }
+  if (width >= 3400) return 2160
+  if (width >= 2300) return 1440
+  if (width >= 1700) return 1080
+  if (width >= 1100) return 720
+  if (width >= 700) return 480
+  return height || 0
+}
+
+interface ParsedVariant {
+  rung: number
+  width: number
+  height: number
+  kbps: number
+  codecs: string
+  url: string
+}
+
+/** Parse an HLS master playlist into rungs, best first (mirror of backends.parse_master_ladder). */
+function parseMasterLadder(body: string, masterUrl: string): ParsedVariant[] {
+  if (!body.includes('#EXT-X-STREAM-INF')) return []
+  const out: ParsedVariant[] = []
+  let pending: Omit<ParsedVariant, 'url'> | null = null
+  for (const raw of body.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (line.startsWith('#EXT-X-STREAM-INF')) {
+      const res = /RESOLUTION=(\d+)x(\d+)/.exec(line)
+      const bw = /BANDWIDTH=(\d+)/.exec(line)
+      const codecs = /CODECS="([^"]+)"/.exec(line)
+      const width = res ? Number(res[1]) : 0
+      const height = res ? Number(res[2]) : 0
+      pending = {
+        width,
+        height,
+        rung: width || height ? standardRung(width, height) : 0,
+        kbps: bw ? Math.floor(Number(bw[1]) / 1000) : 0,
+        codecs: codecs ? codecs[1] : '',
+      }
+    } else if (pending && line && !line.startsWith('#')) {
+      let url = line
+      try {
+        url = new URL(line, masterUrl).toString()
+      } catch {
+        // keep the raw line; the ladder is still usable for rung reporting
+      }
+      out.push({ ...pending, url })
+      pending = null
+    }
+  }
+  const best = new Map<string, ParsedVariant>()
+  for (const v of out) {
+    const key = `${v.rung}|${v.codecs}`
+    const prev = best.get(key)
+    if (!prev || v.kbps > prev.kbps) best.set(key, v)
+  }
+  return [...best.values()].sort((a, b) => b.rung - a.rung || b.kbps - a.kbps)
+}
+
+// Each backend's CDN rejects requests without ITS referer (measured: vidrift and
+// vixsrc both 403 without one, and they are different origins).
+const BACKEND_REFERERS: Record<string, string> = {
+  vidrift: 'https://embed.vidrift.net/',
+  vixsrc: 'https://vixsrc.to/',
+  vidrock: 'https://vidrock.net/',
+}
+// Backends whose CDN requires an Origin header in addition to Referer (vidrock: 403
+// "Forbidden Origin: (none)" without it; Origin + page Referer returns 200).
+const BACKEND_ORIGIN_HEADERS: Record<string, Record<string, string>> = {
+  vidrock: { Origin: 'https://vidrock.net' },
+}
+
+interface CachedStreamRow {
+  tmdb_id: number
+  media_type: string
+  season: number
+  episode: number
+  backend: string
+  url: string
+  referer: string | null
+}
+
+/**
+ * Lazy ladder backfill for a cached portable stream whose master was never parsed.
+ *
+ * The queue-only runner posts resolved streams immediately with no variants, and the full
+ * probe's backfill has a per-run cap, so freshly batch-prewarmed episodes often have a
+ * playable URL but "unknown" quality. Fetching the master here (short timeout, same Referer/
+ * Origin rules as playback) turns it into a real rung, persists it for subsequent calls, and
+ * lets Detail show 1080p and PLAY prefer the native cached source instead of a 720p mint.
+ * Returns the best rung parsed (0 on failure or non-HLS).
+ */
+async function probeLadderForCacheRow(env: Env, row: CachedStreamRow): Promise<number> {
+  // Cloudflare Workers egress is trapped in a redirect loop by cinesrc's CDN
+  // (nebula.bright67.online -> /hls/dontscrape/... -> itself). The app probes that master
+  // on-device instead; skip the doomed subrequest so /v1/play stays fast.
+  if (row.backend === 'cinesrc') return 0
+  const path = row.url.toLowerCase().split('?')[0]
+  if (!path.includes('.m3u8') && row.backend !== 'vixsrc') return 0
+  const referer = row.referer ?? BACKEND_REFERERS[row.backend] ?? ''
+  const headers: Record<string, string> = {
+    'User-Agent': BROWSER_UA,
+    Accept: '*/*',
+  }
+  if (referer) headers.Referer = referer
+  const origin = BACKEND_ORIGIN_HEADERS[row.backend]
+  if (origin) Object.assign(headers, origin)
+  try {
+    const res = await fetch(row.url, {
+      headers,
+      redirect: 'follow',
+      signal: AbortSignal.timeout(4_000),
+    })
+    if (!res.ok) return 0
+    const ladder = parseMasterLadder(await res.text(), row.url)
+    if (ladder.length === 0) return 0
+    const now = sqliteNow()
+    const stmts = [
+      // A re-resolve mints a new URL per backend; drop stale rungs for this exact episode
+      // and backend so old variant URLs cannot linger.
+      env.DB.prepare(
+        `DELETE FROM stream_variants
+         WHERE tmdb_id = ? AND media_type = ? AND season = ? AND episode = ? AND backend = ?`,
+      ).bind(row.tmdb_id, row.media_type, row.season, row.episode, row.backend),
+      ...ladder.map((v) =>
+        env.DB.prepare(
+          `INSERT INTO stream_variants
+             (tmdb_id, media_type, season, episode, backend, variant_key, standard_rung,
+              width, height, kbps, codecs, variant_url, source_tier, checked_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'measured', ?)
+           ON CONFLICT(tmdb_id, media_type, season, episode, backend, variant_key)
+           DO UPDATE SET standard_rung = excluded.standard_rung, width = excluded.width,
+             height = excluded.height, kbps = excluded.kbps, codecs = excluded.codecs,
+             variant_url = excluded.variant_url, source_tier = excluded.source_tier,
+             checked_at = excluded.checked_at`,
+        ).bind(
+          row.tmdb_id,
+          row.media_type,
+          row.season,
+          row.episode,
+          row.backend,
+          `${v.rung}|${v.kbps}|${v.codecs}`,
+          v.rung,
+          v.width,
+          v.height,
+          v.kbps,
+          v.codecs.slice(0, 64),
+          v.url.slice(0, 500),
+          now,
+        ),
+      ),
+    ]
+    await env.DB.batch(stmts)
+    return ladder.reduce((m, v) => Math.max(m, v.rung), 0)
+  } catch {
+    return 0
+  }
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const { pathname } = new URL(request.url)
@@ -2006,18 +2172,49 @@ export default {
       )
         .bind(id, season, ...episodes)
         .all<{ episode: number; backend: string; url: string; referer: string | null }>()
-      const { results: variantRows } = await env.DB.prepare(
-        `SELECT episode, backend, standard_rung FROM stream_variants
-         WHERE tmdb_id = ? AND media_type = 'tv' AND season = ? AND episode IN (${placeholders})
-           AND checked_at >= datetime('now', '-12 hours')`,
-      )
-        .bind(id, season, ...episodes)
-        .all<{ episode: number; backend: string; standard_rung: number }>()
+      const loadVariants = () =>
+        env.DB.prepare(
+          `SELECT episode, backend, standard_rung FROM stream_variants
+           WHERE tmdb_id = ? AND media_type = 'tv' AND season = ? AND episode IN (${placeholders})
+             AND checked_at >= datetime('now', '-12 hours')`,
+        )
+          .bind(id, season, ...episodes)
+          .all<{ episode: number; backend: string; standard_rung: number }>()
+      let { results: variantRows } = await loadVariants()
       const primaryBackend = new Map<number, string>()
+      const primaryRow = new Map<number, { backend: string; url: string; referer: string | null }>()
       for (const c of cacheRows) {
         const ep = Number(c.episode)
         // First row per episode is the latest checked_at (primary backend).
-        if (!primaryBackend.has(ep)) primaryBackend.set(ep, c.backend)
+        if (!primaryBackend.has(ep)) {
+          primaryBackend.set(ep, c.backend)
+          primaryRow.set(ep, { backend: c.backend, url: c.url, referer: c.referer })
+        }
+      }
+      // Queue-only runner resolves land without ladder rows; parse missing masters lazily
+      // (bounded per poll). Cached episodes we could not probe yet are omitted so the app
+      // keeps them pending rather than latching "cached, 0p".
+      const haveVariant = new Set(variantRows.map((v) => `${Number(v.episode)}|${v.backend}`))
+      const toProbe = [...primaryRow.entries()].filter(
+        ([ep, row]) => !haveVariant.has(`${ep}|${row.backend}`),
+      )
+      const probed = new Set<number>()
+      if (toProbe.length > 0) {
+        await Promise.all(
+          toProbe.slice(0, 12).map(async ([ep, row]) => {
+            await probeLadderForCacheRow(env, {
+              tmdb_id: id,
+              media_type: 'tv',
+              season,
+              episode: ep,
+              backend: row.backend,
+              url: row.url,
+              referer: row.referer,
+            })
+            probed.add(ep)
+          }),
+        )
+        ;({ results: variantRows } = await loadVariants())
       }
       const topByEpisode = new Map<number, number>()
       for (const v of variantRows) {
@@ -2030,15 +2227,21 @@ export default {
         type: 'tv',
         tmdbId: id,
         season,
-        episodes: episodes.map((episode) => {
-          const backend = primaryBackend.get(episode) ?? null
-          return {
-            episode,
-            cached: backend !== null,
-            top: topByEpisode.get(episode) ?? 0,
-            backend,
-          }
-        }),
+        episodes: episodes
+          .filter((episode) => {
+            const backend = primaryBackend.get(episode)
+            if (backend === undefined) return true
+            return haveVariant.has(`${episode}|${backend}`) || probed.has(episode)
+          })
+          .map((episode) => {
+            const backend = primaryBackend.get(episode) ?? null
+            return {
+              episode,
+              cached: backend !== null,
+              top: topByEpisode.get(episode) ?? 0,
+              backend,
+            }
+          }),
       })
     }
 
@@ -2111,18 +2314,8 @@ export default {
         .all<{ backend: string; url: string; referer: string | null }>()
       const hls = cached[0] ?? null
 
-      // Each backend's CDN rejects requests without ITS referer (measured: vidrift and
-      // vixsrc both 403 without one, and they are different origins).
-      const REFERERS: Record<string, string> = {
-        vidrift: 'https://embed.vidrift.net/',
-        vixsrc: 'https://vixsrc.to/',
-        vidrock: 'https://vidrock.net/',
-      }
-      // Backends whose CDN requires an Origin header in addition to Referer (vidrock: 403
-      // "Forbidden Origin: (none)" without it; Origin + page Referer returns 200).
-      const ORIGIN_HEADERS: Record<string, Record<string, string>> = {
-        vidrock: { Origin: 'https://vidrock.net' },
-      }
+      const REFERERS = BACKEND_REFERERS
+      const ORIGIN_HEADERS = BACKEND_ORIGIN_HEADERS
       // The client must be told the container: some backends serve HLS from URLs with no
       // .m3u8 suffix (vixsrc: /playlist/<id>?token=...), and ExoPlayer would otherwise
       // pick the progressive parser and fail with PARSING_CONTAINER_UNSUPPORTED.
@@ -2155,24 +2348,48 @@ export default {
 
       // Quality contract inputs (P0). Stored by the probe for this exact episode;
       // empty means "never ladder-probed", which the client must read as unknown, not 720p.
-      const { results: ladderRows } = await env.DB.prepare(
-        `SELECT backend, standard_rung, width, height, kbps, codecs, variant_url, source_tier
-         FROM stream_variants
-         WHERE tmdb_id = ? AND media_type = ? AND season = ? AND episode = ?
-           AND checked_at >= datetime('now', '-12 hours')
-         ORDER BY standard_rung DESC, kbps DESC`,
-      )
-        .bind(id, type, cacheSeason, cacheEpisode)
-        .all<{
-          backend: string
-          standard_rung: number
-          width: number
-          height: number
-          kbps: number
-          codecs: string
-          variant_url: string | null
-          source_tier: string
-        }>()
+      type LadderRow = {
+        backend: string
+        standard_rung: number
+        width: number
+        height: number
+        kbps: number
+        codecs: string
+        variant_url: string | null
+        source_tier: string
+      }
+      const loadLadderRows = () =>
+        env.DB.prepare(
+          `SELECT backend, standard_rung, width, height, kbps, codecs, variant_url, source_tier
+           FROM stream_variants
+           WHERE tmdb_id = ? AND media_type = ? AND season = ? AND episode = ?
+             AND checked_at >= datetime('now', '-12 hours')
+           ORDER BY standard_rung DESC, kbps DESC`,
+        )
+          .bind(id, type, cacheSeason, cacheEpisode)
+          .all<LadderRow>()
+      let { results: ladderRows } = await loadLadderRows()
+      // Lazy ladder backfill: queue-only resolves can land in stream_cache with no variant
+      // rows (e.g. cinesrc 1080p stored as "unknown"). Probe any cached backend lacking a
+      // fresh ladder so the response carries the real rung and persists it for later calls.
+      const haveLadder = new Set(ladderRows.map((r) => r.backend))
+      const missingLadders = cached.filter((c) => !haveLadder.has(c.backend))
+      if (missingLadders.length > 0) {
+        await Promise.all(
+          missingLadders.slice(0, 5).map((c) =>
+            probeLadderForCacheRow(env, {
+              tmdb_id: id,
+              media_type: type,
+              season: cacheSeason,
+              episode: cacheEpisode,
+              backend: c.backend,
+              url: c.url,
+              referer: c.referer,
+            }),
+          ),
+        )
+        ;({ results: ladderRows } = await loadLadderRows())
+      }
       // Origin throughput is measured from the probe machine, so it answers "is this
       // origin throttled", not "can the TV's link hold it" (the client measures that).
       const { results: originRows } = await env.DB.prepare(
@@ -2524,6 +2741,7 @@ export default {
         return json({ error: `host not allowlisted: ${host}` }, 400)
       }
       try {
+        const manual = params.get('manual') === '1'
         const res = await fetch(target, {
           headers: {
             'User-Agent':
@@ -2531,19 +2749,21 @@ export default {
             ...(referer ? { Referer: referer } : {}),
             ...(origin ? { Origin: origin } : {}),
           },
-          redirect: 'follow',
+          redirect: manual ? 'manual' : 'follow',
           signal: AbortSignal.timeout(15000),
         })
-        const body = (await res.text()).slice(0, 300)
+        const rawBody = await res.text()
+        const body = rawBody.slice(0, 300)
         return json({
           host,
           status: res.status,
+          location: res.headers.get('location'),
           contentType: res.headers.get('content-type'),
           looksLikePlaylist: body.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U'),
           bodyHead: body.slice(0, 160),
         })
       } catch (err) {
-        return json({ host, error: String(err).slice(0, 120) }, 502)
+        return json({ host, error: String(err).slice(0, 400) }, 502)
       }
     }
 

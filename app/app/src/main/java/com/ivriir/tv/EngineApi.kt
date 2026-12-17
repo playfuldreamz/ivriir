@@ -25,6 +25,15 @@ object EngineApi {
         .readTimeout(20, TimeUnit.SECONDS)
         .build()
 
+    /** Short-timeout client for on-device ladder probes of cached engine masters (tiny bodies). */
+    private val ladderHttp by lazy {
+        http.newBuilder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
+
     private fun parseHeaders(o: JSONObject?): Map<String, String> {
         if (o == null) return emptyMap()
         val out = LinkedHashMap<String, String>()
@@ -366,7 +375,13 @@ object EngineApi {
      * answers for its own Referer/UA/cookies, so a header-less read returns nothing and "topHeight"
      * silently reported 0 (measured: swap-mint asked=2160p top=0p while the stream decoded 720p).
      */
-    fun probeMaster(url: String, referer: String?, headers: Map<String, String>): MasterProbe {
+    fun probeMaster(
+        url: String,
+        referer: String?,
+        headers: Map<String, String>,
+        quick: Boolean = false,
+    ): MasterProbe {
+        val client = if (quick) ladderHttp else http
         fun requestFor(target: String, range: Boolean = false): Request =
             Request.Builder()
                 .url(target)
@@ -381,7 +396,7 @@ object EngineApi {
                 .apply { if (range) header("Range", "bytes=0-65535") }
                 .build()
         val body = try {
-            http.newCall(requestFor(url)).execute().use { res ->
+            client.newCall(requestFor(url)).execute().use { res ->
                 val text = res.body?.string() ?: ""
                 val kind = when {
                     text.contains("#EXT-X-STREAM-INF") -> "master"
@@ -413,7 +428,7 @@ object EngineApi {
                         }.getOrNull()
                         if (segUrl != null) {
                             val bytes = runCatching {
-                                http.newCall(requestFor(segUrl, range = true)).execute().use { sr ->
+                                client.newCall(requestFor(segUrl, range = true)).execute().use { sr ->
                                     sr.body?.bytes() ?: ByteArray(0)
                                 }
                             }.getOrNull()
@@ -758,7 +773,7 @@ object EngineApi {
         // No subtitle prefetch here: playback() is also called for every episode quality check on
         // series Detail, which queued 40 subtitle downloads for a show. PlayerScreen triggers the
         // fetch only for the episode actually about to play.
-        return Playback(
+        val pb = Playback(
             options = out,
             hlsUrl = if (json.isNull("hlsUrl")) null else json.optString("hlsUrl").ifEmpty { null },
             subtitles = subs,
@@ -806,6 +821,32 @@ object EngineApi {
                         }
                     }
                 }
+            },
+        )
+        // The engine's stored ladder is authoritative, but queue-resolved streams can arrive
+        // with a playable URL and no ladder rows yet (the queue-only runner posts streams
+        // before parsing masters, and Workers cannot fetch cinesrc's CDN). Probe the master
+        // once on the device with a short timeout so Detail shows the real rung and PLAY
+        // prefers the native cached source over a 720p device mint. Skipped when the engine
+        // already returned variants or when there is no cached URL.
+        if (pb.variants.isNotEmpty() || pb.hlsUrl == null) return pb
+        val probe = runCatching {
+            probeMaster(pb.hlsUrl, pb.hlsReferer, pb.hlsHeaders, quick = true)
+        }.getOrNull() ?: return pb
+        if ((probe.kind != "master" && probe.kind != "media") || probe.maxRung <= 0) return pb
+        val synth = Variant(
+            rung = probe.maxRung,
+            width = probe.maxWidth,
+            height = probe.maxHeight,
+            kbps = 0,
+            codecs = "",
+            variantUrl = null,
+            tier = "measured",
+        )
+        return pb.copy(
+            variants = listOf(synth),
+            candidates = pb.candidates.map { c ->
+                if (c.url == pb.hlsUrl && c.variants.isEmpty()) c.copy(variants = listOf(synth)) else c
             },
         )
     }
