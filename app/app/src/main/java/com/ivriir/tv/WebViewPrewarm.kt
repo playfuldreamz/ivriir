@@ -16,19 +16,21 @@ object WebViewPrewarm {
     val warmed: Boolean
         get() = VidfastDirect.warmed
 
-    /** Create/attach the parked WebView ahead of the first mint. Safe to call repeatedly. */
+    /** Create/warm the remote worker WebViews ahead of the first mint. Safe to call repeatedly. */
     fun warm(activity: Activity) {
-        VidfastDirect.warm(activity)
+        VidfastRemoteMint.warm(activity)
     }
 
-    /** Destroy the parked WebView now (tests/teardown/Activity.onDestroy). */
+    /** Destroy parked WebViews now (tests/teardown/Activity.onDestroy). */
     fun release() {
         VidfastDirect.release()
+        VidfastRemoteMint.releaseAll()
     }
 
-    /** Release on lifecycle/memory-trim if no mint is actively using the parked WebView. */
+    /** Release on lifecycle/memory-trim if no mint is actively using a worker. */
     fun releaseIfIdle(reason: String) {
         VidfastDirect.releaseIfIdle(reason)
+        VidfastRemoteMint.releaseIfIdle(reason)
     }
 
     /** QA-only idle-timeout override (`--ei webviewIdleMs`); production uses 30 min. */

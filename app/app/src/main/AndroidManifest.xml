@@ -38,6 +38,15 @@
             </intent-filter>
         </activity>
 
+        <service
+            android:name=".VidfastMintWorker0"
+            android:exported="false"
+            android:process=":mint0" />
+        <service
+            android:name=".VidfastMintWorker1"
+            android:exported="false"
+            android:process=":mint1" />
+
         <!-- content:// for the update APK (installers refuse a file:// URI on modern Android). -->
         <provider
             android:name="androidx.core.content.FileProvider"

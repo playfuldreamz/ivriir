@@ -30,13 +30,14 @@ internal object VidfastMintCache {
     private const val TAG = "IvriirDiag"
     private const val TTL_MS = 20 * 60_000L
     private const val MAX_ENTRIES = 160
-    // Serial WebView queue: on the Fire TV all WebViews in this app share ONE Chromium
-    // renderer process (measured 2026-12-17: ps shows only sandboxed_process0 while 2 slots
-    // run; each mint stretched 19-25 s -> 33-43 s with 2 workers, so aggregate throughput did
-    // not improve). Parallel WebViews cannot speed up protection JS; one worker avoids the
-    // CPU contention, and Detail now resolves vixsrc/engine badges concurrently instead of
-    // waiting on this queue.
-    private const val POOL_SIZE = 1
+    // Two separate Android processes (:mint0/:mint1), each hosting one WebView/Chromium renderer.
+    // All WebViews in ONE process share a single renderer (measured 2026-12-17: 2 in-process
+    // slots stretched 19-25 s mints to 33-43 s each, no aggregate gain). Separate processes let
+    // protection JS actually run in parallel across cores — but Chromium only supports WebView
+    // in multiple processes with distinct data directories on Android 9+ (API 28); Fire TV AFTMM
+    // is Android 7.1 (API 25), so it stays on the serial in-process worker. In-process fallback
+    // remains if binding fails on newer devices.
+    private val POOL_SIZE = if (android.os.Build.VERSION.SDK_INT >= 28) 2 else 1
     private const val SHOW_PREFETCH_MAX_ATTEMPTS = 2
 
     data class Entry(
@@ -322,26 +323,37 @@ internal object VidfastMintCache {
                 "target=${job.target}p src=${job.source} slot=$slot",
         )
         log("premint mint-begin tmdb=${key.tmdbId} src=${job.source} slot=$slot")
+        val timeoutMs = when (job.source) {
+            "show" -> 60_000L
+            // Playback-time proactive 1080p mints share the Fire TV with active video;
+            // measured 2026-12-17: Alcatraz S1E3 took >25 s under playback and the old
+            // 25 s default timed out before the playlist arrived.
+            "play", "detail", "player" -> 45_000L
+            else -> VidfastDirect.TIMEOUT_MS
+        }
         val attempt = runCatching {
-            VidfastDirect.resolveAttempt(
+            // Real parallelism: one worker process per slot (own Chromium renderer). Null when
+            // binding fails, in which case the local in-process WebView keeps working.
+            val remote = VidfastRemoteMint.resolve(
+                context = job.context,
+                slot = slot,
+                tmdbId = key.tmdbId,
+                type = key.type,
+                season = key.season,
+                episode = key.episode,
+                timeoutMs = timeoutMs,
+                cancel = { job.cancelled.get() || job.dropped.get() },
+            )
+            remote ?: VidfastDirect.resolveAttempt(
                 context = job.context,
                 tmdbId = key.tmdbId,
                 type = key.type,
                 season = key.season,
                 episode = key.episode,
-                // Show-wide prefetch runs 3 WebViews concurrently; on the 1.8 GB Fire TV the
-                // protection JS takes >25 s under that load (measured 2026-12-16: ep1/2..1/4 all
-                // timed out at 25 s and wrongly fell back to vixsrc 720 while a solo tap minted in
-                // ~12 s). Give background show prefetch a 60 s budget; explicit tap/play mints
-                // keep the tighter 25 s budget because they preempt the pool and run ~12-14 s.
-                timeoutMs = when (job.source) {
-                    "show" -> 60_000L
-                    // Playback-time proactive 1080p mints share the Fire TV with active video;
-                    // measured 2026-12-17: Alcatraz S1E3 took >25 s under playback and the old
-                    // 25 s default timed out before the playlist arrived.
-                    "play", "detail", "player" -> 45_000L
-                    else -> VidfastDirect.TIMEOUT_MS
-                },
+                // Show-wide prefetch runs 2 separate-process workers; each protection JS pass
+                // gets its own renderer. Explicit tap/play mints keep the tighter budget because
+                // they preempt the pool and run solo.
+                timeoutMs = timeoutMs,
                 cancel = { job.cancelled.get() || job.dropped.get() },
                 slot = slot,
             )
