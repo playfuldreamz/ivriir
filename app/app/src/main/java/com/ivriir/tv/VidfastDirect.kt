@@ -7,6 +7,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import org.json.JSONObject
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -207,6 +208,8 @@ object VidfastDirect {
         val elapsedMs: Long,
         val stage: String,
         val detail: String = "",
+        /** Earlier playlist URLs seen during the capture grace window (newest first), for probe fallback. */
+        val alternatives: List<Stream> = emptyList(),
     ) {
         val ok: Boolean get() = stream != null
     }
@@ -248,6 +251,62 @@ object VidfastDirect {
                 out.put("rungs", rungs.joinToString(","))
                 out.put("has2160", rungs.any { it >= 2160 })
                 out.put("bytes", body.length)
+                out.put("variants", Regex("#EXT-X-STREAM-INF").findAll(body).count())
+                out.put("segments", Regex("#EXTINF").findAll(body).count())
+                val tags = body.lineSequence()
+                    .filter { it.startsWith("#EXT") && !it.contains("URI=\"http", ignoreCase = true) }
+                    .take(8)
+                    .joinToString("|")
+                    .take(220)
+                out.put("tags", tags)
+                val firstSegRaw = body.lineSequence()
+                    .map { it.trim() }
+                    .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                val firstSeg = firstSegRaw?.substringBefore('?')?.takeLast(70) ?: ""
+                out.put("firstSeg", firstSeg)
+                if (rungs.isEmpty() && body.trimStart().startsWith("#EXTM3U")) {
+                    // Single-rendition captures (no RESOLUTION master): measure the real height from
+                    // the first MPEG-TS video segment's H.264 SPS so the tile/prewarm is truthful.
+                    val segLines = body.lineSequence()
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() && !it.startsWith("#") }
+                        .take(4)
+                        .toList()
+                    var diagDone = false
+                    for (segRaw in segLines) {
+                        val segUrl = runCatching {
+                            java.net.URI(url).resolve(segRaw).toString()
+                        }.getOrNull() ?: continue
+                        val got = runCatching {
+                            val segReq = builder.build().newBuilder()
+                                .url(segUrl)
+                                .header("Range", "bytes=0-65535")
+                                .build()
+                            client.newCall(segReq).execute().use { sr ->
+                                val bytes = sr.body?.bytes() ?: ByteArray(0)
+                                if (!diagDone) {
+                                    diagDone = true
+                                    out.put("firstSegStatus", sr.code)
+                                    out.put("firstSegType", sr.header("Content-Type") ?: "")
+                                    out.put("firstSegLen", sr.body?.contentLength() ?: -1L)
+                                    out.put("firstSegGot", bytes.size)
+                                    out.put("firstSegHex", bytes.take(32).joinToString("") { "%02x".format(it) })
+                                }
+                                bytes
+                            }
+                        }.getOrNull() ?: continue
+                        if (got.isEmpty()) continue
+                        val dims = AvcSps.parseTsDimensions(got)
+                        if (dims != null) {
+                            val rung = PlaybackPolicy.standardRung(dims.first, dims.second) ?: dims.second
+                            out.put("detected", "${dims.first}x${dims.second}")
+                            out.put("heights", dims.second.toString())
+                            out.put("rungs", rung.toString())
+                            out.put("has2160", rung >= 2160)
+                            break
+                        }
+                    }
+                }
             }
         } catch (e: Exception) {
             out.put("error", e.javaClass.simpleName + ": " + (e.message ?: ""))
@@ -300,6 +359,7 @@ object VidfastDirect {
         val budgetFrom = AtomicLong(0L)
         val latch = CountDownLatch(1)
         val found = AtomicReference<Stream?>(null)
+        val candidates = CopyOnWriteArrayList<Stream>()
         val lastUrl = AtomicReference("")
         val sawProtection = AtomicBoolean(false)
         val sawPage = AtomicBoolean(false)
@@ -357,7 +417,12 @@ object VidfastDirect {
                                 val referer = headers.entries
                                     .firstOrNull { it.key.equals("Referer", true) }
                                     ?.value ?: page
-                                found.compareAndSet(null, Stream(url, referer, headers, elapsed()))
+                                val st = Stream(url, referer, headers, elapsed())
+                                candidates.add(st)
+                                // Keep the LAST playlist URL: the page itself retries a failed
+                                // upstream host immediately (measured 2026-12-17: sun1 500 ->
+                                // sun2 200 within 4 ms), so the first URL is not always the good one.
+                                found.set(st)
                                 latch.countDown()
                             }
                         } catch (_: Exception) { }
@@ -429,6 +494,11 @@ object VidfastDirect {
         } catch (_: InterruptedException) {
             captured = false
         }
+        // Let the page finish its own immediate retry when the first upstream host returns 500
+        // (measured 2026-12-17: vidfast waits 1000 ms, then requests the alternate sun1/sun2 host).
+        // Without this window we unloaded the WebView on the failed first URL and reported
+        // probe_no_rungs for a stream the page was about to retry successfully.
+        if (captured && candidates.isNotEmpty()) runCatching { Thread.sleep(1600L) }
 
         // Park the WebView instead of destroying it: the next mint reuses the same instance and its
         // already-warmed Chromium process/network cache. UNLOAD the page though: leaving it loaded
@@ -459,10 +529,12 @@ object VidfastDirect {
             }
         }
 
+        val seen = candidates.toList()
+        val primary = seen.lastOrNull() ?: found.get()
         if (cancelled) {
             return Attempt(null, elapsed(), "cancelled", "superseded by a newer mint")
         }
-        if (!captured || found.get() == null) {
+        if (!captured || primary == null) {
             val why = when {
                 !sawPage.get() -> "page never started (network or WebView blocked)"
                 !sawProtection.get() -> "page loaded but never fetched _protection/v3 (JS blocked or site changed)"
@@ -471,7 +543,12 @@ object VidfastDirect {
             }
             return Attempt(null, elapsed(), stage.get(), why)
         }
-        return Attempt(found.get(), elapsed(), "captured")
+        return Attempt(
+            stream = primary,
+            elapsedMs = elapsed(),
+            stage = "captured",
+            alternatives = seen.dropLast(1).reversed(),
+        )
     }
 
     /**

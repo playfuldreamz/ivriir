@@ -2,6 +2,7 @@ package com.ivriir.tv
 
 import android.content.Context
 import android.util.Log
+import org.json.JSONObject
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,7 +30,12 @@ internal object VidfastMintCache {
     private const val TAG = "IvriirDiag"
     private const val TTL_MS = 20 * 60_000L
     private const val MAX_ENTRIES = 160
-    private const val POOL_SIZE = VidfastDirect.MAX_SLOTS
+    // One WebView mint at a time on the 1.8 GB Fire TV: 3 concurrent show mints made every
+    // protection JS run take ~55-60 s instead of the solo ~12 s (measured 2026-12-17: 3 batch
+    // slots -> 10 Lovecraft episodes took >3.5 min with 4 failures). A single serial queue keeps
+    // the same or better throughput and fits the priority preemption contract.
+    private const val POOL_SIZE = 1
+    private const val SHOW_PREFETCH_MAX_ATTEMPTS = 2
 
     data class Entry(
         val tmdbId: Int,
@@ -56,6 +62,7 @@ internal object VidfastMintCache {
         @Volatile var source: String,
         @Volatile var priority: Boolean,
         val createdAt: Long = System.currentTimeMillis(),
+        @Volatile var retries: Int = 0,
         val deferred: CompletableDeferred<Entry?> = CompletableDeferred(),
         val cancelled: AtomicBoolean = AtomicBoolean(false),
         val dropped: AtomicBoolean = AtomicBoolean(false),
@@ -348,20 +355,53 @@ internal object VidfastMintCache {
             return
         }
 
-        val st = attempt?.stream
-        if (st != null) {
-            // Probe once, normalize by WIDTH+height via standardRung (cinema 4K is 3840x1600 /
-            // 3840x2076 -> 2160; wide 1080 -> 1080). Keep all rungs for menu/tile completeness.
-            val probe = runCatching { VidfastDirect.probe(st.url, st.headers) }.getOrNull()
-            val rungList = probe?.optString("rungs", "")
-                ?.split(',')
-                ?.mapNotNull { it.trim().toIntOrNull() }
-                ?.filter { it > 0 }
-                ?.distinct()
-                ?.sortedDescending()
-                ?: emptyList()
+        val firstStream = attempt?.stream
+        val probeCandidates = buildList {
+            firstStream?.let(::add)
+            addAll(attempt?.alternatives.orEmpty())
+        }
+        if (firstStream != null) {
+            // Probe the captured playlist(s). The WebView page can retry a failed upstream host
+            // (sun1 500 -> sun2 within ms); prefer the newest URL and fall back across the grace
+            // window's candidates. Single-rendition captures get their real rung from the first
+            // segment's H.264 SPS inside VidfastDirect.probe.
+            var st: VidfastDirect.Stream? = null
+            var chosenProbe: JSONObject? = null
+            var lastProbe: JSONObject? = null
+            var rungList: List<Int> = emptyList()
+            for (cand in probeCandidates) {
+                val p = runCatching { VidfastDirect.probe(cand.url, cand.headers) }.getOrNull()
+                lastProbe = p ?: lastProbe
+                val rungs = p?.optString("rungs", "")
+                    ?.split(',')
+                    ?.mapNotNull { it.trim().toIntOrNull() }
+                    ?.filter { it > 0 }
+                    ?.distinct()
+                    ?.sortedDescending()
+                    ?: emptyList()
+                if (rungs.isNotEmpty()) {
+                    st = cand
+                    chosenProbe = p
+                    rungList = rungs
+                    break
+                }
+            }
             val top = rungList.maxOrNull() ?: 0
-            if (top <= 0) {
+            if (st == null || top <= 0) {
+                if (job.source == "show" && job.retries + 1 < SHOW_PREFETCH_MAX_ATTEMPTS) {
+                    job.retries += 1
+                    synchronized(lock) {
+                        running.remove(job)
+                        if (jobs[key] === job) pending.addFirst(job)
+                    }
+                    log(
+                        "premint retry tmdb=${key.tmdbId} ep=${key.season}/${key.episode} " +
+                            "attempt=${job.retries + 1} reason=probe_no_rungs " +
+                            "cands=${probeCandidates.size} dt=${System.currentTimeMillis() - t0}ms",
+                    )
+                    wake.trySend(Unit)
+                    return
+                }
                 synchronized(lock) {
                     running.remove(job)
                     if (jobs[key] === job) jobs.remove(key)
@@ -370,7 +410,12 @@ internal object VidfastMintCache {
                 log(
                     "premint failed tmdb=${key.tmdbId} ep=${key.season}/${key.episode} " +
                         "dt=${System.currentTimeMillis() - t0}ms stage=probe_no_rungs " +
-                        "detail=captured playlist had no variants src=${job.source} slot=$slot",
+                        "detail=captured playlist had no variants src=${job.source} slot=$slot " +
+                        "cands=${probeCandidates.size} " +
+                        "probe=${lastProbe?.toString()?.take(520)} urlPath=" +
+                        "${runCatching { java.net.URI(firstStream.url).path }.getOrNull()?.takeLast(90)} " +
+                        "host=${runCatching { java.net.URI(firstStream.url).host }.getOrNull()} " +
+                        "urlTail=${firstStream.url.takeLast(30)}",
                 )
                 job.deferred.complete(null)
                 return
@@ -397,7 +442,9 @@ internal object VidfastMintCache {
             log(
                 "premint done tmdb=${key.tmdbId} ep=${key.season}/${key.episode} top=${top}p " +
                     "rungs=${rungList.joinToString("/")} dt=${System.currentTimeMillis() - t0}ms " +
-                    "src=${job.source} slot=$slot",
+                    "src=${job.source} slot=$slot cands=${probeCandidates.size} " +
+                    "detected=${chosenProbe?.optString("detected", "")} " +
+                    "host=${runCatching { java.net.URI(st.url).host }.getOrNull() ?: "-"}",
             )
             job.deferred.complete(e)
             // Background segment prefetch removed: for a "play" mint it raced the player with a
@@ -405,6 +452,20 @@ internal object VidfastMintCache {
             // player had correctly chosen 720p. Master/playlist reads are tiny; the player loads
             // its sustainably chosen rung itself.
         } else {
+            if (job.source == "show" && job.retries + 1 < SHOW_PREFETCH_MAX_ATTEMPTS) {
+                job.retries += 1
+                synchronized(lock) {
+                    running.remove(job)
+                    if (jobs[key] === job) pending.addFirst(job)
+                }
+                log(
+                    "premint retry tmdb=${key.tmdbId} ep=${key.season}/${key.episode} " +
+                        "attempt=${job.retries + 1} reason=${attempt?.stage} " +
+                        "detail=${attempt?.detail} dt=${System.currentTimeMillis() - t0}ms",
+                )
+                wake.trySend(Unit)
+                return
+            }
             synchronized(lock) {
                 running.remove(job)
                 if (jobs[key] === job) jobs.remove(key)

@@ -33,6 +33,17 @@ class EpisodeQualityPolicyTest {
     }
 
     @Test
+    fun `low single-rendition vidfast never outranks vixsrc 720`() {
+        assertFalse(EpisodeSourcePolicy.preferVidfast(true, 360, 0, 720))
+        assertFalse(EpisodeSourcePolicy.preferVidfast(false, 0, 0, 720))
+        assertTrue(EpisodeSourcePolicy.preferVidfast(true, 720, 0, 720))
+        assertTrue(EpisodeSourcePolicy.preferVidfast(true, 1080, 0, 720))
+        assertFalse(EpisodeSourcePolicy.preferVidfast(true, 720, 1080, 720))
+        // Sole vidfast source is still primary when nothing better is proven.
+        assertTrue(EpisodeSourcePolicy.preferVidfast(true, 360, 0, 0))
+    }
+
+    @Test
     fun `checking episode with device cap still hides checks`() {
         val q = EpisodeQuality.checking(deviceCapRung = 1080)
         assertTrue(q.checking)

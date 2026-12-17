@@ -180,3 +180,12 @@ Runtime evidence: `qa/runs/emu-quality-rail-slowlink-20261216-2340/04-rail-open-
 
 Runtime evidence: `qa/runs/tv-cast-focus-20261217-0007/final_down_cast.xml` focused node `content-desc="Laurence Fishburne, Morpheus" focused="true"`; `right_cast.xml` visible cast names include Marcus Chong, Julian Arahanga, Matt Doran, Belinda McClory, Anthony Ray Parker, Paul Goddard, Robert Taylor, David Aston; `qa/runs/tv-cast-focus-20261217-0007/04-down-from-cast.png` + `final_up_from_cast.xml` show UP focuses TRAILER and DOWN from cast focuses `Terminator Salvation, film, 2009...`; logs `detail cast focus index=2..6`. Engine deploy version `3ed15991-eeda-4f35-8a15-67ee41455d64`; app build 2026-12-17 00:10:59 local; 102 unit tests pass; reports validated PASS.
 
+## Lovecraft Country Detail prewarm 2026-12-17 01:10 local (TV AFTMM final build 01:05:37)
+
+| # | Path / state | Viewport | Expected | Screenshot | Result |
+|---|---|---|---|---|---|
+| P1 | TV AFTMM final build: Detail Lovecraft Country S1 after prewarm settles, D-pad DOWN x2 focuses SEASON 1 | 1920x1080 | All visible E1-E5 show green proven `?720` badges; `OK = PLAY EPISODE` visible; focused node is `SEASON 1. Press OK to choose a season.`; logs show E1/E5 vidfast 360p + vixsrc 720, E2/E4 vidfast 720, E3 vixsrc 720 | `qa/runs/tv-lovecraft-prewarm-final-20261217-0105/02-lovecraft-episodes-1-5.png` | PASS |
+| P2 | TV AFTMM: D-pad DOWN x6 from SEASON 1 (focus Episode 6, Meet Me in Daegu) | 1920x1080 | Focus ring on Episode 6 row; E4-E10 visible with proven badges: E4-E6/E8-E10 `?720`, E7 `?720 ?1080`; MORE LIKE THIS footer visible; focused node content-desc `Episode 6, Meet Me in Daegu, 58 minutes. Press OK to play.` | `qa/runs/tv-lovecraft-prewarm-final-20261217-0105/03-lovecraft-episodes-4-10.png` | PASS |
+
+Runtime evidence: `qa/runs/tv-lovecraft-prewarm-final-20261217-0105/lovecraft_final.log` (premint done/failed/retry + episode quality/mint lines; all 10 settled by 01:10:33 local; E3/E8/E10 vidfast upstream 500 after retry -> vixsrc 720); `lovecraft_episodes_1_5.xml` focused Season 1; `lovecraft_episodes_4_10.xml` focused Episode 6; `lovecraft_tap_ep1.log` shows tap E1 candidates `[vixsrc-direct:..., vidfast-direct:...]` and `player attempt=0 backend=vixsrc-direct` (low 360p vidfast never primary over 720p); `tv_home.xml` + `emu_home.xml` show clean Home main after normal launch. Build `lastUpdateTime` TV 2026-12-17 01:05:37 local (APK 01:04:45); 106 unit tests pass; qa/test_regressions.py 4 pass; reports validated PASS.
+

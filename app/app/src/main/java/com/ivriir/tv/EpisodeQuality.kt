@@ -46,6 +46,16 @@ data class EpisodeQuality(
 fun episodeQualityKey(season: Int, episode: Int): String = "$season/$episode"
 
 /**
+ * Source ordering when a series episode starts from Detail. Vidfast is primary only when its
+ * proved top rung is at least the engine ladder and the vixsrc master; a 640x360 single-rendition
+ * capture must never outrank a proven 720p vixsrc stream (measured 2026-12-17, Lovecraft S1E1/E5).
+ */
+object EpisodeSourcePolicy {
+    fun preferVidfast(hasMint: Boolean, mintTop: Int, engineTop: Int, vixTop: Int): Boolean =
+        hasMint && mintTop > 0 && mintTop >= maxOf(engineTop, vixTop)
+}
+
+/**
  * Pure quality-menu model. The menu is built from renditions the current stream actually
  * contains plus proven vidfast upgrade routes for missing rungs. The saved preference /
  * current pin is never inserted as a fake rendition (that produced phantom 1080/4K rows

@@ -1932,10 +1932,14 @@ private fun DetailScreen(
                     val mint = withTimeoutOrNull(12 * 60_000L) {
                         VidfastMintCache.await(item.tmdbId, item.type, seasonNo, epNo, timeoutMs = 0L)
                     }
+                    var mintTopLogged = 0
                     if (mint != null) {
                         val mintTop = qualityRung(mint.top)
+                        mintTopLogged = mintTop
                         val newTop = maxOf(top, mintTop)
                         val newSource = if (mintTop >= top && mintTop > 0) "vidfast-direct" else source
+                        top = newTop
+                        source = newSource
                         episodeQualities[qKey] = EpisodeQuality(
                             checking = false,
                             topRung = newTop,
@@ -1948,9 +1952,12 @@ private fun DetailScreen(
                             "episode mint tmdb=${item.tmdbId} season=$seasonNo ep=$epNo " +
                                 "top=${newTop}p src=${newSource.ifEmpty { "-" }} engine=${engineTop}p mint=${mintTop}p",
                         )
-                    } else if (top < 720 && !tvPlaybackPending) {
-                        // Vidfast failed/cancelled without a result: try vixsrc (proven 720 source)
-                        // so the tile does not claim "no quality" when a 720 fallback exists.
+                    }
+                    if (top < 720 && !tvPlaybackPending) {
+                        // Vidfast failed/cancelled OR only proved a sub-720 single rendition: try
+                        // vixsrc (proven 720 source) so the tile shows a real playable badge instead
+                        // of looking un-prewarmed (measured 2026-12-17: vidfast TV episodes can
+                        // capture a 360p-only media playlist).
                         val vx = withTimeoutOrNull(8_000L) {
                             withContext(Dispatchers.IO) {
                                 qualityProbeSemaphore.withPermit {
@@ -1961,18 +1968,19 @@ private fun DetailScreen(
                             }
                         }
                         val vxTop = qualityRung(vx?.top ?: 0)
-                        if (vxTop > 0) {
+                        if (vxTop > top) {
+                            val newTop = maxOf(top, vxTop)
                             episodeQualities[qKey] = EpisodeQuality(
                                 checking = false,
-                                topRung = vxTop,
+                                topRung = newTop,
                                 source = "vixsrc-direct",
-                                failed = vxTop < 720,
+                                failed = newTop < 720,
                                 deviceCapRung = deviceCapRung,
                             )
                             android.util.Log.i(
                                 "IvriirDiag",
                                 "episode quality tmdb=${item.tmdbId} season=$seasonNo ep=$epNo " +
-                                    "top=${vxTop}p src=vixsrc-direct engine=${engineTop}p mint=0p",
+                                    "top=${vxTop}p src=vixsrc-direct engine=${engineTop}p mint=${mintTopLogged}p",
                             )
                         }
                     }
@@ -2424,25 +2432,41 @@ private fun DetailScreen(
                 val vixCand = vix?.let {
                     EngineApi.Candidate("vixsrc-direct", it.url, it.referer, "application/x-mpegURL")
                 }
+                val engineTop = qualityRung(rawContract.first)
+                val mintTop = qualityRung(mint?.top ?: 0)
+                val vixTop = qualityRung(vix?.top ?: 0)
+                // Best quality by default: a single-rendition vidfast capture can top out at
+                // 640x360 while vixsrc proves 720p (measured 2026-12-17, Lovecraft S1E1/E5). Keep
+                // the low vidfast URL as a fallback candidate, never ahead of the better source.
+                val preferVidfast = EpisodeSourcePolicy.preferVidfast(
+                    hasMint = mint != null,
+                    mintTop = mintTop,
+                    engineTop = engineTop,
+                    vixTop = vixTop,
+                )
                 val candidates = buildList {
-                    vidfastCand?.let(::add)
+                    if (preferVidfast) vidfastCand?.let(::add)
                     enginePrimary?.let(::add)
                     addAll(ranked)
                     vixCand?.let(::add)
+                    if (!preferVidfast) vidfastCand?.let(::add)
                 }.distinctBy { it.url }
-                val primaryNative = mint?.url ?: enginePrimary?.url ?: vix?.url
+                val primaryIsVidfast = preferVidfast || (enginePrimary == null && vix == null)
+                val primaryNative = when {
+                    primaryIsVidfast -> mint?.url ?: enginePrimary?.url ?: vix?.url
+                    enginePrimary != null -> enginePrimary.url
+                    vix != null -> vix.url
+                    else -> mint?.url
+                }
                 if (primaryNative == null && candidates.isEmpty()) {
                     episodeQualities[qKey] = EpisodeQuality.failed(deviceCapRung)
                     error = Str.noPlayableSource()
                     startingPlayback = false
                     return@launch
                 }
-                val engineTop = qualityRung(rawContract.first)
-                val mintTop = qualityRung(mint?.top ?: 0)
-                val vixTop = qualityRung(vix?.top ?: 0)
                 val topProven = maxOf(mintTop, engineTop, vixTop)
                 val bestSource = when {
-                    mint != null && mintTop >= maxOf(engineTop, vixTop) -> "vidfast-direct"
+                    preferVidfast -> "vidfast-direct"
                     engineTop > 0 -> "cached"
                     vix != null -> "vixsrc-direct"
                     else -> ""
@@ -2454,7 +2478,13 @@ private fun DetailScreen(
                     failed = topProven < 720,
                     deviceCapRung = deviceCapRung,
                 )
-                val referer = mint?.referer ?: pb.hlsReferer ?: vix?.referer
+                val referer = when {
+                    primaryIsVidfast && mint != null -> mint.referer
+                    enginePrimary != null && primaryNative == enginePrimary.url ->
+                        pb.hlsReferer ?: mint?.referer ?: vix?.referer
+                    vix != null -> vix.referer ?: mint?.referer ?: pb.hlsReferer
+                    else -> mint?.referer ?: pb.hlsReferer
+                }
                 val mime = if (mint != null || vix != null) "application/x-mpegURL"
                     else (pb.hlsMimeType ?: "application/x-mpegURL")
                 android.util.Log.i(
@@ -2481,22 +2511,31 @@ private fun DetailScreen(
                         candidates = candidates,
                         subtitles = pb.subtitles,
                         provider = when {
+                            primaryIsVidfast && mint != null -> "vidfast (pre-minted)"
+                            enginePrimary != null && primaryNative == enginePrimary.url ->
+                                best?.provider ?: "cached"
+                            vix != null -> "vixsrc (device)"
                             mint != null -> "vidfast (pre-minted)"
-                            enginePrimary != null -> best?.provider ?: "cached"
-                            else -> "vixsrc (device)"
+                            else -> best?.provider ?: "cached"
                         },
                         startPositionMs = startAt,
                         qaQualityAfterMs = qaQualityAfterMs,
-                        contractRung = if (mint != null) maxOf(contract.first, mintTop) else contract.first,
+                        contractRung = when {
+                            primaryIsVidfast && mint != null -> maxOf(contract.first, mintTop)
+                            enginePrimary != null -> contract.first
+                            vix != null -> maxOf(contract.first, vixTop)
+                            mint != null -> maxOf(contract.first, mintTop)
+                            else -> contract.first
+                        },
                         contractKbps = contract.second,
                         // Best/4K preference defers the per-source clamp so a default 1080/4K
                         // title keeps its top rendition instead of being clamped down to 720.
                         proactive4k = QualityMenuPolicy.allowsBest4k(pref),
                         // Fresh per-episode decision: never reuse selected-E1 Detail state.
                         proactiveTarget = 0,
-                        mintTopKnown = mintTop,
+                        mintTopKnown = if (primaryIsVidfast) mintTop else 0,
                         allowProactive4k = false,
-                        ladderVariants = if (mint != null) emptyList() else pb.variants,
+                        ladderVariants = if (primaryIsVidfast && mint != null) emptyList() else pb.variants,
                         climbRung = climb,
                         otherMaxRung = otherMaxRung,
                         next = nextEpisode,
