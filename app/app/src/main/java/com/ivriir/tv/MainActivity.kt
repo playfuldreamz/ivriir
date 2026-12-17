@@ -7465,6 +7465,7 @@ private fun NativePlayer(
             alreadyVidfast = alreadyVidfast,
         )
         val activeLabel = activeHeight?.let(::heightLabel)
+        val menuLinkMbps = bwMeter.bitrateEstimate / 1_000_000.0
         qualityChoices = rows.map { spec ->
             val rung = spec.rung
             when {
@@ -7475,7 +7476,12 @@ private fun NativePlayer(
                 )
                 spec.switchViaVidfast -> QualityChoice(
                     height = rung,
-                    label = if (rung >= 2160) Str.switchRow2160 else Str.switchRow1080,
+                    label = QualityMenuPolicy.labelWithLinkHint(
+                        if (rung >= 2160) Str.switchRow2160 else Str.switchRow1080,
+                        rung,
+                        menuLinkMbps,
+                        kbpsByRung,
+                    ),
                     selected = spec.selected,
                     vidfast = true,
                 )
@@ -7487,7 +7493,11 @@ private fun NativePlayer(
                     } else {
                         heightLabel(rung)
                     }
-                    QualityChoice(rung, label, spec.selected)
+                    QualityChoice(
+                        rung,
+                        QualityMenuPolicy.labelWithLinkHint(label, rung, menuLinkMbps, kbpsByRung),
+                        spec.selected,
+                    )
                 }
             }
         }
@@ -7659,9 +7669,7 @@ private fun NativePlayer(
                 rescueRequested = true
                 onRescueAt(height!!)
             } else {
-                val need = QualityMenuPolicy.requiredMbps(height)
-                val msg = "${heightLabel(height)} needs ~${"%.0f".format(need)} Mbps - " +
-                    "link ${"%.1f".format(linkMbps)} Mbps"
+                val msg = QualityMenuPolicy.refusalMessage(height, linkMbps)
                 warming = "origin only ${"%.1f".format(linkMbps)} Mbps - " +
                     "no alternative available"
                 // A refused quality must say why (the footer banner shows FAILED messages briefly).

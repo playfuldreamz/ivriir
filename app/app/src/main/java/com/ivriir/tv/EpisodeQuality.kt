@@ -205,6 +205,31 @@ object QualityMenuPolicy {
     )
 
     /**
+     * Quality-menu row label with a required-link hint when the current measured link cannot carry
+     * the rung: e.g. `2160p (4K) · needs ~29 Mbps`. Rows stay selectable (a too-heavy cinesrc rung
+     * can still rescue to vidfast), so the picker explains itself instead of silently refusing.
+     * Unknown link (0) or reachable rung returns [base] unchanged.
+     */
+    fun labelWithLinkHint(
+        base: String,
+        rung: Int,
+        linkMbps: Double,
+        observed: Map<Int, Int> = emptyMap(),
+    ): String {
+        if (rung <= 0 || linkMbps <= 0.0) return base
+        val need = requiredMbps(rung, observed)
+        if (need <= 0.0 || need <= linkMbps) return base
+        return "$base \u00b7 needs ~${"%.0f".format(need)} Mbps"
+    }
+
+    /** Human-readable refusal footer line for a rung the measured link cannot carry. */
+    fun refusalMessage(height: Int, linkMbps: Double): String {
+        val need = requiredMbps(height)
+        return "${DebugOsdPolicy.heightLabel(height)} needs ~${"%.0f".format(need)} Mbps - " +
+            "link ${"%.1f".format(linkMbps)} Mbps"
+    }
+
+    /**
      * Pure pre-cache choice for PLAY. Mirrors NativePlayer's opening ceiling: device cap ->
      * explicit/QA pin -> contract/climb, then sustainableRung with 45% headroom, then only an
      * available rung in the parsed master <= that ceiling. Returns null when there is no measured

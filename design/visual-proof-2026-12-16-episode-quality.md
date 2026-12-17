@@ -160,3 +160,13 @@ Runtime evidence: acceptance report `qa/runs/acceptance-visual-20261216-2313-wil
 
 Runtime evidence: `qa/runs/tv-precache-swap-next-20261216-2332/movie_swap_precache.log` (0 rebufferStart; linkprobe attempt=1; swap trigger proactive blackout_ms=7) and `next_warm.log` (credits start, premint done ep=3/10 src=next, prefetch rung=2160 bytes=13535052 ms=2099, warm-next-prefetch ep=3/10 rung=2160p ok=true ms=2101). Cancellation gate tested by `PrefetchCancelPolicy` unit test (inactive job or deadline -> abort); next-episode prefetch uses segments=1 and 8 s deadline. 100 unit tests pass, `qa/test_regressions.py` 4 pass, reports validated PASS.
 
+## Goal 4 manual quality rail on slow link + required-Mbps hints 2026-12-16 23:47 local
+
+| # | Path / state | Viewport | Expected | Screenshot | Result |
+|---|---|---|---|---|---|
+| Q1 | Emulator-5554 throttled (`network speed 5000`), S3E9 vidfast-direct 480p, D-pad DOWN/RIGHTx5/CENTER opens QUALITY rail | 1920x1080 | Rail lists Auto + 1080/720/480 with needed Mbps for unreachable rows (`1080p ... ? needs ~11 Mbps`, `720p ... ? needs ~6 Mbps`); OSD `ACTIVE 480p vidfast-direct BUF 1s`; `qualitymenu ... labels` logged | `qa/runs/emu-quality-rail-slowlink-20261216-2340/04-rail-open-hints.png` | PASS |
+| Q2 | Emulator same state: D-pad DOWN to 1080p row + CENTER | 1920x1080 | Selection refused with visible amber banner `1080P NEEDS ~11 MBPS - LINK 0.1 MBPS`, picture stays on 480p; logs `quality pick index=1 ... height=1080` + `switch ui phase=FAILED target=1080p` | `qa/runs/emu-quality-rail-slowlink-20261216-2340/05-rail-refusal-banner.png` | PASS |
+| Q3 | TV AFTMM final build 23:46:38 local: S3E9 `--ei debugOsd 1`, D-pad opens QUALITY on fast link | 1920x1080 | OSD `LINK 69.9 Mbps CEIL 2160p (4K) PIN 2160p (4K) ACTIVE 2160p (4K) vidfast-direct BUF 34s`; rail rows 2160p/1080p/720p/480p with no needs-hints (link 69.9 >= 28.9); subtitle overlay visible; log linkprefetch rung=2160p ok=true, rend=3840x2160 | `qa/runs/tv-quality-rail-final-20261216-2347/01-tv-quality-rail-final.png` | PASS |
+
+Runtime evidence: `qa/runs/emu-quality-rail-slowlink-20261216-2340/04-rail-open-hints.png`, `qa/runs/emu-quality-rail-slowlink-20261216-2340/05-rail-refusal-banner.png`, `banner_log.txt`, `banner_window.log`, `slowlink_playing.log`; `qa/runs/tv-quality-rail-final-20261216-2347/tv_quality_rail.log`. Unit tests 102 pass (incl exact 4K refusal message `2160p (4K) needs ~29 Mbps - link 5.5 Mbps` and link-hint labels). Emulator network restored full; TV left Home main; emulator final build clean Home main.
+

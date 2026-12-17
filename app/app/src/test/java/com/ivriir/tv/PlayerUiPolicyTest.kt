@@ -66,6 +66,35 @@ class PlayerUiPolicyTest {
     }
 
     @Test
+    fun `quality menu labels explain unreachable rungs with required Mbps`() {
+        val rungs = mapOf(2160 to 15879, 1080 to 6030, 720 to 3057, 480 to 1299)
+        assertEquals(
+            "2160p (4K) \u00b7 needs ~29 Mbps",
+            QualityMenuPolicy.labelWithLinkHint("2160p (4K)", 2160, 5.5, rungs),
+        )
+        assertEquals(
+            "1080p \u00b7 needs ~11 Mbps",
+            QualityMenuPolicy.labelWithLinkHint("1080p", 1080, 5.5, rungs),
+        )
+        // Reachable rung or unknown link keeps the row label untouched.
+        assertEquals("480p", QualityMenuPolicy.labelWithLinkHint("480p", 480, 5.5, rungs))
+        assertEquals("2160p (4K)", QualityMenuPolicy.labelWithLinkHint("2160p (4K)", 2160, 29.0, rungs))
+        assertEquals("2160p (4K)", QualityMenuPolicy.labelWithLinkHint("2160p (4K)", 2160, 0.0, rungs))
+    }
+
+    @Test
+    fun `refusal banner names rung required Mbps and measured link`() {
+        assertEquals(
+            "2160p (4K) needs ~29 Mbps - link 5.5 Mbps",
+            QualityMenuPolicy.refusalMessage(2160, 5.5),
+        )
+        assertEquals(
+            "1080p needs ~11 Mbps - link 0.1 Mbps",
+            QualityMenuPolicy.refusalMessage(1080, 0.1),
+        )
+    }
+
+    @Test
     fun `debug OSD formats LINK CEIL PIN ACTIVE and BUF`() {
         val auto = DebugOsdPolicy.texts(
             initialLinkMbps = 80.66,
