@@ -60,6 +60,69 @@ data class QualityMenuSpec(
     val selected: Boolean = false,
 )
 
+/**
+ * Decision for the Detail root's focus redirect. The viewport-sized focus root exists only as a
+ * safe fallback while PLAY resolves; once PLAY is ready/armed or CHECK AGAIN can retry, focus that
+ * lands on the root (e.g. LEFT from the rail) must be handed back to the primary action instead of
+ * staying on an invisible leaf where UP/DOWN do nothing.
+ */
+object DetailFocusPolicy {
+    fun shouldRedirectRootFocus(ready: Boolean, canRetry: Boolean): Boolean = ready || canRetry
+}
+
+/**
+ * Predictive slow-segment failover condition. A segment fetch that has been in flight for
+ * [activeLoadMinMs] while the buffer ahead is down to [maxBufferAheadMs] is about to rebuffer;
+ * switch while the picture is still moving. Paused playback and healthy deep buffers are exempt.
+ */
+object SlowLoadPolicy {
+    fun shouldPreempt(
+        wanted: Boolean,
+        sawPlayback: Boolean,
+        loadAgeMs: Long,
+        bufferAheadMs: Long,
+        activeLoadMinMs: Long = 8_000L,
+        maxBufferAheadMs: Long = 12_000L,
+    ): Boolean = wanted && sawPlayback && loadAgeMs >= activeLoadMinMs &&
+        bufferAheadMs in 0..maxBufferAheadMs
+}
+
+/** Debug OSD text formatting, kept pure so LINK / CEIL / PIN / ACTIVE / BUF cannot regress silently. */
+object DebugOsdPolicy {
+    fun heightLabel(h: Int): String = when (h) {
+        2160 -> "2160p (4K)"
+        1440 -> "1440p"
+        1080 -> "1080p"
+        720 -> "720p"
+        480 -> "480p"
+        360 -> "360p"
+        else -> "${h}p"
+    }
+
+    data class OsdTexts(val linkLine: String, val activeLine: String)
+
+    fun texts(
+        initialLinkMbps: Double,
+        ceilingRung: Int,
+        pinRung: Int?,
+        pinTooSlow: Boolean,
+        activeHeight: Int?,
+        backend: String,
+        aheadSec: Long,
+    ): OsdTexts {
+        val linkTxt = if (initialLinkMbps > 0.0) "%.1f".format(initialLinkMbps) else "?"
+        val pinTxt = when {
+            pinRung == null -> "AUTO"
+            pinTooSlow -> "PIN ${heightLabel(pinRung)} > LINK"
+            else -> "PIN ${heightLabel(pinRung)}"
+        }
+        val linkLine = "LINK $linkTxt Mbps  CEIL ${heightLabel(ceilingRung)}  $pinTxt"
+        val activeLine = "ACTIVE ${activeHeight?.let(::heightLabel) ?: "-"}  " +
+            "${backend.ifEmpty { "-" }}  BUF ${aheadSec}s"
+        return OsdTexts(linkLine, activeLine)
+    }
+}
+
 object QualityMenuPolicy {
     private val standardRungs = setOf(480, 720, 1080, 1440, 2160)
 
@@ -121,6 +184,41 @@ object QualityMenuPolicy {
     fun requiredMbps(rung: Int, observed: Map<Int, Int> = emptyMap()): Double {
         val kbps = bitrateKbps(rung, observed)
         return if (kbps > 0) kbps / (1000.0 * LINK_HEADROOM_FRACTION) else 0.0
+    }
+
+    data class PrefetchPlan(
+        /** Ceiling this attempt is allowed to open at (device cap, pin, contract/climb). */
+        val maxRung: Int,
+        /** Highest rung the measured link can sustain with headroom. */
+        val sustainableRung: Int,
+        /** Rung to pre-cache, or null when no measured rung >= 480 fits. */
+        val prefetchRung: Int?,
+    )
+
+    /**
+     * Pure pre-cache choice for PLAY. Mirrors NativePlayer's opening ceiling: device cap ->
+     * explicit/QA pin -> contract/climb, then sustainableRung with 45% headroom, then only an
+     * available rung in the parsed master <= that ceiling. Returns null when there is no measured
+     * link or no rung map, so callers never pre-cache blindly and never hardcode 4K.
+     */
+    fun prefetchPlan(
+        measuredMbps: Double,
+        kbpsByRung: Map<Int, Int>,
+        deviceCapRung: Int,
+        savedPin: Int?,
+        contractRung: Int = 0,
+        climbRung: Int = 0,
+    ): PrefetchPlan? {
+        if (measuredMbps <= 0.0 || kbpsByRung.isEmpty()) return null
+        val cap = deviceCapRung.coerceIn(1, 2160)
+        val pin = savedPin?.coerceAtMost(cap)
+        val maxRung = pin ?: (maxOf(contractRung, climbRung).takeIf { it > 0 }?.coerceAtMost(cap) ?: cap)
+        val sustainable = sustainableRung(measuredMbps, maxRung, kbpsByRung)
+        val rung = kbpsByRung.keys
+            .filter { it > 0 && it <= minOf(maxRung, sustainable) }
+            .maxOrNull()
+            ?.takeIf { it >= 480 }
+        return PrefetchPlan(maxRung = maxRung, sustainableRung = sustainable, prefetchRung = rung)
     }
 
     /**

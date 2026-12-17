@@ -2799,7 +2799,9 @@ private fun DetailScreen(
                         "IvriirDiag",
                         "detail root focus ready=$ready armed=$playArmed canRetry=$canRetry",
                     )
-                    if (ready || canRetry) runCatching { playFocus.requestFocus() }
+                    if (DetailFocusPolicy.shouldRedirectRootFocus(ready, canRetry)) {
+                        runCatching { playFocus.requestFocus() }
+                    }
                 }
             }
             .focusRequester(detailFocus)
@@ -4531,14 +4533,17 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                 )
                 val pinHeight = if (request.qaPinHeight > 0) request.qaPinHeight else if (vidfastPin > 0) vidfastPin else 0
                 val savedQuality = if (pinHeight > 0) pinHeight else PlayerPrefs.quality(context)
-                val pinRung = savedQuality?.coerceAtMost(deviceCap)
-                val maxRung = if (pinRung != null) pinRung else {
-                    maxOf(request.contractRung, request.climbRung).takeIf { it > 0 }?.coerceAtMost(deviceCap) ?: deviceCap
-                }
-                val sustainable = QualityMenuPolicy.sustainableRung(sample.mbps, maxRung, sample.kbpsByRung)
-                val prefetchRung = sample.kbpsByRung.keys
-                    .filter { it > 0 && it <= minOf(maxRung, sustainable) }
-                    .maxOrNull()
+                val plan = QualityMenuPolicy.prefetchPlan(
+                    measuredMbps = sample.mbps,
+                    kbpsByRung = sample.kbpsByRung,
+                    deviceCapRung = deviceCap,
+                    savedPin = savedQuality,
+                    contractRung = request.contractRung,
+                    climbRung = request.climbRung,
+                )
+                val sustainable = plan?.sustainableRung ?: 0
+                val maxRung = plan?.maxRung ?: 0
+                val prefetchRung = plan?.prefetchRung
                 val existing = LadderPrefetch.get(
                     request.tmdbId, request.type, request.season, request.episode, first.url,
                 )
@@ -5290,8 +5295,12 @@ private fun PlayerScreen(request: PlayRequest, onExit: () -> Unit, onNext: (Epis
                         // timeout from PC at 1.8/4.4 MB); the old watchdog only fired 3 s AFTER the
                         // buffer ran dry, guaranteeing a visible rebuffer. Switch while pixels are
                         // still on screen instead. Paused playback and healthy deep buffers exempt.
-                        val slowLoad = wanted && sawPlayback && loadAgeMs >= 8_000L &&
-                            bufAhead in 0..12_000L
+                        val slowLoad = SlowLoadPolicy.shouldPreempt(
+                            wanted = wanted,
+                            sawPlayback = sawPlayback,
+                            loadAgeMs = loadAgeMs,
+                            bufferAheadMs = bufAhead,
+                        )
                         if (frozen || slowLoad) {
                             watchdogFired = true
                             val asked = PlayerPrefs.quality(context)?.takeIf { it > 0 }
@@ -6105,15 +6114,7 @@ private fun climbRungFor(pb: EngineApi.Playback): Int {
     }
 }
 
-private fun heightLabel(h: Int): String = when (h) {
-    2160 -> "2160p (4K)"
-    1440 -> "1440p"
-    1080 -> "1080p"
-    720 -> "720p"
-    480 -> "480p"
-    360 -> "360p"
-    else -> "${h}p"
-}
+private fun heightLabel(h: Int): String = DebugOsdPolicy.heightLabel(h)
 
 /**
  * Standard rung for a measured height. Masters are not always exactly 1080: vidfast serves
@@ -8278,23 +8279,17 @@ private fun NativePlayer(
             ) {
                 Column(Modifier.sgDecorative()) {
                     SgLabel(Str.qaOsdPinned, color = SG.amber, size = ST.micro)
-                    val linkTxt = if (initialLinkMbps > 0.0) "%.1f".format(initialLinkMbps) else "?"
-                    val pinTxt = when {
-                        pinRung == null -> "AUTO"
-                        pinTooSlow -> "PIN ${heightLabel(pinRung)} > LINK"
-                        else -> "PIN ${heightLabel(pinRung)}"
-                    }
-                    SgLabel(
-                        "LINK $linkTxt Mbps  CEIL ${heightLabel(ceilingRung)}  $pinTxt",
-                        color = SG.ink,
-                        size = ST.micro,
+                    val osd = DebugOsdPolicy.texts(
+                        initialLinkMbps = initialLinkMbps,
+                        ceilingRung = ceilingRung,
+                        pinRung = pinRung,
+                        pinTooSlow = pinTooSlow,
+                        activeHeight = activeHeight,
+                        backend = diagBackend,
+                        aheadSec = aheadSecNow,
                     )
-                    SgLabel(
-                        "ACTIVE ${activeHeight?.let(::heightLabel) ?: "-"}  " +
-                            "${diagBackend.ifEmpty { "-" }}  BUF ${aheadSecNow}s",
-                        color = SG.signal,
-                        size = ST.micro,
-                    )
+                    SgLabel(osd.linkLine, color = SG.ink, size = ST.micro)
+                    SgLabel(osd.activeLine, color = SG.signal, size = ST.micro)
                     // Static advice moved off the footer so the live status never competes with it.
                     SgLabel(Str.qaRebufferHint, color = SG.muted, size = ST.micro)
                 }

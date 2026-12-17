@@ -614,9 +614,9 @@ object EngineApi {
         // No blocking HEAD probe here: the old probe only caught 404s (a 404 answered in ms)
         // but let the slow 2-10 s GET body through, and attaching that URL to ExoPlayer stalled
         // HLS loading and collapsed the bandwidth meter (measured 2026-12-16 on movie 603).
-        // SubtitleStore fetches the body off the player path; PlayerScreen attaches only local
-        // files, so 404s and slow hosts never touch ExoPlayer at all.
-        SubtitleStore.prefetchAsync(subs)
+        // No subtitle prefetch here: playback() is also called for every episode quality check on
+        // series Detail, which queued 40 subtitle downloads for a show. PlayerScreen triggers the
+        // fetch only for the episode actually about to play.
         return Playback(
             options = out,
             hlsUrl = if (json.isNull("hlsUrl")) null else json.optString("hlsUrl").ifEmpty { null },
