@@ -1217,7 +1217,13 @@ def backfill_ladders(
                     "variantUrl": v.get("url", ""),
                     "tier": "measured",
                 })
-            measurement = measure_origin(sess, ladder[0]["url"], item.get("referer") or "", segments=1)
+            measurement = measure_origin(
+                sess,
+                ladder[0]["url"],
+                item.get("referer") or "",
+                segments=1,
+                origin=BACKEND_ORIGINS.get(str(item.get("backend") or "")),
+            )
             if measurement:
                 origins.append({
                     "backend": item.get("backend", "unknown"),
@@ -1292,7 +1298,13 @@ def enrich_ladders(
                     "variantUrl": v.get("url", ""),
                     "tier": "measured",
                 })
-            measurement = measure_origin(sess, ladder[0]["url"], s.referer or "", segments=1)
+            measurement = measure_origin(
+                sess,
+                ladder[0]["url"],
+                s.referer or "",
+                segments=1,
+                origin=BACKEND_ORIGINS.get(s.backend),
+            )
             if measurement:
                 origins.append({
                     "backend": s.backend,

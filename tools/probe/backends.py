@@ -639,6 +639,7 @@ def measure_origin(
     variant_url: str,
     referer: str,
     segments: int = 2,
+    origin: str | None = None,
 ) -> dict | None:
     """TTFB and sustained throughput of a rendition, measured on real segment bytes.
 
@@ -646,12 +647,19 @@ def measure_origin(
     segment GETs, so a cold CDN miss shows up as low kbps and a high ttfb rather than as one
     blended meaningless number. Deliberately small: 2 segments is enough to tell 1 Mbps from
     40 Mbps without costing the probe budget.
+
+    [origin] forwards the CDN's required Origin header (vidrock 403s without it). Both callers
+    pass BACKEND_ORIGINS.get(backend); omitting it meant every vidrock variant/segment 403'd and
+    no origin_sample row was ever produced.
     """
     import time
 
     try:
+        headers = {"Referer": referer}
+        if origin:
+            headers["Origin"] = origin
         t0 = time.monotonic()
-        resp = session.get(variant_url, timeout=20, headers={"Referer": referer})
+        resp = session.get(variant_url, timeout=20, headers=headers)
         ttfb_ms = int((time.monotonic() - t0) * 1000)
         if resp.status_code != 200 or "#EXTM3U" not in resp.text:
             return None
@@ -663,7 +671,7 @@ def measure_origin(
         total_s = 0.0
         for seg in segs[:segments]:
             started = time.monotonic()
-            r = session.get(seg, timeout=30, headers={"Referer": referer})
+            r = session.get(seg, timeout=30, headers=headers)
             elapsed = max(time.monotonic() - started, 0.001)
             if r.status_code not in (200, 206):
                 continue

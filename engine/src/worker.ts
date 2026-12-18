@@ -2199,13 +2199,21 @@ export default {
       // (bounded per poll). Cached episodes we could not probe yet are omitted so the app
       // keeps them pending rather than latching "cached, 0p".
       const haveVariant = new Set(variantRows.map((v) => `${Number(v.episode)}|${v.backend}`))
-      const toProbe = [...primaryRow.entries()].filter(
-        ([ep, row]) => !haveVariant.has(`${ep}|${row.backend}`),
-      )
+      // Probe EVERY cached backend row lacking a ladder, not just the newest row per episode:
+      // an older cached backend (e.g. vidrock 1080p) must get its real rung too or it would rank
+      // as unknown/0 against a newer row.
+      const toProbe: Array<
+        [number, { backend: string; url: string; referer: string | null }]
+      > = []
+      for (const [ep, rows] of rowsByEpisode.entries()) {
+        for (const row of rows) {
+          if (!haveVariant.has(`${ep}|${row.backend}`)) toProbe.push([ep, row])
+        }
+      }
       const probed = new Set<number>()
       if (toProbe.length > 0) {
         await Promise.all(
-          toProbe.slice(0, 12).map(async ([ep, row]) => {
+          toProbe.slice(0, 24).map(async ([ep, row]) => {
             await probeLadderForCacheRow(env, {
               tmdb_id: id,
               media_type: 'tv',

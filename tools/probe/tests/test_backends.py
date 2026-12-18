@@ -440,6 +440,25 @@ def test_registry_includes_browser_backend_last():
     )
 
 
+def test_measure_origin_forwards_origin_and_referer():
+    sess = FakeSession({
+        "v.m3u8": FakeResponse(200, text="#EXTM3U\n#EXTINF:1,\nseg1.ts\n"),
+        "seg1.ts": FakeResponse(200, content=b"x" * 4096),
+    })
+    res = _b.measure_origin(
+        sess,
+        "https://cdn.example/v.m3u8",
+        "https://vidrock.net/",
+        segments=1,
+        origin="https://vidrock.net",
+    )
+    assert res is not None and res["kbps"] > 0
+    assert len(sess.calls) == 2
+    for _url, headers in sess.calls:
+        assert headers.get("Origin") == "https://vidrock.net"
+        assert headers.get("Referer") == "https://vidrock.net/"
+
+
 def test_vidrock_passes_origin_header_and_builds_embed_url(monkeypatch):
     seen = {}
 
