@@ -221,7 +221,12 @@ object VidfastDirect {
      * Does the captured playlist parse as HLS, and what heights does it offer?
      * Proves the URL is actually usable rather than merely captured.
      */
-    fun probe(url: String, headers: Map<String, String>, timeoutMs: Long = TIMEOUT_MS): JSONObject {
+    fun probe(
+        url: String,
+        headers: Map<String, String>,
+        timeoutMs: Long = TIMEOUT_MS,
+        validate: Boolean = false,
+    ): JSONObject {
         val client = OkHttpClient.Builder()
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS)
@@ -305,6 +310,60 @@ object VidfastDirect {
                             out.put("has2160", rung >= 2160)
                             break
                         }
+                    }
+                }
+                if (validate && res.code == 200 && body.trimStart().startsWith("#EXTM3U")) {
+                    // Validate that the playlist's actual media is reachable before offering the
+                    // mint. A vidfast master can answer 200 while its segment host returns 503
+                    // (measured 2026-12-17: sun2.warmsquare.top media 503 -> ~20 s watchdog
+                    // failover). Resolve one level of variant playlist, then range-fetch the
+                    // first segment; non-200/206 or an empty body marks the candidate unhealthy.
+                    try {
+                        var mediaUrl = url
+                        var mediaBody = body
+                        if (body.contains("#EXT-X-STREAM-INF")) {
+                            val variantRaw = body.lineSequence()
+                                .map { it.trim() }
+                                .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                            if (variantRaw != null) {
+                                val vUrl = java.net.URI(url).resolve(variantRaw).toString()
+                                val vReq = builder.build().newBuilder().url(vUrl).build()
+                                client.newCall(vReq).execute().use { vr ->
+                                    val vBody = vr.body?.string() ?: ""
+                                    if (vr.code == 200 && vBody.contains("#EXTINF")) {
+                                        mediaUrl = vUrl
+                                        mediaBody = vBody
+                                    } else {
+                                        out.put("segmentStatus", vr.code)
+                                        out.put("segmentBytes", 0)
+                                    }
+                                }
+                            }
+                        }
+                        if (!out.has("segmentStatus")) {
+                            val segRaw = mediaBody.lineSequence()
+                                .map { it.trim() }
+                                .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                            if (segRaw != null) {
+                                val segUrl = java.net.URI(mediaUrl).resolve(segRaw).toString()
+                                val segReq = builder.build().newBuilder()
+                                    .url(segUrl)
+                                    .header("Range", "bytes=0-65535")
+                                    .build()
+                                client.newCall(segReq).execute().use { sr ->
+                                    val bytes = sr.body?.bytes() ?: ByteArray(0)
+                                    out.put("segmentStatus", sr.code)
+                                    out.put("segmentBytes", bytes.size)
+                                }
+                            } else {
+                                out.put("segmentStatus", 0)
+                                out.put("segmentBytes", 0)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        out.put("segmentStatus", 0)
+                        out.put("segmentBytes", 0)
+                        out.put("segmentError", e.javaClass.simpleName + ": " + (e.message ?: ""))
                     }
                 }
             }

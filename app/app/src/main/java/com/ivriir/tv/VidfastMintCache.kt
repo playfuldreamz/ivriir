@@ -26,6 +26,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  *  - only writes media-segment prefetch for explicit Detail/Play/Next/Search mints, not for
  *    every show-wide prefetch episode (avoids 40 x multi-MB SwapCache churn).
  */
+/** A vidfast candidate is only usable when its media segment answers 200/206 with bytes. */
+internal fun vidfastSegmentHealthy(status: Int, bytes: Int): Boolean =
+    (status == 200 || status == 206) && bytes > 0
+
 internal object VidfastMintCache {
     private const val TAG = "IvriirDiag"
     private const val TTL_MS = 20 * 60_000L
@@ -406,7 +410,9 @@ internal object VidfastMintCache {
             var lastProbe: JSONObject? = null
             var rungList: List<Int> = emptyList()
             for (cand in probeCandidates) {
-                val p = runCatching { VidfastDirect.probe(cand.url, cand.headers) }.getOrNull()
+                val p = runCatching {
+                    VidfastDirect.probe(cand.url, cand.headers, validate = true)
+                }.getOrNull()
                 lastProbe = p ?: lastProbe
                 val rungs = p?.optString("rungs", "")
                     ?.split(',')
@@ -415,11 +421,24 @@ internal object VidfastMintCache {
                     ?.distinct()
                     ?.sortedDescending()
                     ?: emptyList()
-                if (rungs.isNotEmpty()) {
+                if (rungs.isNotEmpty() &&
+                    vidfastSegmentHealthy(
+                        p?.optInt("segmentStatus", 0) ?: 0,
+                        p?.optInt("segmentBytes", 0) ?: 0,
+                    )
+                ) {
                     st = cand
                     chosenProbe = p
                     rungList = rungs
                     break
+                }
+                if (rungs.isNotEmpty()) {
+                    log(
+                        "premint reject tmdb=${key.tmdbId} ep=${key.season}/${key.episode} " +
+                            "rungs=${rungs.joinToString("/")} segmentStatus=${p?.optInt("segmentStatus", 0)} " +
+                            "segmentBytes=${p?.optInt("segmentBytes", 0)} " +
+                            "host=${runCatching { java.net.URI(cand.url).host }.getOrNull() ?: "-"}",
+                    )
                 }
             }
             val top = rungList.maxOrNull() ?: 0
@@ -448,7 +467,7 @@ internal object VidfastMintCache {
                 log(
                     "premint failed tmdb=${key.tmdbId} ep=${key.season}/${key.episode} " +
                         "dt=${System.currentTimeMillis() - t0}ms stage=probe_no_rungs " +
-                        "detail=captured playlist had no variants src=${job.source} slot=$slot " +
+                        "detail=captured playlist had no playable variant/segment src=${job.source} slot=$slot " +
                         "cands=${probeCandidates.size} " +
                         "probe=${lastProbe?.toString()?.take(520)} urlPath=" +
                         "${runCatching { java.net.URI(firstStream.url).path }.getOrNull()?.takeLast(90)} " +
