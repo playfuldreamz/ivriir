@@ -229,3 +229,10 @@
 - TV AFTMM evidence: Elementary Detail 24/24 `engine=1080p src=cached` (first at 2.67s); screenshot `qa/runs/tv-engine-primary-20261217-1601/05-detail-episodes-1080.png` shows E1-E8 `?720 ?1080`; PLAY S1E1 opens cinesrc directly with OSD `ACTIVE 1080p cinesrc BUF 6s` (`qa/runs/tv-engine-primary-20261217-1601/02-play-16s.png`), media load 674ms / 7.18MB, buffer 7.9s, 0 errors/rebuffer; log `play tap ... candidates=[cinesrc:...]`, `player attempt=0 backend=cinesrc ... rend=1920x1080`.
 - Polish passes: break-ui (badges show proven 1080p immediately), fix-layout-shift (no geometry change), mobile-native (D-pad focus unchanged), review-animations (no new motion), emil-design-eng (no new chrome).
 - Tests: 106 app unit tests pass; assembleRelease exit 0; probe pytest 63 passed 1 skipped; engine typecheck exit 0; engine deploy `d6745f39-eab0-4cd6-8019-863ab753df79`. TV/emulator final build, data preserved.
+
+## Follow-up 2026-12-17 - Vidfast segment validation + final acceptance (Ivriir 38bac6b)
+
+- Non-visual mint validation: `VidfastDirect.probe(validate=true)` resolves the variant playlist and range-fetches the first segment; `VidfastMintCache` rejects unhealthy candidates (`vidfastSegmentHealthy` 200/206 + bytes) before offering a play/swap stream, with `premint reject ... segmentStatus=` logging. No visual layout/UI change (design gate non-visual exemption).
+- Polish passes: break-ui (invalid 503 stream no longer opens and stalls), fix-layout-shift (no geometry change), mobile-native (TV D-pad flow unchanged), review-animations (no new motion), emil-design-eng (no extra chrome; only mint validation).
+- Tests: app **108 unit tests pass** (VidfastHealthPolicyTest 2 new); `assembleRelease` exit 0; `qa/test_regressions.py` 4 pass; probe pytest **65 passed, 1 skipped**; engine typecheck exit 0.
+- Final acceptance on emulator-5554 final APK: `python qa/app_flow.py --serial emulator-5554 --soak-seconds 300 --out qa/runs/acceptance-20261217-final` -> **PASS**, `qa/verify_run.py` **PASS - acceptance-grade run (300s soak, 10 screenshots, decode 1080p)**; soak incidents all 0; Clayface cinesrc 1080p; rail 720 switch landed 1097ms indicator True.
