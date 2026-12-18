@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Signature permission for the on-TV companion vidfast mint worker (API 25 parallel mint). -->
+    <uses-permission android:name="com.ivriir.tv.MINT" />
 
     <!-- TV-first: no touchscreen, remote/D-pad driven. -->
     <uses-feature

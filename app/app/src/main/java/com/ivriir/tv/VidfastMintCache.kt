@@ -41,7 +41,11 @@ internal object VidfastMintCache {
     // in multiple processes with distinct data directories on Android 9+ (API 28); Fire TV AFTMM
     // is Android 7.1 (API 25), so it stays on the serial in-process worker. In-process fallback
     // remains if binding fails on newer devices.
-    private val POOL_SIZE = if (android.os.Build.VERSION.SDK_INT >= 28) 2 else 1
+    // P2: warming is never serial. API 28+: two internal bound services (:mint0/:mint1) each
+    // with a distinct WebView data-directory suffix. Fire TV API 25: slot 0 = this app's local
+    // in-process WebView, slot 1 = the installed companion package com.ivriir.tv.mint (separate
+    // package => its own WebView data directory/renderer on the TV, no PC helper).
+    private const val POOL_SIZE = 2
     private const val SHOW_PREFETCH_MAX_ATTEMPTS = 2
 
     data class Entry(
@@ -322,9 +326,10 @@ internal object VidfastMintCache {
     private fun runJob(slot: Int, job: MintJob) {
         val key = job.key
         val t0 = System.currentTimeMillis()
+        val activeNow = synchronized(lock) { running.size }
         log(
             "premint start tmdb=${key.tmdbId} ep=${key.season}/${key.episode} " +
-                "target=${job.target}p src=${job.source} slot=$slot",
+                "target=${job.target}p src=${job.source} slot=$slot conc=$activeNow",
         )
         log("premint mint-begin tmdb=${key.tmdbId} src=${job.source} slot=$slot")
         val timeoutMs = when (job.source) {

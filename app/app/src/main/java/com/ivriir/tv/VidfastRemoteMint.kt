@@ -23,15 +23,14 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Vidfast mints in separate Android processes (Android 9 / API 28+).
+ * Vidfast mints in separate Android processes.
  *
- * Every WebView inside one app process shares a single Chromium renderer, so parallel slots in
- * the old in-process design time-sliced the protection JS (measured 2026-12-17: 2 slots stretched
- * 19-25 s mints to 33-43 s each with no aggregate gain). On API 28+ two bound worker services,
- * each in its own :mintN process with a distinct WebView data directory, get separate Chromium
- * renderers and run protection JS concurrently. Fire TV AFTMM is Android 7.1 (API 25), where
- * multi-process WebView is unsupported, so VidfastMintCache keeps its serial in-process worker
- * there (POOL_SIZE 1) and only newer devices/emulators use these remote workers.
+ * API 28+: two bound worker services in :mint0/:mint1 with distinct WebView data-directory
+ * suffixes, each with its own Chromium renderer.
+ * Fire TV API 25: slot 0 stays the main app's local in-process WebView; slot 1 binds the installed
+ * companion package [HELPER_PACKAGE] (its own Android package => its own WebView data directory
+ * and Chromium renderer). That gives the TV two parallel mints with no PC helper. If the companion
+ * is not installed, slot 1 falls back to the local in-process slot so mints still work.
  */
 object VidfastRemoteMint {
     private const val TAG = "IvriirDiag"
@@ -40,6 +39,8 @@ object VidfastRemoteMint {
     private const val MSG_CANCEL = 2
     private const val MSG_RESULT = 3
     private const val MSG_WARM = 4
+    private const val HELPER_PACKAGE = "com.ivriir.tv.mint"
+    private const val HELPER_SERVICE = "com.ivriir.tv.mint.MintWorkerService"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val slots = Array(SLOTS) { SlotState(it) }
@@ -105,6 +106,14 @@ object VidfastRemoteMint {
     private fun serviceClass(slot: Int): Class<*> =
         if (slot == 0) VidfastMintWorker0::class.java else VidfastMintWorker1::class.java
 
+    private fun bindIntent(app: Context, index: Int): Intent =
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            Intent(app, serviceClass(index)).setAction("com.ivriir.tv.VIDFAST_MINT")
+        } else {
+            Intent().setComponent(ComponentName(HELPER_PACKAGE, HELPER_SERVICE))
+                .setAction("com.ivriir.tv.VIDFAST_MINT")
+        }
+
     private fun ensureBound(state: SlotState, ctx: Context, waitMs: Long = 6_000L): Messenger? {
         var needBind = false
         synchronized(state) {
@@ -121,8 +130,7 @@ object VidfastRemoteMint {
             mainHandler.post {
                 try {
                     val ok = app.bindService(
-                        Intent(app, serviceClass(state.index))
-                            .setAction("com.ivriir.tv.VIDFAST_MINT"),
+                        bindIntent(app, state.index),
                         state.connection,
                         Context.BIND_AUTO_CREATE,
                     )
@@ -148,10 +156,18 @@ object VidfastRemoteMint {
 
     /** Bind the remote workers and ask each to create its parked WebView ahead of the first mint. */
     fun warm(context: Context) {
-        // Multi-process WebView data directories only became supported in Android 9 (API 28);
-        // Fire TV AFTMM is API 25, so remote workers are emulator/newer-device only and the
-        // caller falls back to the serial in-process WebView there.
-        if (android.os.Build.VERSION.SDK_INT < 28) return
+        if (android.os.Build.VERSION.SDK_INT < 28) {
+            // Slot 0 is this app's local in-process WebView; slot 1 is the companion package.
+            runCatching { VidfastDirect.warm(context, 0) }
+            val state = slots[1]
+            Thread {
+                val m = ensureBound(state, context)
+                if (m != null) {
+                    runCatching { m.send(Message.obtain(null, MSG_WARM)) }
+                }
+            }.start()
+            return
+        }
         for (slot in 0 until SLOTS) {
             val state = slots[slot]
             Thread {
@@ -177,8 +193,8 @@ object VidfastRemoteMint {
         timeoutMs: Long,
         cancel: () -> Boolean,
     ): VidfastDirect.Attempt? {
-        if (android.os.Build.VERSION.SDK_INT < 28) return null
         if (slot !in 0 until SLOTS) return null
+        if (android.os.Build.VERSION.SDK_INT < 28 && slot == 0) return null
         val state = slots[slot]
         synchronized(state.useLock) {
             val messenger = ensureBound(state, context) ?: return null

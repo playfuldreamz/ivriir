@@ -1733,7 +1733,10 @@ private fun DetailScreen(
     // Set when a tapped episode is being prepared/launched: other show-prefetch coroutines stop
     // falling back to vixsrc / updating tiles so playback gets the network and mint workers.
     var tvPlaybackPending by remember(item.tmdbId) { mutableStateOf(false) }
-    val qualityProbeSemaphore = remember(item.tmdbId) { Semaphore(4) }
+    // P2 (binding): warming is never serial. Every episode of the selected season launches its
+    // quick engine + vixsrc probes together; 64 permits covers normal TV seasons (up to 24-30
+    // episodes) without the old Semaphore(4) waves that made 720 badges arrive in batches.
+    val qualityProbeSemaphore = remember(item.tmdbId) { Semaphore(64) }
     // PLAY is live as soon as a playable source exists. For a series, episodes are played from
     // their rows (with the selected episode's own best source); the top PLAY button stays live
     // once the show metadata is present and prioritises the selected episode's mint on press.

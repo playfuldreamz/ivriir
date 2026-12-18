@@ -16,3 +16,5 @@ dependencyResolutionManagement {
 
 rootProject.name = "Ivriir"
 include(":app")
+include(":mintcore")
+include(":mintworker")
