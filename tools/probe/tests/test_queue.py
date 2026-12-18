@@ -162,6 +162,18 @@ def test_queue_budget_bounds_concurrent_waves():
     assert got == []
 
 
+def test_pending_ladders_prioritise_cinesrc_stably():
+    items = [
+        {"backend": "vidlink", "tmdbId": 1},
+        {"backend": "vidrock", "tmdbId": 2},
+        {"backend": "cinesrc", "tmdbId": 3},
+        {"backend": "cinesrc", "tmdbId": 4},
+    ]
+    got = probe.prioritise_pending_ladders(items)
+    assert [x["backend"] for x in got] == ["cinesrc", "cinesrc", "vidlink", "vidrock"]
+    assert [x["tmdbId"] for x in got[:2]] == [3, 4], "stable order preserved inside cinesrc group"
+
+
 def test_queue_loop_once_polls_and_exits(monkeypatch):
     calls = []
     monkeypatch.setattr(

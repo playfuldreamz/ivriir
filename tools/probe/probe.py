@@ -1053,11 +1053,11 @@ def main(argv: list[str]) -> int:
     # re-resolving them costs a browser round trip. Fetch the cached master directly.
     if args.ingest_url and args.token and phase("ladder backfill"):
         base_for_backfill = args.ingest_url.rsplit("/v1/", 1)[0]
-        pending = fetch_pending_ladders(base_for_backfill, args.token, limit=30)
+        pending = fetch_pending_ladders(base_for_backfill, args.token, limit=60)
         if pending:
             v2, o2 = backfill_ladders(
-                pending,
-                limit=12,
+                prioritise_pending_ladders(pending),
+                limit=24,
                 budget_seconds=min(70, max(20, remaining() - 30)),
             )
             variant_rows += v2
@@ -1137,6 +1137,17 @@ def main(argv: list[str]) -> int:
     if not (stream_ok and backends_ok):
         print("note: some probes missed, data still ingested")
     return 0
+
+
+def prioritise_pending_ladders(items: list[dict]) -> list[dict]:
+    """Put cinesrc rows ahead of other backfill work.
+
+    The engine cannot ladder-probe cinesrc itself: Cloudflare Workers egress is trapped in a
+    redirect loop by nebula.bright67.online (measured 2026-12-17). Runner backfill is therefore
+    the only server-side ladder source for cinesrc; a stable sort keeps the engine's newest-first
+    order inside each group.
+    """
+    return sorted(items, key=lambda item: 0 if item.get("backend") == "cinesrc" else 1)
 
 
 def fetch_pending_ladders(base: str, token: str, limit: int = 30) -> list[dict]:
