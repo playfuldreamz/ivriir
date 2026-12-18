@@ -135,6 +135,33 @@ def test_queue_budget_stops_before_touching_more_titles(monkeypatch):
     assert cinesrc.calls == 0, "a spent budget must not start another title"
 
 
+def test_queue_budget_bounds_concurrent_waves():
+    import threading
+    import time
+
+    class SlowBackend:
+        def __init__(self):
+            self.calls = 0
+            self.lock = threading.Lock()
+
+        def resolve(self, req, session):
+            with self.lock:
+                self.calls += 1
+            time.sleep(0.25)
+            return [probe.StreamUrl(req.tmdb_id, req.media_type, "vidrock",
+                                    "https://cdn.example/x.m3u8", season=req.season,
+                                    episode=req.episode)]
+
+    backend = SlowBackend()
+    queue = [{"tmdbId": 1415, "type": "tv", "season": 1, "episode": ep} for ep in range(1, 13)]
+    started = time.monotonic()
+    got = probe.run_queue(queue, budget_seconds=0.15, impls=[backend], concurrency=3)
+    elapsed = time.monotonic() - started
+    assert backend.calls <= 3, f"only one wave may start inside the budget, got {backend.calls}"
+    assert elapsed < 0.8, f"budget must bound wall clock, took {elapsed:.2f}s"
+    assert got == []
+
+
 def test_queue_loop_once_polls_and_exits(monkeypatch):
     calls = []
     monkeypatch.setattr(
@@ -160,7 +187,7 @@ def test_queue_loop_once_polls_and_exits(monkeypatch):
     )
 
     assert rc == 0
-    assert calls == [("https://example.test/v1/ingest", "secret", 10)]
+    assert calls == [("https://example.test/v1/ingest", "secret", 30)]
 
 
 def test_queue_loop_once_ingests_with_worker_label(monkeypatch):

@@ -135,15 +135,13 @@ def run_queue(
             concurrency = 3
     concurrency = max(1, min(concurrency, len(queue)))
     started = time.monotonic()
-    work: list[tuple[int, dict]] = []
-    for index, item in enumerate(queue):
-        if time.monotonic() - started > budget_seconds:
-            print(f"  queue: {budget_seconds}s budget spent after {len(work)} titles, "
-                  f"leaving {len(queue) - index} for the next run")
-            break
-        work.append((index, item))
-    if not work:
-        return streams
+    deadline = started + budget_seconds
+    # Keep all rows in `work`; workers enforce the deadline before STARTING each item, so a
+    # slow wave can no longer outlive budget_seconds (the old code checked the budget only
+    # while building `work`, then submitted every row to the pool at once; 12 Suits episodes
+    # ran for >5 min in workflow #59 with a 120 s budget).
+    work: list[tuple[int, dict]] = list(enumerate(queue))
+    skipped = 0
 
     def resolve_one(item: dict) -> list[StreamUrl]:
         # The queue row is a single episode for TV, so the request must carry it or we would
@@ -154,12 +152,17 @@ def run_queue(
             season=int(item.get("season") or 1),
             episode=int(item.get("episode") or 1),
         )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return []
         # resolve_with_all skips non-portable backends (vixsrc) instead of stopping on them,
-        # and caps each lookup so one slow backend cannot starve the rest of the queue.
+        # caps each backend lookup, and stops before starting another backend past deadline
+        # so one queued title cannot starve the rest of the batch.
         got = resolve_with_all(
             req,
             impls if impls is not None else BACKEND_IMPLS,
-            per_backend_timeout_s=BACKEND_TIMEOUT_S,
+            per_backend_timeout_s=min(BACKEND_TIMEOUT_S, max(1.0, remaining)),
+            deadline=deadline,
         )
         label = f"S{req.season}E{req.episode}" if req.media_type == "tv" else ""
         via = f"resolved via {got[0].backend}" if got else "no stream"
@@ -168,20 +171,49 @@ def run_queue(
 
     if concurrency <= 1:
         for _, item in work:
-            streams.extend(resolve_one(item))
+            if time.monotonic() >= deadline:
+                skipped += 1
+                continue
+            try:
+                streams.extend(resolve_one(item))
+            except Exception:  # noqa: BLE001 - one bad queue row must not lose the batch
+                pass
+        if skipped:
+            print(f"  queue: {budget_seconds}s budget spent, leaving {skipped} for the next run")
         return streams
 
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
 
     by_index: dict[int, list[StreamUrl]] = {}
-    with ThreadPoolExecutor(max_workers=min(concurrency, len(work))) as pool:
-        futures = {pool.submit(resolve_one, item): idx for idx, item in work}
-        for fut in as_completed(futures):
-            idx = futures[fut]
+    cursor = 0
+    lock = threading.Lock()
+
+    def worker() -> None:
+        nonlocal cursor, skipped
+        while True:
+            with lock:
+                if cursor >= len(work):
+                    return
+                idx, item = work[cursor]
+                if time.monotonic() >= deadline:
+                    skipped += len(work) - cursor
+                    cursor = len(work)
+                    return
+                cursor += 1
             try:
-                by_index[idx] = fut.result()
+                got = resolve_one(item)
             except Exception:  # noqa: BLE001 - one bad queue row must not lose the batch
-                by_index[idx] = []
+                got = []
+            with lock:
+                by_index[idx] = got
+
+    with ThreadPoolExecutor(max_workers=min(concurrency, len(work))) as pool:
+        futures = [pool.submit(worker) for _ in range(min(concurrency, len(work)))]
+        for fut in futures:
+            fut.result()
+    if skipped:
+        print(f"  queue: {budget_seconds}s budget spent, leaving {skipped} for the next run")
     for idx in sorted(by_index):
         streams.extend(by_index[idx])
     return streams
@@ -860,7 +892,7 @@ def main(argv: list[str]) -> int:
             flush=True,
         )
         while True:
-            pending = fetch_queue(args.ingest_url, args.token, limit=10)
+            pending = fetch_queue(args.ingest_url, args.token, limit=30)
             if pending:
                 print(f"--- queue ({len(pending)}) ---", flush=True)
                 queued_streams = run_queue(pending, budget_seconds=120)
@@ -890,7 +922,7 @@ def main(argv: list[str]) -> int:
     # The full payload is only posted at the end of the run, so anything resolved late would sit
     # in the cache for minutes while the client polls.
     if args.ingest_url and args.token:
-        pending = fetch_queue(args.ingest_url, args.token, limit=10)
+        pending = fetch_queue(args.ingest_url, args.token, limit=30)
         if pending:
             print(f"--- queue ({len(pending)}) ---")
             # Queue-only runs must return inside the app's 180 s poll: 120 s covers the first

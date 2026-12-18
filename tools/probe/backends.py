@@ -480,6 +480,7 @@ def resolve_with_all(
     req: ResolveRequest,
     backends: list[Backend] | None = None,
     per_backend_timeout_s: float | None = None,
+    deadline: float | None = None,
 ) -> list[StreamUrl]:
     """Try every backend until one produces a verified stream a *client* can play.
 
@@ -488,12 +489,21 @@ def resolve_with_all(
     next backend instead of stopping at them.
 
     [per_backend_timeout_s] caps each backend's wall clock; without it one slow lookup can starve
-    the rest of the run (see _resolve_one_bounded).
+    the rest of the run (see _resolve_one_bounded). [deadline] (a time.monotonic() value) caps
+    the whole lookup across backends so a queued title cannot outlive the run's budget.
     """
+    import time
+
     session = new_session()
     for backend in backends if backends is not None else BACKENDS:
-        if per_backend_timeout_s:
-            got = _resolve_one_bounded(backend, req, session, per_backend_timeout_s)
+        timeout_s = per_backend_timeout_s
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            timeout_s = min(timeout_s, remaining) if timeout_s else remaining
+        if timeout_s:
+            got = _resolve_one_bounded(backend, req, session, timeout_s)
         else:
             got = backend.resolve(req, session)
         if not got:
