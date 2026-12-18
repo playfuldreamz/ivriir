@@ -2508,19 +2508,7 @@ private fun DetailScreen(
                     emptyList(), null, emptyList(), null, null, emptyList(),
                 )
                 val vix = vixDeferred.await()
-                val rawContract = contractFor(pb)
-                val contract = RungMemory.cap(
-                    rawContract.first,
-                    RungMemory.remembered(ctx, item.tmdbId, item.type),
-                    pb.variants.map { it.rung },
-                ) to rawContract.second
-                val climb = climbRungFor(pb)
-                val primaryBackend = pb.candidates.firstOrNull()?.backend
-                val otherMaxRung = pb.candidates
-                    .filter { it.backend != primaryBackend }
-                    .maxOfOrNull { c -> c.variants.maxOfOrNull { it.rung } ?: 0 } ?: 0
                 val best = pb.options.firstOrNull { it.playable } ?: pb.options.firstOrNull()
-                val nativeUrl = pb.hlsUrl ?: best?.hlsUrl
                 val ranked = withContext(Dispatchers.IO) {
                     when {
                         pb.candidates.isEmpty() -> emptyList()
@@ -2528,14 +2516,50 @@ private fun DetailScreen(
                         else -> EngineApi.rankCandidates(pb.candidates)
                     }
                 }
-                val enginePrimary = nativeUrl?.let { url ->
-                    EngineApi.Candidate(
-                        backend = ranked.firstOrNull()?.backend ?: best?.backend ?: "cached",
-                        url = url,
-                        referer = pb.hlsReferer,
-                        mimeType = pb.hlsMimeType ?: "application/x-mpegURL",
-                        headers = pb.hlsHeaders,
+                // P2 / best-source: the engine now ranks cached candidates by measured rung, but
+                // keep the client honest too - if another cached backend's ladder beats the
+                // primary response, play that candidate instead of the newest-but-lower row.
+                val pbTop = pb.variants.maxOfOrNull { it.rung } ?: 0
+                val rankedBest = ranked.firstOrNull()
+                val rankedTop = rankedBest?.variants?.maxOfOrNull { it.rung } ?: 0
+                val useRanked = rankedBest != null && rankedBest.url.isNotEmpty() &&
+                    (pb.hlsUrl == null || rankedTop > pbTop)
+                val pbDecision = if (useRanked) {
+                    pb.copy(
+                        hlsUrl = rankedBest!!.url,
+                        hlsReferer = rankedBest.referer ?: pb.hlsReferer,
+                        hlsMimeType = rankedBest.mimeType ?: pb.hlsMimeType,
+                        hlsHeaders = if (rankedBest.headers.isNotEmpty()) rankedBest.headers else pb.hlsHeaders,
+                        variants = rankedBest.variants,
                     )
+                } else {
+                    pb
+                }
+                val rawContract = contractFor(pbDecision)
+                val contract = RungMemory.cap(
+                    rawContract.first,
+                    RungMemory.remembered(ctx, item.tmdbId, item.type),
+                    pbDecision.variants.map { it.rung },
+                ) to rawContract.second
+                val climb = climbRungFor(pbDecision)
+                val primaryBackend = rankedBest?.backend ?: pb.candidates.firstOrNull()?.backend
+                val otherMaxRung = pb.candidates
+                    .filter { it.backend != primaryBackend }
+                    .maxOfOrNull { c -> c.variants.maxOfOrNull { it.rung } ?: 0 } ?: 0
+                val nativeUrl = pbDecision.hlsUrl ?: best?.hlsUrl
+                val enginePrimary = nativeUrl?.let { url ->
+                    if (useRanked) {
+                        rankedBest
+                    } else {
+                        EngineApi.Candidate(
+                            backend = rankedBest?.backend ?: best?.backend ?: "cached",
+                            url = url,
+                            referer = pbDecision.hlsReferer,
+                            mimeType = pbDecision.hlsMimeType ?: "application/x-mpegURL",
+                            headers = pbDecision.hlsHeaders,
+                            variants = pbDecision.variants,
+                        )
+                    }
                 }
                 // Fast start: use a completed vidfast entry when it already proves >=720p, else
                 // open vixsrc/engine immediately instead of blocking on the slow WebView queue.
@@ -2621,14 +2645,14 @@ private fun DetailScreen(
                 )
                 val referer = when {
                     primaryIsVidfast && mint != null -> mint.referer
-                    preferVix && vix != null -> vix.referer ?: pb.hlsReferer ?: mint?.referer
+                    preferVix && vix != null -> vix.referer ?: pbDecision.hlsReferer ?: mint?.referer
                     enginePrimary != null && primaryNative == enginePrimary.url ->
-                        pb.hlsReferer ?: mint?.referer ?: vix?.referer
-                    vix != null -> vix.referer ?: mint?.referer ?: pb.hlsReferer
-                    else -> mint?.referer ?: pb.hlsReferer
+                        enginePrimary.referer ?: pbDecision.hlsReferer ?: mint?.referer ?: vix?.referer
+                    vix != null -> vix.referer ?: mint?.referer ?: pbDecision.hlsReferer
+                    else -> mint?.referer ?: pbDecision.hlsReferer
                 }
-                val mime = if (mint != null || vix != null) "application/x-mpegURL"
-                    else (pb.hlsMimeType ?: "application/x-mpegURL")
+                val mime = enginePrimary?.mimeType ?: if (mint != null || vix != null) "application/x-mpegURL"
+                    else (pbDecision.hlsMimeType ?: "application/x-mpegURL")
                 android.util.Log.i(
                     "IvriirDiag",
                     "play tap tmdb=${item.tmdbId} type=${item.type} ep=$seasonNumber/$episodeNumber " +

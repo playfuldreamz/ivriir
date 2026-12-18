@@ -2181,15 +2181,19 @@ export default {
           .bind(id, season, ...episodes)
           .all<{ episode: number; backend: string; standard_rung: number }>()
       let { results: variantRows } = await loadVariants()
-      const primaryBackend = new Map<number, string>()
+      const rowsByEpisode = new Map<
+        number,
+        Array<{ backend: string; url: string; referer: string | null }>
+      >()
       const primaryRow = new Map<number, { backend: string; url: string; referer: string | null }>()
       for (const c of cacheRows) {
         const ep = Number(c.episode)
-        // First row per episode is the latest checked_at (primary backend).
-        if (!primaryBackend.has(ep)) {
-          primaryBackend.set(ep, c.backend)
-          primaryRow.set(ep, { backend: c.backend, url: c.url, referer: c.referer })
-        }
+        const row = { backend: c.backend, url: c.url, referer: c.referer }
+        const list = rowsByEpisode.get(ep)
+        if (list) list.push(row)
+        else rowsByEpisode.set(ep, [row])
+        // First row per episode is the latest checked_at (used for lazy ladder probing).
+        if (!primaryRow.has(ep)) primaryRow.set(ep, row)
       }
       // Queue-only runner resolves land without ladder rows; parse missing masters lazily
       // (bounded per poll). Cached episodes we could not probe yet are omitted so the app
@@ -2216,12 +2220,28 @@ export default {
         )
         ;({ results: variantRows } = await loadVariants())
       }
-      const topByEpisode = new Map<number, number>()
+      const variantTop = new Map<string, number>()
       for (const v of variantRows) {
-        const ep = Number(v.episode)
-        if (primaryBackend.get(ep) !== v.backend) continue
+        const key = `${Number(v.episode)}|${v.backend}`
         const rung = Number(v.standard_rung) || 0
-        if (rung > (topByEpisode.get(ep) ?? 0)) topByEpisode.set(ep, rung)
+        if (rung > (variantTop.get(key) ?? 0)) variantTop.set(key, rung)
+      }
+      // Pick the cached backend with the highest measured rung for each episode (ties keep the
+      // newest cached row). The old "first row is primary" rule ignored a better backend.
+      const primaryBackend = new Map<number, string>()
+      const topByEpisode = new Map<number, number>()
+      for (const [ep, rows] of rowsByEpisode.entries()) {
+        let best = rows[0]
+        let bestTop = variantTop.get(`${ep}|${best.backend}`) ?? 0
+        for (const row of rows.slice(1)) {
+          const top = variantTop.get(`${ep}|${row.backend}`) ?? 0
+          if (top > bestTop) {
+            best = row
+            bestTop = top
+          }
+        }
+        primaryBackend.set(ep, best.backend)
+        topByEpisode.set(ep, bestTop)
       }
       return json({
         type: 'tv',
@@ -2312,25 +2332,14 @@ export default {
       )
         .bind(id, type, cacheSeason, cacheEpisode)
         .all<{ backend: string; url: string; referer: string | null }>()
-      const hls = cached[0] ?? null
 
       const REFERERS = BACKEND_REFERERS
       const ORIGIN_HEADERS = BACKEND_ORIGIN_HEADERS
-      // The client must be told the container: some backends serve HLS from URLs with no
-      // .m3u8 suffix (vixsrc: /playlist/<id>?token=...), and ExoPlayer would otherwise
-      // pick the progressive parser and fail with PARSING_CONTAINER_UNSUPPORTED.
-      const hlsMimeType = hls
-        ? (hls.url.toLowerCase().includes('.m3u8') || hls.backend === 'vixsrc'
-            ? 'application/x-mpegURL'
-            : (hls.url.toLowerCase().includes('.mp4') ? 'video/mp4' : null))
-        : null
-      const hlsReferer = hls
-        ? (hls.referer ?? REFERERS[hls.backend] ?? 'https://embed.vidrift.net/')
-        : null
 
-      // Play-time failover: hand the client every cached backend, best first, so it can try
-      // the next one natively instead of dropping to the WebView player.
-      const candidates = cached.map((c) => {
+      // Play-time failover: hand the client every cached backend, best-rung first, so it can try
+      // the next one natively instead of dropping to the WebView player. Ranking happens after
+      // ladders load (below); cached[0] is only the newest row, not necessarily the best source.
+      const candidateBase = cached.map((c) => {
         const originHeaders = ORIGIN_HEADERS[c.backend]
         return {
           backend: c.backend,
@@ -2418,21 +2427,39 @@ export default {
         }
       }
 
-      const primaryBackend = hls?.backend ?? candidates[0]?.backend ?? ''
-      const primaryHeaders = ORIGIN_HEADERS[primaryBackend]
+      // Rank every cached candidate by its measured ladder (rung, then bitrate); a tile/ladder
+      // whose backend returns 1080p must beat a newer row that only holds 480p. Candidates with
+      // no ladder tie-break by the newest cached row (original order) so unknown sources still work.
+      const rankedCandidates = candidateBase
+        .map((c, idx) => {
+          const q = qualityFor(c.backend)
+          const topRung = q.variants.reduce((m, v) => Math.max(m, v.rung || 0), 0)
+          const topKbps = q.variants.reduce((m, v) => Math.max(m, v.kbps || 0), 0)
+          return { ...c, ...q, _idx: idx, _topRung: topRung, _topKbps: topKbps }
+        })
+        .sort(
+          (a, b) =>
+            b._topRung - a._topRung ||
+            b._topKbps - a._topKbps ||
+            a._idx - b._idx,
+        )
+        .map(({ _idx, _topRung, _topKbps, ...rest }) => rest)
+      const primary = rankedCandidates[0] ?? null
+      const primaryBackend = primary?.backend ?? ''
+      const primaryHeaders = primary?.headers ?? ORIGIN_HEADERS[primaryBackend]
       return json({
         type,
         tmdbId: id,
         season: type === 'tv' ? season : null,
         episode: type === 'tv' ? episode : null,
-        hlsUrl: hls?.url ?? null,
-        hlsBackend: hls?.backend ?? null,
-        hlsMimeType,
-        hlsReferer,
+        hlsUrl: primary?.url ?? null,
+        hlsBackend: primary?.backend ?? null,
+        hlsMimeType: primary?.mimeType ?? null,
+        hlsReferer: primary?.referer ?? null,
         ...(primaryHeaders ? { headers: primaryHeaders } : {}),
         // Every candidate carries its own ladder so a failover source's quality is known
         // before the client switches to it.
-        candidates: candidates.map((c) => ({ ...c, ...qualityFor(c.backend) })),
+        candidates: rankedCandidates,
         // The primary source's contract at top level (the client should not have to know
         // which candidate is primary to render the badge).
         ...qualityFor(primaryBackend),
@@ -2458,7 +2485,10 @@ export default {
             referer: 'https://embed.vidrift.net/',
           },
         ],
-        options: options.map((o) => ({ ...o, hlsUrl: hls && hls.backend === o.backend ? hls.url : null })),
+        options: options.map((o) => ({
+          ...o,
+          hlsUrl: primary && primary.backend === o.backend ? primary.url : null,
+        })),
         primary: options.find((o) => o.playable) ?? null,
       })
     }

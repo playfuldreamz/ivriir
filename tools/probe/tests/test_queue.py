@@ -63,7 +63,7 @@ def test_queue_never_caches_an_ip_bound_answer():
         impls=[vixsrc, cinesrc],
     )
 
-    assert vixsrc.calls == 1
+    assert vixsrc.calls == 0, "non-portable backends are not resolved by the queue"
     assert [s.backend for s in got] == ["cinesrc"]
     assert all(s.portable for s in got)
 

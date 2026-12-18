@@ -165,7 +165,10 @@ def run_queue(
             deadline=deadline,
         )
         label = f"S{req.season}E{req.episode}" if req.media_type == "tv" else ""
-        via = f"resolved via {got[0].backend}" if got else "no stream"
+        if got:
+            via = "resolved via " + "+".join(dict.fromkeys(s.backend for s in got))
+        else:
+            via = "no stream"
         print(f"  queue {req.media_type}/{req.tmdb_id} {label}: {via}", flush=True)
         return got
 
@@ -898,7 +901,7 @@ def main(argv: list[str]) -> int:
                 queued_streams = run_queue(pending, budget_seconds=120)
                 if queued_streams and not args.dry_run:
                     v_rows, o_rows = enrich_ladders(
-                        queued_streams, limit=12, budget_seconds=25
+                        queued_streams, limit=36, budget_seconds=40
                     )
                     post_ingest(
                         args.ingest_url,
@@ -939,7 +942,7 @@ def main(argv: list[str]) -> int:
                     # the engine reports the real rung (e.g. cinesrc 1080p) on the first poll
                     # instead of "cached, unknown" while the app gives up on 1080.
                     v_rows, o_rows = enrich_ladders(
-                        queued_streams, limit=12, budget_seconds=30
+                        queued_streams, limit=36, budget_seconds=40
                     )
                     payload["variants"] = v_rows
                     payload["origins"] = o_rows

@@ -194,14 +194,43 @@ class StubBackend:
         return [StreamUrl(req.tmdb_id, req.media_type, self.id, u) for u in self.urls]
 
 
-def test_resolve_with_all_tries_backends_in_order():
+def test_resolve_with_all_races_all_portable_backends_and_collects_all():
     first = StubBackend("dead", [])
     second = StubBackend("live", ["https://x/a.m3u8"])
-    third = StubBackend("never", ["https://x/b.m3u8"])
+    third = StubBackend("also", ["https://x/b.m3u8"])
     got = resolve_with_all(ResolveRequest(603), [first, second, third])
-    assert [s.backend for s in got] == ["live"]
-    assert first.called and second.called
-    assert not third.called, "must stop at the first backend that resolves"
+    assert [s.backend for s in got] == ["live", "also"]
+    assert first.called and second.called and third.called, (
+        "P2: every portable backend is raced; a success must not skip later backends"
+    )
+
+
+def test_resolve_with_all_runs_backends_concurrently():
+    import threading
+    import time
+
+    lock = threading.Lock()
+    state = {"active": 0, "max": 0}
+
+    class Slow:
+        portable = True
+
+        def __init__(self, backend_id):
+            self.id = backend_id
+
+        def resolve(self, req, session):
+            with lock:
+                state["active"] += 1
+                state["max"] = max(state["max"], state["active"])
+            time.sleep(0.12)
+            with lock:
+                state["active"] -= 1
+            return [StreamUrl(req.tmdb_id, req.media_type, self.id, f"https://x/{self.id}.m3u8")]
+
+    got = resolve_with_all(ResolveRequest(603), [Slow("a"), Slow("b"), Slow("c")])
+    assert state["max"] >= 2, "portable backends must race concurrently"
+    assert [s.backend for s in got] == ["a", "b", "c"]
+
 
 
 def test_resolve_with_all_returns_empty_when_all_fail():
@@ -247,12 +276,12 @@ def test_vixsrc_is_marked_non_portable():
     assert CinesrcBackend.portable is True
 
 
-def test_resolve_with_all_skips_non_portable_answer():
+def test_resolve_with_all_skips_non_portable_before_resolving():
     ip_bound = NonPortableStub("vixsrc", ["https://x/ip-bound.m3u8"])
     portable = StubBackend("vidrift", ["https://x/portable.m3u8"])
     got = resolve_with_all(ResolveRequest(603), [ip_bound, portable])
     assert [s.backend for s in got] == ["vidrift"]
-    assert ip_bound.called, "the IP-bound backend is still asked (health/coverage evidence)"
+    assert not ip_bound.called, "non-portable backends are filtered before wasting a lookup"
 
 
 # ------------------------------------------------------------------ vixsrc

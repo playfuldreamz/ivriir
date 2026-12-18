@@ -476,42 +476,91 @@ def _resolve_one_bounded(
     return box.get("got") or []
 
 
+# Global cap on simultaneously running backend resolves (browser backends are CPU-heavy).
+# Racing all portable backends per episode is the P2 rule; the cap keeps the box from thrashing.
+import os as _os
+import threading as _threading
+
+_BACKEND_CONCURRENCY = max(1, int(_os.environ.get("IVRIIR_BACKEND_CONCURRENCY", "4") or "4"))
+_BACKEND_SEMAPHORE = _threading.BoundedSemaphore(_BACKEND_CONCURRENCY)
+
+
 def resolve_with_all(
     req: ResolveRequest,
     backends: list[Backend] | None = None,
     per_backend_timeout_s: float | None = None,
     deadline: float | None = None,
 ) -> list[StreamUrl]:
-    """Try every backend until one produces a verified stream a *client* can play.
+    """Race every PORTABLE backend concurrently and return every verified stream.
 
-    Non-portable backends (vixsrc: tokens are bound to the resolver's IP) are skipped as an
-    answer - caching such a URL would hand every device a 403 - so resolution continues to the
-    next backend instead of stopping at them.
+    P2 (never serial): no first-success fallback. Both cinesrc and vidrock (and any future
+    portable backend) are asked at the same time; all successful answers are returned so the
+    engine stores every cached backend and picks the best ladder, instead of stopping at a
+    lower-rung backend that happened to be earlier in the registry.
 
-    [per_backend_timeout_s] caps each backend's wall clock; without it one slow lookup can starve
-    the rest of the run (see _resolve_one_bounded). [deadline] (a time.monotonic() value) caps
-    the whole lookup across backends so a queued title cannot outlive the run's budget.
+    Non-portable backends (vixsrc/vidfast: tokens are bound to the resolver's IP) are filtered
+    out BEFORE resolving - asking them here only wasted a lookup because their URLs can never be
+    cached or played by a device.
+
+    [per_backend_timeout_s] caps each backend's wall clock; [deadline] (time.monotonic()) caps the
+    whole lookup. A global semaphore bounds CPU-heavy browser resolves across concurrent episodes.
     """
     import time
 
-    session = new_session()
-    for backend in backends if backends is not None else BACKENDS:
+    candidates = [
+        b for b in (backends if backends is not None else BACKENDS)
+        if getattr(b, "portable", True)
+    ]
+    if not candidates:
+        return []
+
+    def try_one(backend: Backend) -> list[StreamUrl]:
         timeout_s = per_backend_timeout_s
+        wait_s = None
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                break
+                return []
+            wait_s = remaining
             timeout_s = min(timeout_s, remaining) if timeout_s else remaining
-        if timeout_s:
-            got = _resolve_one_bounded(backend, req, session, timeout_s)
-        else:
-            got = backend.resolve(req, session)
-        if not got:
-            continue
-        if not getattr(backend, "portable", True):
-            continue
-        return stamp_streams(got, req)
-    return []
+        acquired = _BACKEND_SEMAPHORE.acquire(timeout=wait_s) if wait_s is not None \
+            else _BACKEND_SEMAPHORE.acquire()
+        if not acquired:
+            return []
+        try:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return []
+                timeout_s = min(timeout_s, remaining) if timeout_s else remaining
+            if timeout_s:
+                got = _resolve_one_bounded(backend, req, new_session(), timeout_s)
+            else:
+                got = backend.resolve(req, new_session())
+            if not got or not getattr(backend, "portable", True):
+                return []
+            return stamp_streams(got, req)
+        except Exception:  # noqa: BLE001 - one failing backend must not lose the race
+            return []
+        finally:
+            _BACKEND_SEMAPHORE.release()
+
+    if len(candidates) == 1:
+        return try_one(candidates[0])
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+        futures = [pool.submit(try_one, backend) for backend in candidates]
+        results: list[StreamUrl] = []
+        for fut in futures:  # preserve registry order (stable best tie-break), include all wins
+            try:
+                got = fut.result()
+            except Exception:  # noqa: BLE001
+                got = []
+            if got:
+                results.extend(got)
+        return results
 
 # --- Ladder parsing (P1) ---------------------------------------------------------------
 #
