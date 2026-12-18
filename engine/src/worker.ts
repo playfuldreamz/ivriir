@@ -922,6 +922,10 @@ interface CachedStreamRow {
   referer: string | null
 }
 
+const LADDER_PROBE_FAIL_TTL_MS = 5 * 60_000
+/** In-isolate backoff for failed lazy master probes (avoids 24 × 4s retries every 3s poll). */
+const ladderProbeFailedAt = new Map<string, number>()
+
 /**
  * Lazy ladder backfill for a cached portable stream whose master was never parsed.
  *
@@ -939,6 +943,20 @@ async function probeLadderForCacheRow(env: Env, row: CachedStreamRow): Promise<n
   if (row.backend === 'cinesrc') return 0
   const path = row.url.toLowerCase().split('?')[0]
   if (!path.includes('.m3u8') && row.backend !== 'vixsrc') return 0
+  const probeKey =
+    `${row.tmdb_id}|${row.media_type}|${row.season}|${row.episode}|${row.backend}|${row.url}`
+  const failedAt = ladderProbeFailedAt.get(probeKey)
+  if (failedAt !== undefined && Date.now() - failedAt < LADDER_PROBE_FAIL_TTL_MS) return 0
+  const markFailed = (): number => {
+    ladderProbeFailedAt.set(probeKey, Date.now())
+    if (ladderProbeFailedAt.size > 500) {
+      const cutoff = Date.now() - LADDER_PROBE_FAIL_TTL_MS
+      for (const [k, t] of ladderProbeFailedAt) {
+        if (t < cutoff) ladderProbeFailedAt.delete(k)
+      }
+    }
+    return 0
+  }
   const referer = row.referer ?? BACKEND_REFERERS[row.backend] ?? ''
   const headers: Record<string, string> = {
     'User-Agent': BROWSER_UA,
@@ -953,9 +971,9 @@ async function probeLadderForCacheRow(env: Env, row: CachedStreamRow): Promise<n
       redirect: 'follow',
       signal: AbortSignal.timeout(4_000),
     })
-    if (!res.ok) return 0
+    if (!res.ok) return markFailed()
     const ladder = parseMasterLadder(await res.text(), row.url)
-    if (ladder.length === 0) return 0
+    if (ladder.length === 0) return markFailed()
     const now = sqliteNow()
     const stmts = [
       // A re-resolve mints a new URL per backend; drop stale rungs for this exact episode
@@ -993,9 +1011,10 @@ async function probeLadderForCacheRow(env: Env, row: CachedStreamRow): Promise<n
       ),
     ]
     await env.DB.batch(stmts)
+    ladderProbeFailedAt.delete(probeKey)
     return ladder.reduce((m, v) => Math.max(m, v.rung), 0)
   } catch {
-    return 0
+    return markFailed()
   }
 }
 
